@@ -288,7 +288,7 @@ var FLEDX_HEADERS = {
     'Company_Name', 'Project_Name', 'Assignment_Start_Date', 'Assignment_End_Date',
     'FLEDX_Payment_Status', 'Payment_Verification_Status', 'Paid_Amount', 'Payment_Date', 'Payment_Reference', 'Payment_Rejection_Reason',
     'Transfer_Eligibility', 'Transfer_Status', 'Transfer_Date', 'Transfer_Reference', 'Transfer_Remarks',
-    'Dispute_Status', 'Dispute_Reason', 'Admin_Remarks', 'Is_Deleted', 'Created_By', 'Created_At', 'Updated_At'
+    'Dispute_Status', 'Dispute_Reason', 'Admin_Remarks', 'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Last_Import_ID', 'Created_By', 'Created_At', 'Updated_At'
   ],
   Fine_Invoices: [
     'Invoice_ID', 'Invoice_Number', 'Fine_ID', 'Fine_Number', 'Import_ID', 'Reporting_Month', 'Reporting_Year', 'Reporting_Period',
@@ -299,7 +299,7 @@ var FLEDX_HEADERS = {
   ],
   Fine_Import_History: [
     'Import_ID', 'File_Name', 'Worksheet_Name', 'Reporting_Month', 'Reporting_Year', 'Reporting_Period',
-    'Total_Rows', 'Matched_Count', 'Unmatched_Count', 'Duplicate_Skipped_Count', 'Duplicate_Updated_Count', 'Invalid_Count',
+    'Total_Rows', 'Matched_Count', 'Unmatched_Count', 'Duplicate_Skipped_Count', 'Duplicate_Updated_Count', 'Replaced_Archived_Count', 'Invalid_Count',
     'Uploaded_By', 'Created_At'
   ],
   Fine_Unmatched: [

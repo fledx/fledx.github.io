@@ -199,6 +199,28 @@ function doPost(e) {
       case 'ensureCentralDriveFolders': return handleEnsureCentralDriveFolders_(payload);
       case 'shareAdminAccessGas': return handleShareAdminAccessGas_(payload);
 
+      // Fine Management, Matching, Invoices, Payments, Black Points & Disputes
+      case 'adminPreviewFineImport': return handleAdminPreviewFineImport_(payload);
+      case 'adminCommitFineImport': return handleAdminCommitFineImport_(payload);
+      case 'adminGetFineDashboard': return handleAdminGetFineDashboard_(payload);
+      case 'adminGetFines': return handleAdminGetFines_(payload);
+      case 'adminGetMonthlyFineReports': return handleAdminGetMonthlyFineReports_(payload);
+      case 'adminBulkFineAction': return handleAdminBulkFineAction_(payload);
+      case 'adminRematchUnmatchedFines': return handleAdminRematchUnmatchedFines_(payload);
+      case 'adminResolveUnmatchedFine': return handleAdminResolveUnmatchedFine_(payload);
+      case 'adminGetFinePayments': return handleAdminGetFinePayments_(payload);
+      case 'adminVerifyFinePayment': return handleAdminVerifyFinePayment_(payload);
+      case 'adminUpdateBlackPoints': return handleAdminUpdateBlackPoints_(payload);
+      case 'adminGetFineSettings': return handleAdminGetFineSettings_(payload);
+      case 'adminSaveFineSettings': return handleAdminSaveFineSettings_(payload);
+      case 'getFineInvoiceDetail': return handleGetFineInvoiceDetail_(payload);
+      case 'riderGetMyFines': return handleRiderGetMyFines_(payload);
+      case 'riderSubmitFinePayment': return handleRiderSubmitFinePayment_(payload);
+      case 'riderSubmitFineDispute': return handleRiderSubmitFineDispute_(payload);
+      case 'riderGetMyDisputes': return handleRiderGetMyDisputes_(payload);
+      case 'adminGetFineDisputes': return handleAdminGetFineDisputes_(payload);
+      case 'adminReviewFineDispute': return handleAdminReviewFineDispute_(payload);
+
       default:
         return jsonErr_('Unknown API action: ' + action);
     }

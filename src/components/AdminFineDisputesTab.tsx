@@ -7,9 +7,10 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { callFledxApi, getSecureFileUrl } from '../services/fledxClient.ts';
+import { callFledxApi, getSecureFileUrl, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
 import { useFledxLanguage } from '../hooks/useFledxLanguage.tsx';
 import { FINE_DISPUTE_STATUSES, type FineDisputeStatus } from '../utils/fledxV2Helpers.ts';
+import { isUnknownActionError } from '../services/finePreviewClient.ts';
 
 interface AdminFineDisputesTabProps {
   token: string;
@@ -39,7 +40,11 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
         counts: Record<string, number>;
       }>('adminGetFineDisputes', { token, status: statusFilter }, 'admin');
       if (!res.success || !res.data) {
-        setErrorMsg(res.message || 'Failed to load disputes.');
+        setErrorMsg(
+          isUnknownActionError(res.message)
+            ? 'Google Apps Script needs to be updated with google_apps_script/FledxMasterScript.gs (Deploy -> New version) for Fine Disputes.'
+            : res.message || 'Failed to load disputes.'
+        );
         return;
       }
       setDisputes(res.data.disputes || []);
@@ -175,10 +180,20 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
                 <div className="flex flex-wrap gap-2">
                   {d.Supporting_Photo_URLs.map((u: string, i: number) => {
                     const fid = String(d.Supporting_Photo_FileIDs || '').split(',')[i]?.trim() || '';
+                    const href =
+                      /^https?:\/\//i.test(String(u || '')) || isUsingAppsScriptBackend()
+                        ? /^https?:\/\//i.test(String(u || ''))
+                          ? u
+                          : fid
+                          ? `https://drive.google.com/file/d/${encodeURIComponent(fid)}/view`
+                          : u
+                        : fid
+                        ? getSecureFileUrl(fid, 'admin')
+                        : u;
                     return (
                       <a
                         key={`${u}-${i}`}
-                        href={fid ? getSecureFileUrl(fid, 'admin') : u}
+                        href={href}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[11px] font-semibold text-blue-600 underline"

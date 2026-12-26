@@ -297,7 +297,7 @@ var FLEDX_HEADERS = {
     'Company_Name', 'Project_Name', 'Assignment_Start_Date', 'Assignment_End_Date',
     'FLEDX_Payment_Status', 'Payment_Verification_Status', 'Paid_Amount', 'Payment_Date', 'Payment_Reference', 'Payment_Rejection_Reason',
     'Transfer_Eligibility', 'Transfer_Status', 'Transfer_Date', 'Transfer_Reference', 'Transfer_Remarks',
-    'Dispute_Status', 'Dispute_Reason', 'Admin_Remarks', 'Is_Deleted', 'Created_By', 'Created_At', 'Updated_At'
+    'Dispute_Status', 'Dispute_Reason', 'Admin_Remarks', 'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Last_Import_ID', 'Created_By', 'Created_At', 'Updated_At'
   ],
   Fine_Invoices: [
     'Invoice_ID', 'Invoice_Number', 'Fine_ID', 'Fine_Number', 'Import_ID', 'Reporting_Month', 'Reporting_Year', 'Reporting_Period',
@@ -308,7 +308,7 @@ var FLEDX_HEADERS = {
   ],
   Fine_Import_History: [
     'Import_ID', 'File_Name', 'Worksheet_Name', 'Reporting_Month', 'Reporting_Year', 'Reporting_Period',
-    'Total_Rows', 'Matched_Count', 'Unmatched_Count', 'Duplicate_Skipped_Count', 'Duplicate_Updated_Count', 'Invalid_Count',
+    'Total_Rows', 'Matched_Count', 'Unmatched_Count', 'Duplicate_Skipped_Count', 'Duplicate_Updated_Count', 'Replaced_Archived_Count', 'Invalid_Count',
     'Uploaded_By', 'Created_At'
   ],
   Fine_Unmatched: [
@@ -8691,6 +8691,3472 @@ function handleBulkImportData_(payload) {
 
 
 /****************************************
+ * MODULE: AdminAccess.gs
+ ****************************************/
+
+/**
+ * FLEDX DELIVERY SERVICE — Central Drive Structure, Individual Gmail Sharing & Real-Time Version Sync
+ * Uses DriveApp, SpreadsheetApp, LockService, CacheService, and Asia/Dubai timezone.
+ */
+
+var FLEDX_CENTRAL_DRIVE_ROOT_NAME = 'FLEDX Master Fleet System';
+var FLEDX_CENTRAL_DRIVE_SUBFOLDERS = [
+  'Riders',
+  'Rider Documents',
+  'Rider Photos',
+  'Bikes',
+  'Bike Photos',
+  'Mechanics',
+  'Mechanic Documents',
+  'Invoices',
+  'Maintenance',
+  'Oil Changes',
+  'Other Attachments',
+  'Archived Files'
+];
+
+function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
+  var props = PropertiesService.getScriptProperties();
+  var nowMs = new Date().getTime();
+  var prev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var next = Math.max(prev + 1, nowMs);
+  var meta = {
+    version: next,
+    updatedAt: nowDubai_(),
+    module: String(moduleName || 'general'),
+    action: String(actionName || 'UPDATE'),
+    recordId: String(recordId || ''),
+    actor: String(actorEmail || '')
+  };
+  props.setProperty('FLEDX_DB_VERSION', String(next));
+  props.setProperty('FLEDX_DB_VERSION_META', JSON.stringify(meta));
+  try {
+    CacheService.getScriptCache().put('FLEDX_DB_VERSION_META', JSON.stringify(meta), 300);
+  } catch (e) {}
+  return meta;
+}
+
+function handleGetSyncVersion_() {
+  var cache = CacheService.getScriptCache();
+  try {
+    var cached = cache.get('FLEDX_DB_VERSION_META');
+    if (cached) {
+      return jsonOk_('Sync version ready.', JSON.parse(cached));
+    }
+  } catch (e) {}
+  var props = PropertiesService.getScriptProperties();
+  var raw = props.getProperty('FLEDX_DB_VERSION_META');
+  if (raw) {
+    try {
+      return jsonOk_('Sync version ready.', JSON.parse(raw));
+    } catch (e) {}
+  }
+  return jsonOk_('Sync version ready.', {
+    version: Number(props.getProperty('FLEDX_DB_VERSION') || Date.now()),
+    updatedAt: nowDubai_(),
+    module: 'system',
+    action: 'READY',
+    recordId: '',
+    actor: ''
+  });
+}
+
+function ensureCentralFledxDriveFolders_() {
+  return withLock_(function () {
+    var props = PropertiesService.getScriptProperties();
+    var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+    var rootFolder = null;
+    if (rootId) {
+      try {
+        rootFolder = DriveApp.getFolderById(rootId);
+        if (rootFolder.isTrashed()) rootFolder = null;
+      } catch (e) {
+        rootFolder = null;
+      }
+    }
+    if (!rootFolder) {
+      var found = DriveApp.getFoldersByName(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
+      rootFolder = found.hasNext() ? found.next() : DriveApp.createFolder(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
+      props.setProperty('CENTRAL_DRIVE_FOLDER_ID', rootFolder.getId());
+    }
+
+    var map = {};
+    for (var i = 0; i < FLEDX_CENTRAL_DRIVE_SUBFOLDERS.length; i++) {
+      var name = FLEDX_CENTRAL_DRIVE_SUBFOLDERS[i];
+      var subIt = rootFolder.getFoldersByName(name);
+      var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(name);
+      map[name] = subFolder.getId();
+    }
+    props.setProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON', JSON.stringify(map));
+
+    return {
+      rootFolderId: rootFolder.getId(),
+      rootFolderUrl: rootFolder.getUrl(),
+      subfolders: map
+    };
+  });
+}
+
+function shareCentralAccessForAdmin_(targetEmail, role) {
+  var email = String(targetEmail || '').trim().toLowerCase();
+  var isViewer = String(role || '').toUpperCase() === 'VIEWER';
+  var result = {
+    driveStatus: 'NOT_SHARED',
+    driveError: '',
+    sheetStatus: 'NOT_SHARED',
+    sheetError: ''
+  };
+
+  if (!email) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = 'Missing Gmail address.';
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = 'Missing Gmail address.';
+    return result;
+  }
+
+  // Share Central Drive Folder
+  try {
+    var folders = ensureCentralFledxDriveFolders_();
+    var folder = DriveApp.getFolderById(folders.rootFolderId);
+    if (isViewer) {
+      try { folder.removeEditor(email); } catch (e) {}
+      folder.addViewer(email);
+    } else {
+      try { folder.removeViewer(email); } catch (e) {}
+      folder.addEditor(email);
+    }
+    result.driveStatus = 'SHARED_SUCCESSFULLY';
+  } catch (err) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = String(err && err.message ? err.message : err);
+  }
+
+  // Share Master Google Spreadsheet
+  try {
+    var ss = getSpreadsheet_();
+    if (isViewer) {
+      try { ss.removeEditor(email); } catch (e) {}
+      ss.addViewer(email);
+    } else {
+      try { ss.removeViewer(email); } catch (e) {}
+      ss.addEditor(email);
+    }
+    result.sheetStatus = 'SHARED_SUCCESSFULLY';
+  } catch (err2) {
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = String(err2 && err2.message ? err2.message : err2);
+  }
+
+  return result;
+}
+
+function revokeCentralAccessForAdmin_(targetEmail) {
+  var email = String(targetEmail || '').trim().toLowerCase();
+  var result = {
+    driveStatus: 'ACCESS_REVOKED',
+    driveError: '',
+    sheetStatus: 'ACCESS_REVOKED',
+    sheetError: ''
+  };
+  if (!email) return result;
+
+  try {
+    var rootId = PropertiesService.getScriptProperties().getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+    if (rootId) {
+      var folder = DriveApp.getFolderById(rootId);
+      try { folder.removeEditor(email); } catch (e) {}
+      try { folder.removeViewer(email); } catch (e) {}
+    }
+  } catch (err) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = String(err && err.message ? err.message : err);
+  }
+
+  try {
+    var ss = getSpreadsheet_();
+    try { ss.removeEditor(email); } catch (e) {}
+    try { ss.removeViewer(email); } catch (e) {}
+  } catch (err2) {
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = String(err2 && err2.message ? err2.message : err2);
+  }
+
+  return result;
+}
+
+function handleEnsureCentralDriveFolders_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
+  var folders = ensureCentralFledxDriveFolders_();
+  logActivity_('ADMIN', ctx.admin.AdminID, 'ENSURE_DRIVE_FOLDERS', 'Verified central Drive folder ' + folders.rootFolderId);
+  return jsonOk_('Central FLEDX Google Drive folders ready.', folders);
+}
+
+function handleShareAdminAccessGas_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
+  var email = String(payload.AdminEmail || '').trim().toLowerCase();
+  var role = String(payload.Role || 'ADMIN').toUpperCase();
+  var mode = String(payload.Mode || 'SHARE').toUpperCase();
+  var res = mode === 'REVOKE' ? revokeCentralAccessForAdmin_(email) : shareCentralAccessForAdmin_(email, role);
+  var adminRow = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+  if (adminRow) {
+    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, adminRow._rowIndex, {
+      Drive_Sharing_Status: res.driveStatus,
+      Sheet_Sharing_Status: res.sheetStatus,
+      Drive_Share_Error: res.driveError,
+      Sheet_Share_Error: res.sheetError,
+      Updated_At: nowDubai_()
+    });
+  }
+  getOrBumpSyncVersion_('admins', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
+  logActivity_('ADMIN', ctx.admin.AdminID, mode === 'REVOKE' ? 'REVOKE_GOOGLE_ACCESS' : 'SHARE_GOOGLE_ACCESS', email + ' => Drive:' + res.driveStatus + ', Sheet:' + res.sheetStatus);
+  return jsonOk_('Google Drive and Sheets sharing status updated.', res);
+}
+
+/****************************************
+ * MODULE: Fine.gs
+ ****************************************/
+
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Fine Management, Matching, Invoices, Payments & Disputes Engine
+ * Written in ES5 for full Google Apps Script Rhino/V8 compatibility.
+ */
+
+var FINE_MONTH_NAMES_ = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'
+];
+
+var FINE_DEFAULT_SETTINGS_ = {
+  companyName: 'FLEDX Delivery Service',
+  companyLogoUrl: '/admin/icons/admin-192.png',
+  companyLogoFileId: '',
+  companyAddress: 'Abu Dhabi, United Arab Emirates',
+  companyContactInfo: 'Fleet Operations Desk \u00b7 UAE',
+  companyEmail: 'admin@fledx.ae',
+  invoiceFooterText: 'Generated by FLEDX Fleet Management System. All traffic authority figures reflect the official fine report.',
+  smsWebhookUrl: '',
+  smsEnabled: false
+};
+
+var FINE_HEADER_ALIASES_ = {
+  'Fine Number': ['fine number', 'fine no', 'ticket number', 'ticket no', 'violation no', 'violation number', 'fine id', 'reference no', 'reference number'],
+  'Status': ['status', 'fine status', 'authority status', 'ticket status', 'payment status'],
+  'Black Points': ['black points', 'black point', 'blackpoints', 'points'],
+  'Black Points Expiry Date': ['black points expiry date', 'points expiry date', 'black points expiry'],
+  'Source': ['source', 'authority', 'issuing authority', 'traffic source', 'fine source'],
+  'Plate Number': ['plate number', 'plate no', 'vehicle plate', 'bike plate', 'registration number', 'reg no', 'vehicle number', 'plate'],
+  'Plate Source': ['plate source', 'emirate', 'plate emirate'],
+  'Plate Color': ['plate color', 'plate colour', 'color'],
+  'Plate Kind': ['plate kind', 'plate type', 'plate category'],
+  'Ticket Type': ['ticket type', 'violation type', 'fine type'],
+  'Date': ['date', 'fine date', 'violation date', 'ticket date', 'offence date', 'offense date'],
+  'Ticket Time': ['ticket time', 'time', 'fine time', 'violation time'],
+  'Discount Rate': ['discount rate', 'discount %', 'discount percent'],
+  'Discount Expiry Date': ['discount expiry date', 'discount expiry'],
+  'Amount': ['amount', 'fine amount', 'original amount', 'fee', 'ticket amount'],
+  'Late Charges': ['late charges', 'late fee', 'late fees', 'delay charges', 'delay fee'],
+  'Total Amount': ['total amount', 'total', 'gross amount', 'total fine amount'],
+  'Total Amount after Discount': ['total amount after discount', 'total after discount', 'amount after discount', 'discounted amount', 'net amount', 'payable amount'],
+  'Fine Location': ['fine location', 'location', 'place', 'street', 'area'],
+  'Fine Description': ['fine description', 'description', 'violation', 'offence', 'offense', 'remarks', 'details'],
+  'Driver Traffic File Number': ['driver traffic file number', 'driver traffic file', 'driver tfn', 'traffic file number'],
+  'Vehicle Owner Traffic File Number': ['vehicle owner traffic file number', 'owner traffic file number', 'owner tfn']
+};
+
+var FINE_EXPECTED_COLUMNS_ = [
+  'Fine Number', 'Status', 'Black Points', 'Black Points Expiry Date', 'Source',
+  'Plate Number', 'Plate Source', 'Plate Color', 'Plate Kind', 'Ticket Type',
+  'Date', 'Ticket Time', 'Discount Rate', 'Discount Expiry Date', 'Amount',
+  'Late Charges', 'Total Amount', 'Total Amount after Discount', 'Fine Location',
+  'Fine Description', 'Driver Traffic File Number', 'Vehicle Owner Traffic File Number'
+];
+
+var FINE_DISPUTE_VALID_STATUSES_ = ['Pending', 'Under Review', 'Approved', 'Rejected', 'Resolved'];
+
+function fineRound2_(n) {
+  var num = Number(n);
+  return isFinite(num) ? Math.round(num * 100) / 100 : 0;
+}
+
+function finePad2_(n) {
+  var s = String(n);
+  return s.length < 2 ? '0' + s : s;
+}
+
+function normalizeFinePlate_(plate) {
+  return String(plate === undefined || plate === null ? '' : plate)
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function extractFinePlateCoreDigits_(plate) {
+  var raw = String(plate === undefined || plate === null ? '' : plate).trim().toUpperCase();
+  if (!raw) return '';
+  if (/[\s\/\-_.]/.test(raw)) {
+    var parts = raw.split(/[\s\/\-_.]+/);
+    var cleaned = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].replace(/[^A-Z0-9]/g, '');
+      if (p) cleaned.push(p);
+    }
+    var last = cleaned.length > 0 ? cleaned[cleaned.length - 1] : '';
+    if (/^\d{4,}$/.test(last)) return last;
+    var strippedLast = last.replace(/^[A-Z]+/, '');
+    if (/^\d{4,}$/.test(strippedLast)) return strippedLast;
+  }
+  var norm = normalizeFinePlate_(raw);
+  var strippedLetters = norm.replace(/^[A-Z]+/, '');
+  if (/^\d{4,}$/.test(strippedLetters) && strippedLetters !== norm) {
+    return strippedLetters;
+  }
+  if (/^\d{4,}$/.test(norm)) return norm;
+  return '';
+}
+
+function doFinePlatesMatch_(plateA, plateB) {
+  var normA = normalizeFinePlate_(plateA);
+  var normB = normalizeFinePlate_(plateB);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  var coreA = extractFinePlateCoreDigits_(plateA);
+  var coreB = extractFinePlateCoreDigits_(plateB);
+  if (coreA && coreB && coreA === coreB) return true;
+  return false;
+}
+
+function buildFineReportingPeriod_(month, year) {
+  var cleanMonth = String(month || '').trim();
+  var matchedMonth = '';
+  for (var i = 0; i < FINE_MONTH_NAMES_.length; i++) {
+    if (FINE_MONTH_NAMES_[i].toLowerCase() === cleanMonth.toLowerCase()) {
+      matchedMonth = FINE_MONTH_NAMES_[i];
+      break;
+    }
+  }
+  if (!matchedMonth) {
+    var mIdx = Number(cleanMonth);
+    if (isFinite(mIdx) && Math.floor(mIdx) === mIdx && mIdx >= 1 && mIdx <= 12) {
+      matchedMonth = FINE_MONTH_NAMES_[mIdx - 1];
+    }
+  }
+  var yr = Number(year);
+  if (!matchedMonth) {
+    throw new Error('Please select a valid Reporting Month (January\u2013December).');
+  }
+  if (!isFinite(yr) || Math.floor(yr) !== yr || yr < 2000 || yr > 2100) {
+    throw new Error('Please select a valid Reporting Year.');
+  }
+  return {
+    reportingMonth: matchedMonth,
+    reportingYear: yr,
+    reportingPeriod: matchedMonth + ' ' + yr
+  };
+}
+
+function normalizeFineDateGas_(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, 'Asia/Dubai', 'yyyy-MM-dd');
+  }
+  if (typeof val === 'number' && isFinite(val) && val > 10000 && val < 90000) {
+    var utcMs = Math.round((val - 25569) * 86400 * 1000);
+    var dObj = new Date(utcMs);
+    if (!isNaN(dObj.getTime())) {
+      return dObj.getUTCFullYear() + '-' + finePad2_(dObj.getUTCMonth() + 1) + '-' + finePad2_(dObj.getUTCDate());
+    }
+  }
+  var s = String(val).trim();
+  if (!s) return '';
+  if (/^\d{5}(\.\d+)?$/.test(s)) {
+    return normalizeFineDateGas_(Number(s));
+  }
+  var isoMatch = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:\b|T)/);
+  if (isoMatch) {
+    var iy = Number(isoMatch[1]);
+    var im = Number(isoMatch[2]);
+    var id = Number(isoMatch[3]);
+    if (im >= 1 && im <= 12 && id >= 1 && id <= 31) {
+      return iy + '-' + finePad2_(im) + '-' + finePad2_(id);
+    }
+  }
+  var dmyMatch = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})(?:\s.*)?$/);
+  if (dmyMatch) {
+    var a = Number(dmyMatch[1]);
+    var b = Number(dmyMatch[2]);
+    var y = Number(dmyMatch[3]);
+    if (y < 100) y += 2000;
+    var day = a;
+    var month = b;
+    if (b > 12 && a <= 12) {
+      month = a;
+      day = b;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return y + '-' + finePad2_(month) + '-' + finePad2_(day);
+    }
+  }
+  var parsed = Date.parse(s);
+  if (!isNaN(parsed)) {
+    var pd = new Date(parsed);
+    return pd.getFullYear() + '-' + finePad2_(pd.getMonth() + 1) + '-' + finePad2_(pd.getDate());
+  }
+  return s;
+}
+
+function normalizeTicketTimeGas_(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return finePad2_(val.getUTCHours()) + ':' + finePad2_(val.getUTCMinutes()) + ':' + finePad2_(val.getUTCSeconds());
+  }
+  if (typeof val === 'number' && isFinite(val) && val >= 0 && val < 1) {
+    var totalSec = Math.round(val * 86400);
+    return finePad2_(Math.floor(totalSec / 3600) % 24) + ':' +
+      finePad2_(Math.floor((totalSec % 3600) / 60)) + ':' +
+      finePad2_(totalSec % 60);
+  }
+  return String(val).trim();
+}
+
+function parseAedNumberGas_(val) {
+  if (typeof val === 'number') {
+    return isFinite(val) ? Math.round(val * 100) / 100 : 0;
+  }
+  var s = String(val === undefined || val === null ? '' : val)
+    .replace(/AED/gi, '')
+    .replace(/,/g, '')
+    .trim();
+  if (!s) return 0;
+  var n = Number(s);
+  return isFinite(n) ? Math.round(n * 100) / 100 : 0;
+}
+
+function normalizeFineHeaderKey_(h) {
+  return String(h === undefined || h === null ? '' : h)
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\./g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function getFineHeaderCandidates_(colName) {
+  var out = [];
+  var seen = {};
+  var base = normalizeFineHeaderKey_(colName);
+  seen[base] = true;
+  out.push(base);
+  var aliases = FINE_HEADER_ALIASES_[colName] || [];
+  for (var i = 0; i < aliases.length; i++) {
+    var k = normalizeFineHeaderKey_(aliases[i]);
+    if (!seen[k]) {
+      seen[k] = true;
+      out.push(k);
+    }
+  }
+  return out;
+}
+
+function parseFineCsvLines_(csvText, delimiter) {
+  var delim = delimiter || ',';
+  var rows = [];
+  var row = [];
+  var cell = '';
+  var inQuotes = false;
+  var text = String(csvText || '').replace(/^\uFEFF/, '');
+
+  for (var i = 0; i < text.length; i++) {
+    var ch = text.charAt(i);
+    if (inQuotes) {
+      if (ch === '"' && text.charAt(i + 1) === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && text.charAt(i + 1) === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  var nonEmpty = [];
+  for (var r = 0; r < rows.length; r++) {
+    var has = false;
+    for (var c = 0; c < rows[r].length; c++) {
+      if (String(rows[r][c] || '').trim() !== '') {
+        has = true;
+        break;
+      }
+    }
+    if (has) nonEmpty.push(rows[r]);
+  }
+  return nonEmpty;
+}
+
+function mapRawFineRowGas_(rawMap, rowNumber) {
+  var byNorm = {};
+  var keys = Object.keys(rawMap || {});
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    var nk = normalizeFineHeaderKey_(k);
+    var v = rawMap[k];
+    if (byNorm[nk] === undefined || (v !== '' && v !== null && v !== undefined)) {
+      byNorm[nk] = v;
+    }
+  }
+
+  function getField(colName) {
+    var cands = getFineHeaderCandidates_(colName);
+    for (var j = 0; j < cands.length; j++) {
+      if (byNorm[cands[j]] !== undefined && byNorm[cands[j]] !== null && String(byNorm[cands[j]]).trim() !== '') {
+        return byNorm[cands[j]];
+      }
+    }
+    return '';
+  }
+
+  function getStr(colName) {
+    var v = getField(colName);
+    if (v instanceof Date) return normalizeFineDateGas_(v);
+    return String(v === undefined || v === null ? '' : v).trim();
+  }
+
+  var fineNumber = getStr('Fine Number');
+  var authorityStatus = getStr('Status');
+  var blackPoints = Math.max(0, Math.round(parseAedNumberGas_(getField('Black Points'))));
+  var blackPointsExpiryDate = normalizeFineDateGas_(getField('Black Points Expiry Date'));
+  var source = getStr('Source');
+  var plateNumber = getStr('Plate Number');
+  var plateNormalized = normalizeFinePlate_(plateNumber);
+  var plateSource = getStr('Plate Source');
+  var plateColor = getStr('Plate Color');
+  var plateKind = getStr('Plate Kind');
+  var ticketType = getStr('Ticket Type');
+  var originalFineDate = normalizeFineDateGas_(getField('Date'));
+  var ticketTime = normalizeTicketTimeGas_(getField('Ticket Time'));
+  var discountRate = getStr('Discount Rate');
+  var discountExpiryDate = normalizeFineDateGas_(getField('Discount Expiry Date'));
+  var rawTotalAmount = getField('Total Amount');
+  var rawAmount = getField('Amount');
+  var lateCharges = parseAedNumberGas_(getField('Late Charges'));
+  var amount = rawAmount !== '' ? parseAedNumberGas_(rawAmount) : parseAedNumberGas_(rawTotalAmount);
+  var totalAmount = rawTotalAmount !== '' ? parseAedNumberGas_(rawTotalAmount) : fineRound2_(amount + lateCharges);
+  var totalAfterRaw = getField('Total Amount after Discount');
+  var totalAmountAfterDiscount = (totalAfterRaw !== '' && totalAfterRaw !== null && totalAfterRaw !== undefined)
+    ? parseAedNumberGas_(totalAfterRaw)
+    : totalAmount;
+  var fineLocation = getStr('Fine Location');
+  var fineDescription = getStr('Fine Description');
+  var driverTrafficFileNumber = getStr('Driver Traffic File Number');
+  var vehicleOwnerTrafficFileNumber = getStr('Vehicle Owner Traffic File Number');
+
+  var validationErrors = [];
+  if (!fineNumber) validationErrors.push('Missing Fine Number');
+  if (!plateNumber) validationErrors.push('Missing Plate Number');
+  if (!originalFineDate) validationErrors.push('Missing or invalid Date');
+  if (amount < 0 || totalAmount < 0 || totalAmountAfterDiscount < 0) validationErrors.push('Negative fine amount');
+
+  return {
+    rowNumber: rowNumber,
+    fineNumber: fineNumber,
+    authorityStatus: authorityStatus,
+    blackPoints: blackPoints,
+    blackPointsExpiryDate: blackPointsExpiryDate,
+    source: source,
+    plateNumber: plateNumber,
+    plateNormalized: plateNormalized,
+    plateSource: plateSource,
+    plateColor: plateColor,
+    plateKind: plateKind,
+    ticketType: ticketType,
+    originalFineDate: originalFineDate,
+    ticketTime: ticketTime,
+    discountRate: discountRate,
+    discountExpiryDate: discountExpiryDate,
+    amount: amount,
+    lateCharges: lateCharges,
+    totalAmount: totalAmount,
+    totalAmountAfterDiscount: totalAmountAfterDiscount,
+    fineLocation: fineLocation,
+    fineDescription: fineDescription,
+    driverTrafficFileNumber: driverTrafficFileNumber,
+    vehicleOwnerTrafficFileNumber: vehicleOwnerTrafficFileNumber,
+    rawFields: {},
+    validationErrors: validationErrors,
+    isValid: validationErrors.length === 0
+  };
+}
+
+function xlsxColLettersToIndex_(letters) {
+  var s = String(letters || '').toUpperCase();
+  var col = 0;
+  for (var i = 0; i < s.length; i++) {
+    col = col * 26 + (s.charCodeAt(i) - 64);
+  }
+  return col - 1;
+}
+
+function parseXlsxMatrixGas_(bytes, fileName) {
+  var zipBlob = Utilities.newBlob(bytes, 'application/zip', fileName || 'upload.xlsx');
+  var entries = Utilities.unzip(zipBlob);
+  var entryMap = {};
+  for (var i = 0; i < entries.length; i++) {
+    entryMap[entries[i].getName()] = entries[i];
+  }
+
+  var sharedStrings = [];
+  if (entryMap['xl/sharedStrings.xml']) {
+    var ssXml = XmlService.parse(entryMap['xl/sharedStrings.xml'].getDataAsString('UTF-8'));
+    var ssRoot = ssXml.getRootElement();
+    var ns = ssRoot.getNamespace();
+    var siList = ssRoot.getChildren('si', ns);
+    for (var sIdx = 0; sIdx < siList.length; sIdx++) {
+      var si = siList[sIdx];
+      var tEl = si.getChild('t', ns);
+      if (tEl) {
+        sharedStrings.push(tEl.getText());
+      } else {
+        var runs = si.getChildren('r', ns);
+        var buf = '';
+        for (var rIdx = 0; rIdx < runs.length; rIdx++) {
+          var rt = runs[rIdx].getChild('t', ns);
+          if (rt) buf += rt.getText();
+        }
+        sharedStrings.push(buf);
+      }
+    }
+  }
+
+  var relTargetMap = {};
+  if (entryMap['xl/_rels/workbook.xml.rels']) {
+    var relXml = XmlService.parse(entryMap['xl/_rels/workbook.xml.rels'].getDataAsString('UTF-8'));
+    var relRoot = relXml.getRootElement();
+    var relNs = relRoot.getNamespace();
+    var rels = relRoot.getChildren('Relationship', relNs);
+    for (var ri = 0; ri < rels.length; ri++) {
+      var rIdAttr = rels[ri].getAttribute('Id');
+      var targetAttr = rels[ri].getAttribute('Target');
+      if (rIdAttr && targetAttr) {
+        var tPath = targetAttr.getValue().replace(/^\//, '');
+        if (tPath.indexOf('xl/') !== 0) tPath = 'xl/' + tPath;
+        relTargetMap[rIdAttr.getValue()] = tPath;
+      }
+    }
+  }
+
+  var chosenName = 'report';
+  var chosenPath = 'xl/worksheets/sheet1.xml';
+  if (entryMap['xl/workbook.xml']) {
+    var wbXml = XmlService.parse(entryMap['xl/workbook.xml'].getDataAsString('UTF-8'));
+    var wbRoot = wbXml.getRootElement();
+    var wbNs = wbRoot.getNamespace();
+    var sheetsEl = wbRoot.getChild('sheets', wbNs);
+    if (sheetsEl) {
+      var sheetChildren = sheetsEl.getChildren('sheet', wbNs);
+      for (var si2 = 0; si2 < sheetChildren.length; si2++) {
+        var sEl = sheetChildren[si2];
+        var sName = sEl.getAttribute('name') ? sEl.getAttribute('name').getValue() : ('Sheet' + (si2 + 1));
+        var rAttr = sEl.getAttribute('id', XmlService.getNamespace('http://schemas.openxmlformats.org/officeDocument/2006/relationships'));
+        var ridVal = rAttr ? rAttr.getValue() : '';
+        var sPath = (ridVal && relTargetMap[ridVal]) ? relTargetMap[ridVal] : ('xl/worksheets/sheet' + (si2 + 1) + '.xml');
+        if (si2 === 0 || sName.trim().toLowerCase() === 'report') {
+          chosenName = sName;
+          chosenPath = sPath;
+          if (sName.trim().toLowerCase() === 'report') break;
+        }
+      }
+    }
+  }
+
+  if (!entryMap[chosenPath]) {
+    var entryKeys = Object.keys(entryMap);
+    for (var ek = 0; ek < entryKeys.length; ek++) {
+      if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(entryKeys[ek])) {
+        chosenPath = entryKeys[ek];
+        break;
+      }
+    }
+  }
+  if (!entryMap[chosenPath]) {
+    throw new Error('Excel workbook does not contain any readable worksheet.');
+  }
+
+  var wsXml = XmlService.parse(entryMap[chosenPath].getDataAsString('UTF-8'));
+  var wsRoot = wsXml.getRootElement();
+  var wsNs = wsRoot.getNamespace();
+  var sheetData = wsRoot.getChild('sheetData', wsNs);
+  if (!sheetData) return { worksheetName: chosenName, matrix: [] };
+
+  var matrix = [];
+  var xmlRows = sheetData.getChildren('row', wsNs);
+  for (var xri = 0; xri < xmlRows.length; xri++) {
+    var xRow = xmlRows[xri];
+    var rAttrNum = xRow.getAttribute('r');
+    var rowNum = rAttrNum ? Number(rAttrNum.getValue()) : (xri + 1);
+    var rowArr = [];
+    var cells = xRow.getChildren('c', wsNs);
+    for (var ci = 0; ci < cells.length; ci++) {
+      var cellEl = cells[ci];
+      var refAttr = cellEl.getAttribute('r');
+      var colIdx = ci;
+      if (refAttr) {
+        var m = String(refAttr.getValue()).match(/^([A-Z]+)\d+$/i);
+        if (m) colIdx = xlsxColLettersToIndex_(m[1]);
+      }
+      var typeAttr = cellEl.getAttribute('t');
+      var cType = typeAttr ? typeAttr.getValue() : '';
+      var val = '';
+      if (cType === 'inlineStr') {
+        var isEl = cellEl.getChild('is', wsNs);
+        if (isEl) {
+          var isT = isEl.getChild('t', wsNs);
+          if (isT) val = isT.getText();
+        }
+      } else {
+        var vEl = cellEl.getChild('v', wsNs);
+        if (vEl) {
+          var rawV = vEl.getText();
+          if (cType === 's') {
+            var ssI = Number(rawV);
+            val = sharedStrings[ssI] !== undefined ? sharedStrings[ssI] : '';
+          } else {
+            val = rawV;
+          }
+        }
+      }
+      rowArr[colIdx] = val;
+    }
+    matrix.push({ rowNumber: rowNum, cells: rowArr });
+  }
+  return { worksheetName: chosenName, matrix: matrix };
+}
+
+function parseIncomingFinePayloadGas_(payload) {
+  var fileName = String((payload && payload.FileName) || 'fines.xlsx').trim();
+
+  // Fast structured path from browser Excel/CSV pre-parser
+  if (payload && Array.isArray(payload.ParsedRows) && payload.ParsedRows.length > 0) {
+    var worksheetName = String(payload.WorksheetName || 'report').trim() || 'report';
+    var detectedColumns = Array.isArray(payload.DetectedColumns) ? payload.DetectedColumns.map(String) : FINE_EXPECTED_COLUMNS_.slice();
+    var missingColumns = Array.isArray(payload.MissingColumns) ? payload.MissingColumns.map(String) : [];
+    var normRows = [];
+    var validCount = 0;
+
+    for (var i = 0; i < payload.ParsedRows.length; i++) {
+      var src = payload.ParsedRows[i] || {};
+      var rowNumber = Number(src.rowNumber || (i + 2));
+      var fineNumber = String(src.fineNumber || '').trim();
+      var authorityStatus = String(src.authorityStatus || '').trim();
+      var blackPoints = Math.max(0, Math.round(parseAedNumberGas_(src.blackPoints)));
+      var blackPointsExpiryDate = normalizeFineDateGas_(src.blackPointsExpiryDate);
+      var source = String(src.source || '').trim();
+      var plateNumber = String(src.plateNumber || '').trim();
+      var plateNormalized = normalizeFinePlate_(src.plateNormalized || plateNumber);
+      var originalFineDate = normalizeFineDateGas_(src.originalFineDate);
+      var ticketTime = normalizeTicketTimeGas_(src.ticketTime);
+      var discountExpiryDate = normalizeFineDateGas_(src.discountExpiryDate);
+      var amount = parseAedNumberGas_(src.amount);
+      var lateCharges = parseAedNumberGas_(src.lateCharges);
+      var totalAmount = src.totalAmount !== undefined && src.totalAmount !== ''
+        ? parseAedNumberGas_(src.totalAmount)
+        : fineRound2_(amount + lateCharges);
+      var totalAmountAfterDiscount = src.totalAmountAfterDiscount !== undefined && src.totalAmountAfterDiscount !== ''
+        ? parseAedNumberGas_(src.totalAmountAfterDiscount)
+        : totalAmount;
+
+      var vErrors = [];
+      if (!fineNumber) vErrors.push('Missing Fine Number');
+      if (!plateNumber) vErrors.push('Missing Plate Number');
+      if (!originalFineDate) vErrors.push('Missing or invalid Date');
+      if (amount < 0 || totalAmount < 0 || totalAmountAfterDiscount < 0) vErrors.push('Negative fine amount');
+
+      var isValid = vErrors.length === 0;
+      if (isValid) validCount++;
+
+      normRows.push({
+        rowNumber: rowNumber,
+        fineNumber: fineNumber,
+        authorityStatus: authorityStatus,
+        blackPoints: blackPoints,
+        blackPointsExpiryDate: blackPointsExpiryDate,
+        source: source,
+        plateNumber: plateNumber,
+        plateNormalized: plateNormalized,
+        plateSource: String(src.plateSource || '').trim(),
+        plateColor: String(src.plateColor || '').trim(),
+        plateKind: String(src.plateKind || '').trim(),
+        ticketType: String(src.ticketType || '').trim(),
+        originalFineDate: originalFineDate,
+        ticketTime: ticketTime,
+        discountRate: String(src.discountRate || '').trim(),
+        discountExpiryDate: discountExpiryDate,
+        amount: amount,
+        lateCharges: lateCharges,
+        totalAmount: totalAmount,
+        totalAmountAfterDiscount: totalAmountAfterDiscount,
+        fineLocation: String(src.fineLocation || '').trim(),
+        fineDescription: String(src.fineDescription || '').trim(),
+        driverTrafficFileNumber: String(src.driverTrafficFileNumber || '').trim(),
+        vehicleOwnerTrafficFileNumber: String(src.vehicleOwnerTrafficFileNumber || '').trim(),
+        rawFields: src.rawFields || {},
+        validationErrors: vErrors,
+        isValid: isValid
+      });
+    }
+
+    return {
+      worksheetName: worksheetName,
+      detectedColumns: detectedColumns,
+      missingColumns: missingColumns,
+      totalRows: normRows.length,
+      validRows: validCount,
+      invalidRows: normRows.length - validCount,
+      rows: normRows
+    };
+  }
+
+  var base64Data = String((payload && payload.Base64Data) || '').trim();
+  if (!base64Data) {
+    throw new Error('Please upload a valid Abu Dhabi Excel (.xlsx) or .csv file.');
+  }
+  var cleanB64 = base64Data.indexOf(',') !== -1 ? base64Data.split(',')[1] : base64Data;
+  var bytes = Utilities.base64Decode(cleanB64);
+  if (!bytes || bytes.length === 0) {
+    throw new Error('Uploaded fine file is empty.');
+  }
+
+  var lowerName = fileName.toLowerCase();
+  var isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4B;
+  var headerRow = [];
+  var rawObjects = [];
+  var wsName = 'report';
+
+  if (!isZip || lowerName.indexOf('.csv', lowerName.length - 4) !== -1 || lowerName.indexOf('.txt', lowerName.length - 4) !== -1) {
+    wsName = 'csv';
+    var text = Utilities.newBlob(bytes).getDataAsString('UTF-8');
+    var matrixCsv = parseFineCsvLines_(text, ',');
+    if (matrixCsv.length > 0 && matrixCsv[0].length <= 2 && text.indexOf(';') !== -1) {
+      var semiMatrix = parseFineCsvLines_(text, ';');
+      if (semiMatrix[0] && semiMatrix[0].length > matrixCsv[0].length) {
+        matrixCsv = semiMatrix;
+      }
+    }
+    if (matrixCsv.length === 0) throw new Error('CSV file is empty.');
+    for (var hc = 0; hc < matrixCsv[0].length; hc++) {
+      headerRow.push(String(matrixCsv[0][hc] || '').trim());
+    }
+    for (var cr = 1; cr < matrixCsv.length; cr++) {
+      var line = matrixCsv[cr];
+      var obj = {};
+      var anyVal = false;
+      for (var cc = 0; cc < headerRow.length; cc++) {
+        if (headerRow[cc]) {
+          var cv = line[cc] !== undefined ? line[cc] : '';
+          if (String(cv).trim() !== '') anyVal = true;
+          obj[headerRow[cc]] = cv;
+        }
+      }
+      if (anyVal) rawObjects.push({ rowNumber: cr + 1, data: obj });
+    }
+  } else {
+    var xlsxParsed = parseXlsxMatrixGas_(bytes, fileName);
+    wsName = xlsxParsed.worksheetName;
+    var xRows = xlsxParsed.matrix;
+    if (xRows.length === 0) throw new Error('Worksheet is empty.');
+
+    var fineNumCands = {};
+    var plateNumCands = {};
+    var fnList = getFineHeaderCandidates_('Fine Number');
+    for (var fi = 0; fi < fnList.length; fi++) fineNumCands[fnList[fi]] = true;
+    var pnList = getFineHeaderCandidates_('Plate Number');
+    for (var pi = 0; pi < pnList.length; pi++) plateNumCands[pnList[pi]] = true;
+
+    var headerIdx = 0;
+    for (var scanR = 0; scanR < Math.min(15, xRows.length); scanR++) {
+      var cellsArr = xRows[scanR].cells || [];
+      var hasFn = false;
+      var hasPn = false;
+      for (var sc = 0; sc < cellsArr.length; sc++) {
+        var nk = normalizeFineHeaderKey_(cellsArr[sc]);
+        if (fineNumCands[nk]) hasFn = true;
+        if (plateNumCands[nk]) hasPn = true;
+      }
+      if (hasFn && hasPn) {
+        headerIdx = scanR;
+        break;
+      }
+    }
+
+    var hdrCells = xRows[headerIdx].cells || [];
+    var colMap = {};
+    for (var hci = 0; hci < hdrCells.length; hci++) {
+      var hLabel = String(hdrCells[hci] || '').trim();
+      if (hLabel) {
+        colMap[hci] = hLabel;
+        headerRow.push(hLabel);
+      }
+    }
+
+    for (var dr = headerIdx + 1; dr < xRows.length; dr++) {
+      var dRow = xRows[dr];
+      var dObj = {};
+      var hasAny = false;
+      var colKeys = Object.keys(colMap);
+      for (var ck = 0; ck < colKeys.length; ck++) {
+        var cNum = Number(colKeys[ck]);
+        var cVal = dRow.cells[cNum] !== undefined ? dRow.cells[cNum] : '';
+        if (String(cVal).trim() !== '') hasAny = true;
+        dObj[colMap[cNum]] = cVal;
+      }
+      if (hasAny) rawObjects.push({ rowNumber: dRow.rowNumber, data: dObj });
+    }
+  }
+
+  var detectedSet = {};
+  for (var di = 0; di < headerRow.length; di++) {
+    detectedSet[normalizeFineHeaderKey_(headerRow[di])] = true;
+  }
+  var missing = [];
+  for (var mi = 0; mi < FINE_EXPECTED_COLUMNS_.length; mi++) {
+    var colN = FINE_EXPECTED_COLUMNS_[mi];
+    var candList = getFineHeaderCandidates_(colN);
+    var foundC = false;
+    for (var ci2 = 0; ci2 < candList.length; ci2++) {
+      if (detectedSet[candList[ci2]]) {
+        foundC = true;
+        break;
+      }
+    }
+    if (!foundC) missing.push(colN);
+  }
+
+  var parsedRows = [];
+  var validRows = 0;
+  for (var rbi = 0; rbi < rawObjects.length; rbi++) {
+    var mapped = mapRawFineRowGas_(rawObjects[rbi].data, rawObjects[rbi].rowNumber);
+    if (mapped.isValid) validRows++;
+    parsedRows.push(mapped);
+  }
+
+  return {
+    worksheetName: wsName,
+    detectedColumns: headerRow,
+    missingColumns: missing,
+    totalRows: parsedRows.length,
+    validRows: validRows,
+    invalidRows: parsedRows.length - validRows,
+    rows: parsedRows
+  };
+}
+
+function getFineMatchingContextGas_() {
+  return {
+    Bikes: getAllRows_(FLEDX_SHEETS.BIKES),
+    Riders: getAllRows_(FLEDX_SHEETS.RIDERS),
+    Handover: getAllRows_(FLEDX_SHEETS.HANDOVER),
+    Receiving: getAllRows_(FLEDX_SHEETS.RECEIVING),
+    Live_Assigned_Bikes: getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES)
+  };
+}
+
+function lookupBikeByPlateGas_(ctxDb, plateNumber) {
+  var targetNorm = normalizeFinePlate_(plateNumber);
+  if (!targetNorm) return null;
+  var bikes = ctxDb.Bikes || [];
+  var activeBikes = [];
+  for (var i = 0; i < bikes.length; i++) {
+    if (String(bikes[i].Is_Deleted || '').toUpperCase() !== 'TRUE') {
+      activeBikes.push(bikes[i]);
+    }
+  }
+  for (var j = 0; j < activeBikes.length; j++) {
+    var b = activeBikes[j];
+    if (normalizeFinePlate_(b.RegistrationNumber || b.Plate_Number || b.BikeNumber) === targetNorm) {
+      return b;
+    }
+  }
+  var trailing = [];
+  for (var k = 0; k < activeBikes.length; k++) {
+    var b2 = activeBikes[k];
+    if (doFinePlatesMatch_(b2.RegistrationNumber || b2.Plate_Number || b2.BikeNumber, plateNumber)) {
+      trailing.push(b2);
+    }
+  }
+  return trailing.length === 1 ? trailing[0] : null;
+}
+
+function lookupRiderByIdGas_(ctxDb, riderId) {
+  var target = String(riderId || '').trim().toUpperCase();
+  if (!target) return null;
+  var riders = ctxDb.Riders || [];
+  for (var i = 0; i < riders.length; i++) {
+    var r = riders[i];
+    if (
+      String(r.RiderID || r.Rider_ID || '').trim().toUpperCase() === target &&
+      String(r.Is_Deleted || '').toUpperCase() !== 'TRUE'
+    ) {
+      return r;
+    }
+  }
+  return null;
+}
+
+function buildAssignmentWindowsGas_(ctxDb, bike) {
+  var bikeId = String(bike.BikeID || bike.Bike_ID || '').trim().toUpperCase();
+  var bikeReg = String(bike.RegistrationNumber || bike.BikeNumber || '').trim();
+  var bikeBrand = String(bike.BikeBrand || bike.Brand || '').trim();
+  var bikeOwner = String(bike.BikeOwner || '').trim();
+  var candidates = [];
+
+  function matchesBike(row) {
+    var rbId = String(row.BikeID || row.Bike_ID || '').trim().toUpperCase();
+    var rPlate = row.RegistrationNumber || row.Plate_Number || row.BikeNumber;
+    return (bikeId && rbId === bikeId) || Boolean(bikeReg && doFinePlatesMatch_(rPlate, bikeReg));
+  }
+
+  var handovers = [];
+  var hAll = ctxDb.Handover || [];
+  for (var hi = 0; hi < hAll.length; hi++) {
+    if (!matchesBike(hAll[hi])) continue;
+    var hd = normalizeFineDateGas_(hAll[hi].HandoverDate || hAll[hi].CreatedAt);
+    if (hd) handovers.push({ row: hAll[hi], date: hd });
+  }
+  handovers.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+
+  var receivings = [];
+  var rAll = ctxDb.Receiving || [];
+  for (var ri = 0; ri < rAll.length; ri++) {
+    if (!matchesBike(rAll[ri])) continue;
+    var rd = normalizeFineDateGas_(rAll[ri].ReceivingDate || rAll[ri].CreatedAt);
+    if (rd) receivings.push({ row: rAll[ri], date: rd });
+  }
+  receivings.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+
+  for (var i = 0; i < handovers.length; i++) {
+    var h = handovers[i];
+    var riderId = String(h.row.RiderID || h.row.Rider_ID || '').trim().toUpperCase();
+    if (!riderId) continue;
+    var rider = lookupRiderByIdGas_(ctxDb, riderId);
+    var nextHandoverDate = handovers[i + 1] ? handovers[i + 1].date : '';
+    var endDate = '';
+    for (var j = 0; j < receivings.length; j++) {
+      var recItem = receivings[j];
+      var recRid = String(recItem.row.RiderID || recItem.row.Rider_ID || '').trim().toUpperCase();
+      if (recItem.date >= h.date && (recRid === riderId || !recItem.row.RiderID)) {
+        endDate = recItem.date;
+        break;
+      }
+    }
+    if (!endDate && nextHandoverDate && nextHandoverDate >= h.date) {
+      endDate = nextHandoverDate;
+    }
+    candidates.push({
+      riderId: riderId,
+      riderName: String(h.row.RiderName || (rider && rider.FullName) || ''),
+      riderMobile: String((rider && rider.Mobile) || ''),
+      bikeId: String(bike.BikeID || ''),
+      bikeNumber: bikeReg,
+      bikeBrand: bikeBrand,
+      companyName: String(h.row.BikeOwner || (rider && rider.BikeOwner) || bikeOwner || 'FLEDX Delivery Service'),
+      projectName: String(h.row.Project || (rider && rider.Project) || ''),
+      startDate: h.date,
+      endDate: endDate
+    });
+  }
+
+  function hasOpenWindow(rid) {
+    for (var c = 0; c < candidates.length; c++) {
+      if (candidates[c].riderId === rid && !candidates[c].endDate) return true;
+    }
+    return false;
+  }
+
+  var lives = ctxDb.Live_Assigned_Bikes || [];
+  for (var li = 0; li < lives.length; li++) {
+    var live = lives[li];
+    if (String(live.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (!matchesBike(live)) continue;
+    if (String(live.AssignmentStatus || '').trim().toUpperCase() !== 'ACTIVE') continue;
+    var lRid = String(live.RiderID || live.Rider_ID || '').trim().toUpperCase();
+    if (!lRid || hasOpenWindow(lRid)) continue;
+    var lRider = lookupRiderByIdGas_(ctxDb, lRid);
+    var startDate = normalizeFineDateGas_(live.AssignedDate || live.UpdatedAt);
+    if (!startDate) continue;
+    candidates.push({
+      riderId: lRid,
+      riderName: String(live.RiderName || (lRider && lRider.FullName) || ''),
+      riderMobile: String((lRider && lRider.Mobile) || ''),
+      bikeId: String(bike.BikeID || live.BikeID || ''),
+      bikeNumber: bikeReg || String(live.RegistrationNumber || ''),
+      bikeBrand: bikeBrand,
+      companyName: String((lRider && lRider.BikeOwner) || bikeOwner || 'FLEDX Delivery Service'),
+      projectName: String((lRider && lRider.Project) || ''),
+      startDate: startDate,
+      endDate: ''
+    });
+  }
+
+  return candidates;
+}
+
+function matchFineToBikeAndRiderGas_(ctxDb, fineRow) {
+  var plateNumber = String(fineRow.plateNumber || '');
+  var bike = lookupBikeByPlateGas_(ctxDb, plateNumber);
+  if (!bike) {
+    return {
+      matched: false,
+      matchStatus: 'UNMATCHED_BIKE',
+      unmatchedReason: 'Plate "' + plateNumber + '" was not found in active fleet bikes.',
+      bikeId: '',
+      bikeNumber: plateNumber,
+      bikeBrand: '',
+      riderId: '',
+      riderName: '',
+      riderMobile: '',
+      companyName: '',
+      projectName: '',
+      assignmentStartDate: '',
+      assignmentEndDate: ''
+    };
+  }
+
+  var bikeId = String(bike.BikeID || '').trim();
+  var bikeNumber = String(bike.RegistrationNumber || plateNumber).trim();
+  var bikeBrand = String(bike.BikeBrand || '').trim();
+  var bikeCompany = String(bike.BikeOwner || 'FLEDX Delivery Service').trim();
+  var fineDate = normalizeFineDateGas_(fineRow.originalFineDate);
+
+  var windows = buildAssignmentWindowsGas_(ctxDb, bike);
+  var uniqueMap = {};
+  var uniqueList = [];
+  var distinctRiders = {};
+  var distinctCount = 0;
+
+  for (var wi = 0; wi < windows.length; wi++) {
+    var w = windows[wi];
+    if (!fineDate || !w.startDate || fineDate < w.startDate || (w.endDate && fineDate > w.endDate)) {
+      continue;
+    }
+    var k = w.riderId + '|' + w.startDate + '|' + w.endDate;
+    if (!uniqueMap[k]) {
+      uniqueMap[k] = true;
+      uniqueList.push(w);
+      if (!distinctRiders[w.riderId]) {
+        distinctRiders[w.riderId] = true;
+        distinctCount++;
+      }
+    }
+  }
+
+  if (distinctCount > 1) {
+    return {
+      matched: false,
+      matchStatus: 'AMBIGUOUS_OVERLAP',
+      unmatchedReason: 'Multiple overlapping rider assignments found on ' + fineDate + ' for bike ' + bikeNumber + ' (' + Object.keys(distinctRiders).join(', ') + ').',
+      bikeId: bikeId,
+      bikeNumber: bikeNumber,
+      bikeBrand: bikeBrand,
+      riderId: '',
+      riderName: '',
+      riderMobile: '',
+      companyName: bikeCompany,
+      projectName: '',
+      assignmentStartDate: '',
+      assignmentEndDate: ''
+    };
+  }
+
+  var chosen = uniqueList.length > 0 ? uniqueList[0] : null;
+
+  if (!chosen) {
+    var lives = ctxDb.Live_Assigned_Bikes || [];
+    var activeRows = [];
+    var activeRidSet = {};
+    for (var ai = 0; ai < lives.length; ai++) {
+      var a = lives[ai];
+      if (String(a.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      if (String(a.AssignmentStatus || '').trim().toUpperCase() !== 'ACTIVE') continue;
+      var aBid = String(a.BikeID || a.Bike_ID || '').trim();
+      var aPlate = a.RegistrationNumber || a.BikeNumber || a.Plate_Number;
+      if ((bikeId && aBid.toUpperCase() === bikeId.toUpperCase()) || doFinePlatesMatch_(aPlate, bikeNumber)) {
+        var rIdKey = String(a.RiderID || a.Rider_ID || '').trim().toUpperCase();
+        if (rIdKey) {
+          activeRows.push(a);
+          activeRidSet[rIdKey] = true;
+        }
+      }
+    }
+    var activeRidKeys = Object.keys(activeRidSet);
+    if (activeRidKeys.length === 1) {
+      var al = activeRows[0];
+      var ar = lookupRiderByIdGas_(ctxDb, activeRidKeys[0]);
+      chosen = {
+        riderId: activeRidKeys[0],
+        riderName: String(al.RiderName || (ar && ar.FullName) || ''),
+        riderMobile: String((ar && ar.Mobile) || ''),
+        bikeId: bikeId,
+        bikeNumber: bikeNumber,
+        bikeBrand: bikeBrand,
+        companyName: String((ar && ar.BikeOwner) || bikeCompany),
+        projectName: String((ar && ar.Project) || ''),
+        startDate: normalizeFineDateGas_(al.AssignedDate || al.UpdatedAt) || fineDate,
+        endDate: ''
+      };
+    }
+  }
+
+  if (!chosen) {
+    var openWins = [];
+    var openSet = {};
+    for (var oi = 0; oi < windows.length; oi++) {
+      var ow = windows[oi];
+      if (!ow.endDate && (!fineDate || ow.startDate <= fineDate)) {
+        openWins.push(ow);
+        openSet[ow.riderId] = true;
+      }
+    }
+    if (Object.keys(openSet).length === 1) {
+      chosen = openWins[0];
+    }
+  }
+
+  if (!chosen) {
+    return {
+      matched: false,
+      matchStatus: 'UNMATCHED_ASSIGNMENT',
+      unmatchedReason: 'Bike ' + bikeNumber + ' matched, but no rider could be resolved for fine date ' + (fineDate || 'unknown') + '.',
+      bikeId: bikeId,
+      bikeNumber: bikeNumber,
+      bikeBrand: bikeBrand,
+      riderId: '',
+      riderName: '',
+      riderMobile: '',
+      companyName: bikeCompany,
+      projectName: '',
+      assignmentStartDate: '',
+      assignmentEndDate: ''
+    };
+  }
+
+  return {
+    matched: true,
+    matchStatus: 'MATCHED',
+    unmatchedReason: '',
+    bikeId: chosen.bikeId,
+    bikeNumber: chosen.bikeNumber,
+    bikeBrand: chosen.bikeBrand,
+    riderId: chosen.riderId,
+    riderName: chosen.riderName,
+    riderMobile: chosen.riderMobile,
+    companyName: chosen.companyName || bikeCompany,
+    projectName: chosen.projectName,
+    assignmentStartDate: chosen.startDate,
+    assignmentEndDate: chosen.endDate
+  };
+}
+
+function detectDuplicateFineGas_(existingFines, fineNumber, source) {
+  var targetNum = String(fineNumber || '').trim().toUpperCase();
+  var targetSrc = String(source || '').trim().toUpperCase();
+  if (!targetNum) {
+    return { isDuplicate: false, existingFineId: '', existingFineNumber: '', existingSource: '', previousImportId: '', existingInvoiceNumber: '' };
+  }
+  for (var i = 0; i < existingFines.length; i++) {
+    var f = existingFines[i];
+    if (String(f.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    var fNum = String(f.Fine_Number || f.FineNumber || '').trim().toUpperCase();
+    var fSrc = String(f.Source || '').trim().toUpperCase();
+    if (fNum !== targetNum) continue;
+    if (!targetSrc || !fSrc || fSrc === targetSrc) {
+      return {
+        isDuplicate: true,
+        existingFineId: String(f.Fine_ID || ''),
+        existingFineNumber: String(f.Fine_Number || fineNumber),
+        existingSource: String(f.Source || source),
+        previousImportId: String(f.Import_ID || ''),
+        existingInvoiceNumber: String(f.Invoice_Number || '')
+      };
+    }
+  }
+  return { isDuplicate: false, existingFineId: '', existingFineNumber: '', existingSource: '', previousImportId: '', existingInvoiceNumber: '' };
+}
+
+function getRiderActiveAssignedBikesGas_(ctxDb, riderId) {
+  var target = String(riderId || '').trim().toUpperCase();
+  if (!target) return [];
+  var lives = ctxDb.Live_Assigned_Bikes || [];
+  var bikes = ctxDb.Bikes || [];
+  var out = [];
+  for (var i = 0; i < lives.length; i++) {
+    var a = lives[i];
+    if (String(a.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (String(a.AssignmentStatus || '').trim().toUpperCase() !== 'ACTIVE') continue;
+    if (String(a.RiderID || a.Rider_ID || '').trim().toUpperCase() !== target) continue;
+    var liveBikeId = String(a.BikeID || a.Bike_ID || '').trim().toUpperCase();
+    var liveReg = String(a.RegistrationNumber || a.BikeNumber || a.Plate_Number || '').trim();
+    var bikeRec = null;
+    for (var bi = 0; bi < bikes.length; bi++) {
+      var b = bikes[bi];
+      if (String(b.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      if ((liveBikeId && String(b.BikeID || b.Bike_ID || '').trim().toUpperCase() === liveBikeId) ||
+          (liveReg && doFinePlatesMatch_(b.RegistrationNumber || b.BikeNumber || b.Plate_Number, liveReg))) {
+        bikeRec = b;
+        break;
+      }
+    }
+    var resolvedBid = String((bikeRec && bikeRec.BikeID) || liveBikeId || '').trim().toUpperCase();
+    var plates = [];
+    if (liveReg) plates.push(liveReg);
+    if (bikeRec && bikeRec.RegistrationNumber) plates.push(String(bikeRec.RegistrationNumber).trim());
+    if (bikeRec && bikeRec.BikeNumber) plates.push(String(bikeRec.BikeNumber).trim());
+    if (bikeRec && bikeRec.Plate_Number) plates.push(String(bikeRec.Plate_Number).trim());
+    out.push({ bikeId: resolvedBid, plates: plates, bikeBrand: String((bikeRec && bikeRec.BikeBrand) || '') });
+  }
+  return out;
+}
+
+function isRiderAuthorizedForFineGas_(ctxDb, fine, riderId) {
+  var target = String(riderId || '').trim().toUpperCase();
+  if (!target) return false;
+  if (String(fine.Is_Deleted || '').toUpperCase() === 'TRUE') return false;
+
+  var rawAssigned = String(fine.Rider_ID || fine.RiderID || '').trim().toUpperCase();
+  var ignored = { UNMATCHED: true, 'N/A': true, NONE: true, '-': true, NULL: true };
+  var assigned = ignored[rawAssigned] ? '' : rawAssigned;
+  if (assigned === target) return true;
+  if (assigned && assigned !== target) return false;
+
+  var fineDate = normalizeFineDateGas_(fine.Original_Fine_Date || fine.Fine_Date);
+  var finePlates = [];
+  var rawList = [fine.Plate_Number, fine.Bike_Number, fine.Original_Plate_Number, fine.RegistrationNumber];
+  for (var pi = 0; pi < rawList.length; pi++) {
+    var ps = String(rawList[pi] === undefined || rawList[pi] === null ? '' : rawList[pi]).trim();
+    if (ps) finePlates.push(ps);
+  }
+  var primaryPlate = finePlates[0] || '';
+  if (fineDate && primaryPlate) {
+    var m = matchFineToBikeAndRiderGas_(ctxDb, { plateNumber: primaryPlate, originalFineDate: fineDate });
+    if (m.matched) return String(m.riderId).toUpperCase() === target;
+  }
+
+  var activeBikes = getRiderActiveAssignedBikesGas_(ctxDb, target);
+  if (activeBikes.length === 0) return false;
+  var fineBikeId = String(fine.Bike_ID || fine.BikeID || '').trim().toUpperCase();
+  for (var abi = 0; abi < activeBikes.length; abi++) {
+    var ab = activeBikes[abi];
+    if (fineBikeId && ab.bikeId && fineBikeId === ab.bikeId) return true;
+    for (var fp = 0; fp < finePlates.length; fp++) {
+      for (var ap = 0; ap < ab.plates.length; ap++) {
+        if (doFinePlatesMatch_(finePlates[fp], ab.plates[ap])) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function getFineSettingsGas_() {
+  var map = getSettingsMap_();
+  var raw = map.FINE_SETTINGS_JSON;
+  var out = {};
+  var defKeys = Object.keys(FINE_DEFAULT_SETTINGS_);
+  for (var i = 0; i < defKeys.length; i++) {
+    out[defKeys[i]] = FINE_DEFAULT_SETTINGS_[defKeys[i]];
+  }
+  if (raw) {
+    try {
+      var parsed = JSON.parse(String(raw));
+      if (parsed && typeof parsed === 'object') {
+        var pKeys = Object.keys(parsed);
+        for (var j = 0; j < pKeys.length; j++) {
+          out[pKeys[j]] = parsed[pKeys[j]];
+        }
+      }
+    } catch (e) {}
+  }
+  return out;
+}
+
+function buildFineInvoiceViewModelGas_(fine, invoice, payment, settings) {
+  var cfg = settings || getFineSettingsGas_();
+  var orig = fineRound2_(fine.Amount);
+  var late = fineRound2_(fine.Late_Charges);
+  var total = fineRound2_(fine.Total_Amount || (orig + late));
+  var afterDiscount = (fine.Total_Amount_After_Discount !== undefined && fine.Total_Amount_After_Discount !== '')
+    ? fineRound2_(fine.Total_Amount_After_Discount)
+    : total;
+  var impliedDiff = fineRound2_(Math.max(0, total - afterDiscount));
+  var paymentStatusRaw = String(fine.FLEDX_Payment_Status || (payment && payment.Verification_Status) || 'Unpaid');
+  var paidAmt = fineRound2_((payment && payment.Paid_Amount !== undefined && payment.Paid_Amount !== '') ? payment.Paid_Amount : (fine.Paid_Amount || 0));
+
+  return {
+    invoiceNumber: String((invoice && invoice.Invoice_Number) || fine.Invoice_Number || ('INV-FINE-' + (fine.Fine_Number || '0'))),
+    fineId: String(fine.Fine_ID || ''),
+    fineNumber: String(fine.Fine_Number || ''),
+    invoiceDate: String((invoice && invoice.Created_At) || fine.Created_At || '').slice(0, 10) || todayDubai_(),
+    reportingMonth: String(fine.Reporting_Month || ''),
+    reportingYear: Number(fine.Reporting_Year || new Date().getFullYear()),
+    reportingPeriod: String(fine.Reporting_Period || ((fine.Reporting_Month || '') + ' ' + (fine.Reporting_Year || '')).trim()),
+    companyName: String(fine.Company_Name || cfg.companyName),
+    companyLogoUrl: String(cfg.companyLogoUrl || FINE_DEFAULT_SETTINGS_.companyLogoUrl),
+    companyAddress: String(cfg.companyAddress),
+    companyContactInfo: String(cfg.companyContactInfo),
+    companyEmail: String(cfg.companyEmail),
+    invoiceFooterText: String(cfg.invoiceFooterText),
+    riderFullName: String(fine.Rider_Name || 'Unmatched Rider'),
+    riderId: String(fine.Rider_ID || '\u2014'),
+    riderMobile: String(fine.Rider_Mobile || '\u2014'),
+    bikeNumber: String(fine.Bike_Number || fine.Plate_Number || '\u2014'),
+    bikeBrand: String(fine.Bike_Brand || '\u2014'),
+    projectName: String(fine.Project_Name || '\u2014'),
+    authoritySource: String(fine.Source || '\u2014'),
+    fineDate: String(fine.Original_Fine_Date || '\u2014'),
+    fineTime: String(fine.Ticket_Time || '\u2014'),
+    plateNumber: String(fine.Plate_Number || '\u2014'),
+    plateSource: String(fine.Plate_Source || '\u2014'),
+    plateColor: String(fine.Plate_Color || '\u2014'),
+    plateKind: String(fine.Plate_Kind || '\u2014'),
+    ticketType: String(fine.Ticket_Type || '\u2014'),
+    fineLocation: String(fine.Fine_Location || '\u2014'),
+    fineDescription: String(fine.Fine_Description || '\u2014'),
+    driverTrafficFileNumber: String(fine.Driver_Traffic_File_Number || '\u2014'),
+    vehicleOwnerTrafficFileNumber: String(fine.Vehicle_Owner_Traffic_File_Number || '\u2014'),
+    originalAmount: orig,
+    discountRate: String(fine.Discount_Rate || '0%'),
+    discountedSavingsNote: impliedDiff > 0 ? ('-' + impliedDiff.toFixed(2) + ' AED (Authority Provided)') : '0.00 AED',
+    lateCharges: late,
+    totalFineAmount: total,
+    totalAmountAfterDiscount: afterDiscount,
+    blackPoints: Math.max(0, Math.round(Number(fine.Black_Points || 0))),
+    blackPointsExpiryDate: String(fine.Black_Points_Expiry_Date || '\u2014'),
+    transferEligibility: String(fine.Transfer_Eligibility || 'Under Review'),
+    transferStatus: String(fine.Transfer_Status || 'Pending'),
+    transferDate: String(fine.Transfer_Date || ''),
+    transferReference: String(fine.Transfer_Reference || ''),
+    transferRemarks: String(fine.Transfer_Remarks || ''),
+    authorityStatus: String(fine.Authority_Status || fine.Status || 'Unpayable'),
+    fledxPaymentStatus: paymentStatusRaw,
+    paymentAmount: paidAmt,
+    paymentVerificationStatus: String((payment && payment.Verification_Status) || fine.Payment_Verification_Status || 'Not Submitted'),
+    paymentDate: String((payment && payment.Payment_Date) || fine.Payment_Date || '\u2014'),
+    paymentRejectionReason: String((payment && payment.Rejection_Reason) || fine.Payment_Rejection_Reason || '')
+  };
+}
+
+function appendRowsBatchGas_(sheetName, objs) {
+  if (!objs || objs.length === 0) return;
+  var sheet = ensureSheetWithHeaders_(sheetName);
+  var lastCol = sheet.getLastColumn();
+  var headers = lastCol > 0
+    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
+    : (FLEDX_HEADERS[sheetName] || Object.keys(objs[0]));
+  var rows2d = [];
+  for (var i = 0; i < objs.length; i++) {
+    var obj = objs[i];
+    var rArr = [];
+    for (var c = 0; c < headers.length; c++) {
+      var val = obj[headers[c]];
+      rArr.push(val !== undefined && val !== null ? val : '');
+    }
+    rows2d.push(rArr);
+  }
+  var startRow = Math.max(2, sheet.getLastRow() + 1);
+  sheet.getRange(startRow, 1, rows2d.length, headers.length).setValues(rows2d);
+}
+
+function buildBlackPointsObjGas_(fine, existingBp, ts, updatedBy) {
+  return {
+    BP_ID: (existingBp && existingBp.BP_ID) || ('FBP-' + String(fine.Fine_ID || '').replace(/^FIN-/, '')),
+    Fine_ID: fine.Fine_ID,
+    Fine_Number: fine.Fine_Number || '',
+    Invoice_Number: fine.Invoice_Number || '',
+    Rider_ID: fine.Rider_ID || '',
+    Rider_Name: fine.Rider_Name || '',
+    Bike_ID: fine.Bike_ID || '',
+    Bike_Number: fine.Bike_Number || fine.Plate_Number || '',
+    Company_Name: fine.Company_Name || '',
+    Project_Name: fine.Project_Name || '',
+    Reporting_Period: fine.Reporting_Period || '',
+    Original_Fine_Date: fine.Original_Fine_Date || '',
+    Black_Points: Number(fine.Black_Points || 0),
+    Black_Points_Expiry_Date: fine.Black_Points_Expiry_Date || '',
+    Transfer_Eligibility: fine.Transfer_Eligibility || 'Under Review',
+    Transfer_Status: fine.Transfer_Status || 'Pending',
+    Transfer_Date: fine.Transfer_Date || '',
+    Transfer_Reference: fine.Transfer_Reference || '',
+    Transfer_Remarks: fine.Transfer_Remarks || '',
+    Updated_By: updatedBy,
+    Updated_At: ts
+  };
+}
+
+function upsertBlackPointsGas_(fine, ts, updatedBy) {
+  ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_BLACK_POINTS);
+  var existing = findRowObj_(FLEDX_SHEETS.FINE_BLACK_POINTS, 'Fine_ID', fine.Fine_ID);
+  var rec = buildBlackPointsObjGas_(fine, existing, ts, updatedBy);
+  if (existing && existing._rowIndex) {
+    updateRowObj_(FLEDX_SHEETS.FINE_BLACK_POINTS, existing._rowIndex, rec);
+  } else {
+    appendRowObj_(FLEDX_SHEETS.FINE_BLACK_POINTS, rec);
+  }
+  return rec;
+}
+
+function buildInvoiceObjGas_(fine, existingInv, settings, invSeqNum, ts) {
+  var invNo = String(fine.Invoice_Number || (existingInv && existingInv.Invoice_Number) || '') ||
+    ('INV-FIN-' + String(fine.Reporting_Year || new Date().getFullYear()) + '-' + String(invSeqNum));
+  fine.Invoice_Number = invNo;
+  return {
+    Invoice_ID: (existingInv && existingInv.Invoice_ID) || ('FINV-' + String(fine.Fine_ID || '').replace(/^FIN-/, '')),
+    Invoice_Number: invNo,
+    Fine_ID: fine.Fine_ID,
+    Fine_Number: fine.Fine_Number || '',
+    Import_ID: fine.Import_ID || '',
+    Reporting_Month: fine.Reporting_Month || '',
+    Reporting_Year: fine.Reporting_Year || '',
+    Reporting_Period: fine.Reporting_Period || '',
+    Original_Fine_Date: fine.Original_Fine_Date || '',
+    Company_Name: fine.Company_Name || settings.companyName,
+    Rider_ID: fine.Rider_ID || '',
+    Rider_Name: fine.Rider_Name || '',
+    Rider_Mobile: fine.Rider_Mobile || '',
+    Bike_ID: fine.Bike_ID || '',
+    Bike_Number: fine.Bike_Number || fine.Plate_Number || '',
+    Bike_Brand: fine.Bike_Brand || '',
+    Project_Name: fine.Project_Name || '',
+    Original_Amount_AED: Number(fine.Amount || 0),
+    Discount_Rate: fine.Discount_Rate || '',
+    Late_Charges_AED: Number(fine.Late_Charges || 0),
+    Total_Amount_AED: Number(fine.Total_Amount || 0),
+    Total_After_Discount_AED: Number(fine.Total_Amount_After_Discount !== undefined && fine.Total_Amount_After_Discount !== '' ? fine.Total_Amount_After_Discount : (fine.Total_Amount || 0)),
+    Black_Points: Number(fine.Black_Points || 0),
+    Black_Points_Expiry_Date: fine.Black_Points_Expiry_Date || '',
+    Transfer_Eligibility: fine.Transfer_Eligibility || 'Under Review',
+    Transfer_Status: fine.Transfer_Status || 'Pending',
+    Authority_Status: fine.Status || '',
+    FLEDX_Payment_Status: fine.FLEDX_Payment_Status || 'Unpaid',
+    PDF_URL: '',
+    Created_At: (existingInv && existingInv.Created_At) || ts,
+    Updated_At: ts
+  };
+}
+
+function ensureInvoiceForFineGas_(fine, ts) {
+  ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_INVOICES);
+  var settings = getFineSettingsGas_();
+  var allInv = getAllRows_(FLEDX_SHEETS.FINE_INVOICES);
+  var existing = null;
+  for (var i = 0; i < allInv.length; i++) {
+    if (String(allInv[i].Fine_ID || '') === String(fine.Fine_ID || '')) {
+      existing = allInv[i];
+      break;
+    }
+  }
+  var rec = buildInvoiceObjGas_(fine, existing, settings, allInv.length + 1001, ts);
+  if (existing && existing._rowIndex) {
+    updateRowObj_(FLEDX_SHEETS.FINE_INVOICES, existing._rowIndex, rec);
+  } else {
+    appendRowObj_(FLEDX_SHEETS.FINE_INVOICES, rec);
+  }
+  return rec;
+}
+
+function appendFineAuditGas_(entry) {
+  appendRowObj_(FLEDX_SHEETS.FINE_AUDIT_LOG, {
+    Audit_ID: generateId_('FAUD'),
+    Fine_ID: entry.fineId,
+    Fine_Number: entry.fineNumber || '',
+    Action: entry.action,
+    Performed_By: entry.performedBy,
+    Details: entry.details,
+    Previous_Value: entry.previousValue || '',
+    New_Value: entry.newValue || '',
+    Created_At: entry.ts || nowDubai_()
+  });
+}
+
+function filterFinesListGas_(rows, filters) {
+  var flt = filters || {};
+  function clean(v) { return String(v === undefined || v === null ? '' : v).trim().toLowerCase(); }
+  var fSearch = clean(flt.search);
+  var fMonth = clean(flt.reportingMonth);
+  var fYear = clean(flt.reportingYear);
+  var fPeriod = clean(flt.reportingPeriod);
+  var fDateFrom = String(flt.fineDateFrom || '').trim();
+  var fDateTo = String(flt.fineDateTo || '').trim();
+  var fCompany = clean(flt.company);
+  var fProject = clean(flt.project);
+  var fRiderId = clean(flt.riderId);
+  var fRiderName = clean(flt.riderName);
+  var fBike = clean(flt.bikeNumber);
+  var fBrand = clean(flt.bikeBrand);
+  var fSource = clean(flt.source);
+  var fAuthStatus = clean(flt.authorityStatus);
+  var fPayStatus = clean(flt.fledxPaymentStatus);
+  var fVerifyStatus = clean(flt.verificationStatus);
+  var fHasBp = String(flt.hasBlackPoints || 'ALL').trim().toUpperCase();
+  var fEligibility = clean(flt.transferEligibility);
+  var fTransferStatus = clean(flt.transferStatus);
+  var fMatchStatus = clean(flt.matchStatus);
+  var minAmt = flt.minAmount !== undefined && flt.minAmount !== '' ? Number(flt.minAmount) : null;
+  var maxAmt = flt.maxAmount !== undefined && flt.maxAmount !== '' ? Number(flt.maxAmount) : null;
+
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (fMonth && fMonth !== 'all' && clean(r.Reporting_Month) !== fMonth) continue;
+    if (fYear && fYear !== 'all' && String(r.Reporting_Year || '') !== fYear) continue;
+    if (fPeriod && fPeriod !== 'all' && clean(r.Reporting_Period) !== fPeriod) continue;
+
+    var origDate = String(r.Original_Fine_Date || '');
+    if (fDateFrom && (!origDate || origDate < fDateFrom)) continue;
+    if (fDateTo && (!origDate || origDate > fDateTo)) continue;
+
+    if (fCompany && fCompany !== 'all' && clean(r.Company_Name) !== fCompany) continue;
+    if (fProject && fProject !== 'all' && clean(r.Project_Name) !== fProject) continue;
+    if (fRiderId && clean(r.Rider_ID).indexOf(fRiderId) === -1) continue;
+    if (fRiderName && clean(r.Rider_Name).indexOf(fRiderName) === -1) continue;
+    if (fBike && clean(r.Bike_Number).indexOf(fBike) === -1 && clean(r.Plate_Number).indexOf(fBike) === -1) continue;
+    if (fBrand && fBrand !== 'all' && clean(r.Bike_Brand) !== fBrand) continue;
+    if (fSource && fSource !== 'all' && clean(r.Source) !== fSource) continue;
+    if (fAuthStatus && fAuthStatus !== 'all' && clean(r.Status) !== fAuthStatus) continue;
+    if (fPayStatus && fPayStatus !== 'all' && clean(r.FLEDX_Payment_Status) !== fPayStatus) continue;
+    if (fVerifyStatus && fVerifyStatus !== 'all' && clean(r.Payment_Verification_Status) !== fVerifyStatus) continue;
+
+    var bp = Number(r.Black_Points || 0);
+    if (fHasBp === 'WITH_POINTS' && bp <= 0) continue;
+    if (fHasBp === 'ZERO' && bp > 0) continue;
+
+    if (fEligibility && fEligibility !== 'all' && clean(r.Transfer_Eligibility) !== fEligibility) continue;
+    if (fTransferStatus && fTransferStatus !== 'all' && clean(r.Transfer_Status) !== fTransferStatus) continue;
+    if (fMatchStatus && fMatchStatus !== 'all') {
+      var ms = clean(r.Match_Status);
+      var isMatched = ms === 'matched' || ms === 'manually_matched' || Boolean(String(r.Rider_ID || '').trim());
+      if (fMatchStatus === 'matched' && !isMatched) continue;
+      if (fMatchStatus === 'unmatched' && isMatched) continue;
+      if (fMatchStatus !== 'matched' && fMatchStatus !== 'unmatched' && ms !== fMatchStatus) continue;
+    }
+
+    var effAmt = Number(r.Total_Amount_After_Discount !== undefined && r.Total_Amount_After_Discount !== '' ? r.Total_Amount_After_Discount : (r.Total_Amount || 0));
+    if (minAmt !== null && isFinite(minAmt) && effAmt < minAmt) continue;
+    if (maxAmt !== null && isFinite(maxAmt) && effAmt > maxAmt) continue;
+
+    if (fSearch) {
+      var hay = [
+        r.Fine_ID, r.Fine_Number, r.Invoice_Number, r.Plate_Number,
+        r.Bike_Number, r.Rider_ID, r.Rider_Name, r.Company_Name,
+        r.Project_Name, r.Fine_Description, r.Fine_Location, r.Source
+      ].map(function (x) { return String(x || '').toLowerCase(); }).join(' ');
+      if (hay.indexOf(fSearch) === -1) continue;
+    }
+    out.push(r);
+  }
+  return out;
+}
+
+function parseDisputeHistoryGas_(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    var parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function appendDisputeHistoryGas_(existingJson, entry) {
+  var list = parseDisputeHistoryGas_(existingJson);
+  list.push(entry);
+  return JSON.stringify(list);
+}
+
+function normalizeDisputeStatusGas_(raw) {
+  var s = String(raw || '').trim().toLowerCase();
+  if (s === 'under review' || s === 'under_review' || s === 'in review') return 'Under Review';
+  if (s === 'approved' || s === 'accepted') return 'Approved';
+  if (s === 'rejected' || s === 'declined') return 'Rejected';
+  if (s === 'resolved' || s === 'closed') return 'Resolved';
+  return 'Pending';
+}
+
+function mapDisputeStatusToFineStatusGas_(status) {
+  if (status === 'Pending') return 'DISPUTED';
+  if (status === 'Under Review') return 'UNDER_REVIEW';
+  if (status === 'Approved') return 'DISPUTE_APPROVED';
+  if (status === 'Rejected') return 'DISPUTE_REJECTED';
+  return 'RESOLVED';
+}
+
+/* ============================================================================
+ * HANDLERS FOR ALL 20 FINE MANAGEMENT ACTIONS
+ * ============================================================================ */
+
+function handleAdminPreviewFineImport_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var period = buildFineReportingPeriod_(String(payload.ReportingMonth || ''), payload.ReportingYear);
+  var parsed = parseIncomingFinePayloadGas_(payload);
+
+  ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_RECORDS);
+  var existingFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+  var ctxDb = getFineMatchingContextGas_();
+
+  var seenInFile = {};
+  var previewRows = [];
+  var matchedCount = 0;
+  var unmatchedCount = 0;
+  var duplicateCount = 0;
+  var invalidCount = 0;
+  var totalOrig = 0;
+  var totalDisc = 0;
+  var totalBp = 0;
+
+  for (var i = 0; i < parsed.rows.length; i++) {
+    var row = parsed.rows[i];
+    var fileKey = String(row.fineNumber || '').toUpperCase() + '||' + String(row.source || '').toUpperCase();
+    var inFileDup = row.fineNumber ? Boolean(seenInFile[fileKey]) : false;
+    if (row.fineNumber) seenInFile[fileKey] = true;
+
+    var dup = inFileDup
+      ? {
+          isDuplicate: true,
+          existingFineId: 'IN_SAME_FILE',
+          existingFineNumber: row.fineNumber,
+          existingSource: row.source,
+          previousImportId: 'CURRENT_FILE',
+          existingInvoiceNumber: ''
+        }
+      : detectDuplicateFineGas_(existingFines, row.fineNumber, row.source);
+
+    var match = matchFineToBikeAndRiderGas_(ctxDb, row);
+    var classification = 'MATCHED';
+    if (!row.isValid) {
+      classification = 'INVALID';
+      invalidCount++;
+    } else if (dup.isDuplicate) {
+      classification = 'DUPLICATE';
+      duplicateCount++;
+    } else if (!match.matched) {
+      classification = 'UNMATCHED';
+      unmatchedCount++;
+    } else {
+      matchedCount++;
+    }
+
+    totalOrig += Number(row.amount || 0);
+    totalDisc += Number(row.totalAmountAfterDiscount || 0);
+    totalBp += Number(row.blackPoints || 0);
+
+    var copy = {};
+    var rk = Object.keys(row);
+    for (var j = 0; j < rk.length; j++) copy[rk[j]] = row[rk[j]];
+    copy.classification = classification;
+    copy.duplicate = dup;
+    copy.match = match;
+    previewRows.push(copy);
+  }
+
+  return jsonOk_('Fine import preview generated.', {
+    summary: {
+      worksheetName: parsed.worksheetName,
+      reportingMonth: period.reportingMonth,
+      reportingYear: period.reportingYear,
+      reportingPeriod: period.reportingPeriod,
+      detectedColumns: parsed.detectedColumns,
+      missingColumns: parsed.missingColumns,
+      totalRows: previewRows.length,
+      matchedCount: matchedCount,
+      unmatchedCount: unmatchedCount,
+      duplicateCount: duplicateCount,
+      invalidCount: invalidCount,
+      totalOriginalAmount: fineRound2_(totalOrig),
+      totalAfterDiscount: fineRound2_(totalDisc),
+      totalBlackPoints: totalBp
+    },
+    rows: previewRows
+  });
+}
+
+function handleAdminCommitFineImport_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var fileName = String(payload.FileName || 'fines.xlsx').trim();
+    var duplicateMode = String(payload.DuplicateMode || 'SKIP').toUpperCase();
+    var period = buildFineReportingPeriod_(String(payload.ReportingMonth || ''), payload.ReportingYear);
+    var parsed = parseIncomingFinePayloadGas_(payload);
+
+    if (parsed.rows.length === 0) {
+      return jsonErr_('No data rows found in "' + fileName + '". Detected columns: ' + (parsed.detectedColumns.slice(0, 8).join(', ') || 'None') + '.');
+    }
+    if (parsed.validRows === 0) {
+      var firstErr = (parsed.rows[0] && parsed.rows[0].validationErrors && parsed.rows[0].validationErrors.join(', ')) || 'Missing required columns';
+      return jsonErr_('0 valid fine rows could be parsed (' + firstErr + '). Ensure the file contains Fine Number, Plate Number, and Date columns.');
+    }
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_RECORDS);
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_IMPORT_HISTORY);
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_UNMATCHED);
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_INVOICES);
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_BLACK_POINTS);
+    ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_AUDIT_LOG);
+
+    var existingFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+    var existingInvoices = getAllRows_(FLEDX_SHEETS.FINE_INVOICES);
+    var existingBps = getAllRows_(FLEDX_SHEETS.FINE_BLACK_POINTS);
+    var existingUnmatched = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
+    var ctxDb = getFineMatchingContextGas_();
+    var settings = getFineSettingsGas_();
+
+    var fineById = {};
+    for (var fi = 0; fi < existingFines.length; fi++) {
+      fineById[String(existingFines[fi].Fine_ID || '')] = existingFines[fi];
+    }
+    var invByFineId = {};
+    for (var ii = 0; ii < existingInvoices.length; ii++) {
+      invByFineId[String(existingInvoices[ii].Fine_ID || '')] = existingInvoices[ii];
+    }
+    var bpByFineId = {};
+    for (var bi = 0; bi < existingBps.length; bi++) {
+      bpByFineId[String(existingBps[bi].Fine_ID || '')] = existingBps[bi];
+    }
+
+    var ts = nowDubai_();
+    var adminActor = String(admin.AdminEmail || admin.AdminID);
+    var importId = generateId_('FIMP');
+
+    var insertedCount = 0;
+    var updatedCount = 0;
+    var unmatchedCount = 0;
+    var duplicateSkippedCount = 0;
+    var invalidCount = 0;
+    var invSeq = existingInvoices.length + 1001;
+
+    var newFinesBatch = [];
+    var newInvoicesBatch = [];
+    var newBpsBatch = [];
+    var newUnmatchedBatch = [];
+    var newAuditBatch = [];
+    var duplicateDetails = [];
+    var notifiedRiderFines = {};
+    var seenInFile = {};
+
+    for (var rIdx = 0; rIdx < parsed.rows.length; rIdx++) {
+      var row = parsed.rows[rIdx];
+      if (!row.isValid) {
+        invalidCount++;
+        continue;
+      }
+
+      var fileKey = String(row.fineNumber || '').toUpperCase() + '||' + String(row.source || '').toUpperCase();
+      if (seenInFile[fileKey]) {
+        duplicateSkippedCount++;
+        continue;
+      }
+      seenInFile[fileKey] = true;
+
+      var dup = detectDuplicateFineGas_(existingFines, row.fineNumber, row.source);
+      if (dup.isDuplicate) {
+        duplicateDetails.push({
+          Fine_Number: row.fineNumber,
+          Source: row.source,
+          Previous_Import_ID: dup.previousImportId,
+          Existing_Fine_ID: dup.existingFineId,
+          Existing_Invoice_Number: dup.existingInvoiceNumber
+        });
+        if ((duplicateMode === 'UPDATE_EXISTING' || duplicateMode === 'REPLACE_EXISTING') && dup.existingFineId) {
+          var target = fineById[dup.existingFineId];
+          if (target) {
+            var upd = {
+              Is_Deleted: 'FALSE',
+              Status: row.authorityStatus || target.Status,
+              Authority_Status: row.authorityStatus || target.Authority_Status,
+              Discount_Rate: row.discountRate || target.Discount_Rate,
+              Discount_Expiry_Date: row.discountExpiryDate || target.Discount_Expiry_Date,
+              Amount: row.amount,
+              Late_Charges: row.lateCharges,
+              Total_Amount: row.totalAmount,
+              Total_Amount_After_Discount: row.totalAmountAfterDiscount,
+              Black_Points: row.blackPoints,
+              Black_Points_Expiry_Date: row.blackPointsExpiryDate || target.Black_Points_Expiry_Date,
+              Plate_Number: row.plateNumber || target.Plate_Number,
+              Fine_Location: row.fineLocation || target.Fine_Location,
+              Fine_Description: row.fineDescription || target.Fine_Description,
+              Reporting_Month: period.reportingMonth,
+              Reporting_Year: period.reportingYear,
+              Reporting_Period: period.reportingPeriod,
+              Updated_At: ts,
+              Last_Import_ID: importId
+            };
+            if (duplicateMode === 'REPLACE_EXISTING') {
+              var rematch = matchFineToBikeAndRiderGas_(ctxDb, row);
+              upd.Match_Status = rematch.matched ? 'MATCHED' : rematch.matchStatus;
+              upd.Unmatched_Reason = rematch.unmatchedReason;
+              upd.Bike_ID = rematch.bikeId;
+              upd.Bike_Number = rematch.bikeNumber;
+              upd.Bike_Brand = rematch.bikeBrand;
+              upd.Rider_ID = rematch.riderId;
+              upd.Rider_Name = rematch.riderName;
+              upd.Rider_Mobile = rematch.riderMobile;
+              upd.Company_Name = rematch.companyName || settings.companyName;
+              upd.Project_Name = rematch.projectName;
+              if (rematch.matched) {
+                for (var ui = 0; ui < existingUnmatched.length; ui++) {
+                  var uRow = existingUnmatched[ui];
+                  if (String(uRow.Fine_ID) === String(target.Fine_ID) && String(uRow.Resolution_Status) === 'OPEN') {
+                    updateRowObj_(FLEDX_SHEETS.FINE_UNMATCHED, uRow._rowIndex, {
+                      Resolution_Status: 'RESOLVED',
+                      Resolved_Rider_ID: rematch.riderId,
+                      Resolved_Bike_ID: rematch.bikeId,
+                      Resolved_By: adminActor,
+                      Resolved_At: ts
+                    });
+                  }
+                }
+              }
+            }
+            var mergedKeys = Object.keys(upd);
+            for (var mk = 0; mk < mergedKeys.length; mk++) {
+              target[mergedKeys[mk]] = upd[mergedKeys[mk]];
+            }
+            updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, target._rowIndex, upd);
+
+            var existingInv = invByFineId[String(target.Fine_ID)];
+            var invObj = buildInvoiceObjGas_(target, existingInv, settings, invSeq++, ts);
+            if (existingInv && existingInv._rowIndex) {
+              updateRowObj_(FLEDX_SHEETS.FINE_INVOICES, existingInv._rowIndex, invObj);
+            } else {
+              newInvoicesBatch.push(invObj);
+            }
+
+            var existingBp = bpByFineId[String(target.Fine_ID)];
+            var bpObj = buildBlackPointsObjGas_(target, existingBp, ts, adminActor);
+            if (existingBp && existingBp._rowIndex) {
+              updateRowObj_(FLEDX_SHEETS.FINE_BLACK_POINTS, existingBp._rowIndex, bpObj);
+            } else {
+              newBpsBatch.push(bpObj);
+            }
+
+            newAuditBatch.push({
+              Audit_ID: generateId_('FAUD'),
+              Fine_ID: String(target.Fine_ID),
+              Fine_Number: String(target.Fine_Number || ''),
+              Action: duplicateMode === 'REPLACE_EXISTING' ? 'FINE_REPLACED_FROM_SHEET' : 'DUPLICATE_CONTROLLED_UPDATE',
+              Performed_By: adminActor,
+              Details: (duplicateMode === 'REPLACE_EXISTING' ? 'Replaced fine fields and re-matched rider/bike' : 'Updated authority status/amounts') + ' during import ' + importId,
+              Previous_Value: '',
+              New_Value: '',
+              Created_At: ts
+            });
+            updatedCount++;
+          }
+        } else {
+          duplicateSkippedCount++;
+        }
+        continue;
+      }
+
+      var match = matchFineToBikeAndRiderGas_(ctxDb, row);
+      var fineId = generateId_('FIN') + '-' + (rIdx + 1);
+      var invNo = 'INV-FIN-' + period.reportingYear + '-' + String(invSeq++);
+
+      var fineRec = {
+        Fine_ID: fineId,
+        Import_ID: importId,
+        Invoice_Number: invNo,
+        Reporting_Month: period.reportingMonth,
+        Reporting_Year: period.reportingYear,
+        Reporting_Period: period.reportingPeriod,
+        Original_Fine_Date: row.originalFineDate,
+        Fine_Number: row.fineNumber,
+        Status: row.authorityStatus,
+        Authority_Status: row.authorityStatus,
+        Black_Points: row.blackPoints,
+        Black_Points_Expiry_Date: row.blackPointsExpiryDate,
+        Source: row.source,
+        Plate_Number: row.plateNumber,
+        Original_Plate_Number: row.plateNumber,
+        Plate_Source: row.plateSource,
+        Plate_Color: row.plateColor,
+        Plate_Kind: row.plateKind,
+        Ticket_Type: row.ticketType,
+        Ticket_Time: row.ticketTime,
+        Discount_Rate: row.discountRate,
+        Discount_Expiry_Date: row.discountExpiryDate,
+        Amount: row.amount,
+        Late_Charges: row.lateCharges,
+        Total_Amount: row.totalAmount,
+        Total_Amount_After_Discount: row.totalAmountAfterDiscount,
+        Fine_Location: row.fineLocation,
+        Fine_Description: row.fineDescription,
+        Driver_Traffic_File_Number: row.driverTrafficFileNumber,
+        Vehicle_Owner_Traffic_File_Number: row.vehicleOwnerTrafficFileNumber,
+        Match_Status: match.matched ? 'MATCHED' : match.matchStatus,
+        Unmatched_Reason: match.unmatchedReason,
+        Bike_ID: match.bikeId,
+        Bike_Number: match.bikeNumber,
+        Bike_Brand: match.bikeBrand,
+        Rider_ID: match.riderId,
+        Rider_Name: match.riderName,
+        Rider_Mobile: match.riderMobile,
+        Company_Name: match.companyName || settings.companyName,
+        Project_Name: match.projectName,
+        Assignment_Start_Date: match.assignmentStartDate,
+        Assignment_End_Date: match.assignmentEndDate,
+        FLEDX_Payment_Status: 'Unpaid',
+        Payment_Verification_Status: 'Not Submitted',
+        Paid_Amount: 0,
+        Payment_Date: '',
+        Payment_Reference: '',
+        Payment_Rejection_Reason: '',
+        Transfer_Eligibility: row.blackPoints > 0 ? 'Under Review' : 'Not Transferable',
+        Transfer_Status: row.blackPoints > 0 ? 'Pending' : 'Not Transferred',
+        Transfer_Date: '',
+        Transfer_Reference: '',
+        Transfer_Remarks: '',
+        Dispute_Status: 'NONE',
+        Dispute_Reason: '',
+        Admin_Remarks: '',
+        Is_Deleted: 'FALSE',
+        Deleted_At: '',
+        Deleted_By: '',
+        Last_Import_ID: importId,
+        Created_By: adminActor,
+        Created_At: ts,
+        Updated_At: ts
+      };
+
+      newFinesBatch.push(fineRec);
+      newInvoicesBatch.push(buildInvoiceObjGas_(fineRec, null, settings, invSeq, ts));
+      newBpsBatch.push(buildBlackPointsObjGas_(fineRec, null, ts, adminActor));
+      newAuditBatch.push({
+        Audit_ID: generateId_('FAUD') + '-' + (rIdx + 1),
+        Fine_ID: fineId,
+        Fine_Number: row.fineNumber,
+        Action: 'FINE_IMPORTED',
+        Performed_By: adminActor,
+        Details: 'Imported in ' + importId + ' (' + period.reportingPeriod + ') \u00b7 Match: ' + fineRec.Match_Status,
+        Previous_Value: '',
+        New_Value: '',
+        Created_At: ts
+      });
+
+      if (!match.matched) {
+        unmatchedCount++;
+        newUnmatchedBatch.push({
+          Unmatched_ID: generateId_('FUNM') + '-' + (rIdx + 1),
+          Fine_ID: fineId,
+          Import_ID: importId,
+          Fine_Number: row.fineNumber,
+          Source: row.source,
+          Plate_Number: row.plateNumber,
+          Original_Fine_Date: row.originalFineDate,
+          Reporting_Period: period.reportingPeriod,
+          Amount_After_Discount_AED: row.totalAmountAfterDiscount,
+          Black_Points: row.blackPoints,
+          Match_Status: match.matchStatus,
+          Reason: match.unmatchedReason,
+          Resolution_Status: 'OPEN',
+          Resolved_Rider_ID: '',
+          Resolved_Bike_ID: '',
+          Resolved_By: '',
+          Resolved_At: '',
+          Created_At: ts
+        });
+      } else {
+        insertedCount++;
+        if (match.riderId) {
+          if (!notifiedRiderFines[match.riderId]) notifiedRiderFines[match.riderId] = [];
+          notifiedRiderFines[match.riderId].push(fineRec);
+        }
+      }
+    }
+
+    var replacedArchivedCount = 0;
+    if (duplicateMode === 'REPLACE_EXISTING' && Object.keys(seenInFile).length > 0) {
+      for (var efi = 0; efi < existingFines.length; efi++) {
+        var ef = existingFines[efi];
+        if (String(ef.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+        if (String(ef.Reporting_Period || '') !== period.reportingPeriod) continue;
+        var eKey = String(ef.Fine_Number || '').toUpperCase() + '||' + String(ef.Source || '').toUpperCase();
+        if (seenInFile[eKey]) continue;
+        if (String(ef.FLEDX_Payment_Status || '').toLowerCase() === 'paid') continue;
+        updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, ef._rowIndex, {
+          Is_Deleted: 'TRUE',
+          Deleted_At: ts,
+          Deleted_By: adminActor,
+          Updated_At: ts,
+          Admin_Remarks: 'Archived automatically during REPLACE_EXISTING sheet upload'
+        });
+        replacedArchivedCount++;
+        for (var eui = 0; eui < existingUnmatched.length; eui++) {
+          var eu = existingUnmatched[eui];
+          if (String(eu.Fine_ID) === String(ef.Fine_ID) && String(eu.Resolution_Status) === 'OPEN') {
+            updateRowObj_(FLEDX_SHEETS.FINE_UNMATCHED, eu._rowIndex, { Resolution_Status: 'REPLACED' });
+          }
+        }
+      }
+    }
+
+    appendRowsBatchGas_(FLEDX_SHEETS.FINE_RECORDS, newFinesBatch);
+    appendRowsBatchGas_(FLEDX_SHEETS.FINE_INVOICES, newInvoicesBatch);
+    appendRowsBatchGas_(FLEDX_SHEETS.FINE_BLACK_POINTS, newBpsBatch);
+    appendRowsBatchGas_(FLEDX_SHEETS.FINE_UNMATCHED, newUnmatchedBatch);
+    appendRowsBatchGas_(FLEDX_SHEETS.FINE_AUDIT_LOG, newAuditBatch);
+
+    var notifBatch = [];
+    var nRids = Object.keys(notifiedRiderFines);
+    for (var ni = 0; ni < nRids.length; ni++) {
+      var rid = nRids[ni];
+      var list = notifiedRiderFines[rid];
+      var sumAmt = 0;
+      for (var li = 0; li < list.length; li++) sumAmt += Number(list[li].Total_Amount_After_Discount || 0);
+      notifBatch.push({
+        NotificationID: generateId_('NTF') + '-' + (ni + 1),
+        RiderID: rid,
+        Title: 'New Traffic Fine' + (list.length > 1 ? 's' : '') + ' Posted (' + period.reportingPeriod + ')',
+        Message: list.length + ' traffic fine(s) totaling ' + sumAmt.toFixed(2) + ' AED were posted under ' + period.reportingPeriod + '. Open MY FINES to inspect your PDF invoice or submit payment proof.',
+        NotificationType: 'TRAFFIC_FINE',
+        IsRead: 'FALSE',
+        CreatedAt: ts
+      });
+    }
+    appendRowsBatchGas_(FLEDX_SHEETS.NOTIFICATIONS, notifBatch);
+
+    var importEntry = {
+      Import_ID: importId,
+      File_Name: fileName,
+      Worksheet_Name: parsed.worksheetName,
+      Reporting_Month: period.reportingMonth,
+      Reporting_Year: period.reportingYear,
+      Reporting_Period: period.reportingPeriod,
+      Total_Rows: parsed.rows.length,
+      Matched_Count: insertedCount,
+      Unmatched_Count: unmatchedCount,
+      Duplicate_Skipped_Count: duplicateSkippedCount,
+      Duplicate_Updated_Count: updatedCount,
+      Replaced_Archived_Count: replacedArchivedCount,
+      Invalid_Count: invalidCount,
+      Uploaded_By: adminActor,
+      Created_At: ts
+    };
+    appendRowObj_(FLEDX_SHEETS.FINE_IMPORT_HISTORY, importEntry);
+    logActivity_(
+      'ADMIN',
+      adminActor,
+      'FINE_BULK_IMPORT',
+      importId + ' (' + period.reportingPeriod + '): ' + insertedCount + ' matched, ' + unmatchedCount + ' unmatched, ' + duplicateSkippedCount + ' skipped, ' + updatedCount + ' updated' + (replacedArchivedCount > 0 ? ', ' + replacedArchivedCount + ' replaced/archived' : '') + '.'
+    );
+
+    var finalActiveCount = 0;
+    var postFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+    for (var pfi = 0; pfi < postFines.length; pfi++) {
+      if (String(postFines[pfi].Is_Deleted || '').toUpperCase() !== 'TRUE') finalActiveCount++;
+    }
+
+    return jsonOk_(
+      'Saved ' + insertedCount + ' matched and ' + unmatchedCount + ' unmatched fines (' + updatedCount + ' updated, ' + duplicateSkippedCount + ' duplicate skipped' + (replacedArchivedCount > 0 ? ', ' + replacedArchivedCount + ' replaced/archived' : '') + ') for ' + period.reportingPeriod + '.',
+      {
+        importEntry: importEntry,
+        matchedCount: insertedCount,
+        unmatchedCount: unmatchedCount,
+        duplicateSkippedCount: duplicateSkippedCount,
+        updatedCount: updatedCount,
+        replacedArchivedCount: replacedArchivedCount,
+        invalidCount: invalidCount,
+        duplicateDetails: duplicateDetails,
+        totalPersistedFines: finalActiveCount
+      }
+    );
+  });
+}
+
+function handleAdminGetFineDashboard_(payload) {
+  requireAdminSession_(payload);
+  var rawFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+  var allFines = filterFinesListGas_(rawFines, payload.filters || {});
+  var payments = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS);
+  var invoices = getAllRows_(FLEDX_SHEETS.FINE_INVOICES);
+
+  var totalFines = allFines.length;
+  var matchedCount = 0;
+  var totalOrig = 0;
+  var totalDisc = 0;
+  var paidAmt = 0;
+  var totalBp = 0;
+
+  var byMonth = {};
+  var byCompany = {};
+  var byProject = {};
+  var byRider = {};
+  var byPayStatus = {};
+  var bpBuckets = { '0 Pts': 0, '1\u20134 Pts': 0, '5\u20138 Pts': 0, '9+ Pts': 0 };
+
+  for (var i = 0; i < allFines.length; i++) {
+    var f = allFines[i];
+    var ms = String(f.Match_Status || '').toUpperCase();
+    if (ms === 'MATCHED' || ms === 'MANUALLY_MATCHED' || Boolean(String(f.Rider_ID || '').trim())) {
+      matchedCount++;
+    }
+    var orig = Number(f.Total_Amount || f.Amount || 0);
+    var amt = Number(f.Total_Amount_After_Discount !== undefined && f.Total_Amount_After_Discount !== '' ? f.Total_Amount_After_Discount : (f.Total_Amount || 0));
+    var bp = Number(f.Black_Points || 0);
+    totalOrig += orig;
+    totalDisc += amt;
+    totalBp += bp;
+    if (String(f.FLEDX_Payment_Status || '').toLowerCase() === 'paid') {
+      paidAmt += Number(f.Paid_Amount || amt || 0);
+    }
+
+    var period = String(f.Reporting_Period || 'Unassigned');
+    var company = String(f.Company_Name || 'Unassigned');
+    var project = String(f.Project_Name || 'Unassigned');
+    var riderLabel = f.Rider_ID ? (String(f.Rider_Name || f.Rider_ID) + ' (' + f.Rider_ID + ')') : 'Unmatched';
+    var payStatus = String(f.FLEDX_Payment_Status || 'Unpaid');
+
+    if (!byMonth[period]) byMonth[period] = { period: period, amount: 0, count: 0, blackPoints: 0 };
+    byMonth[period].amount = fineRound2_(byMonth[period].amount + amt);
+    byMonth[period].count += 1;
+    byMonth[period].blackPoints += bp;
+
+    if (!byCompany[company]) byCompany[company] = { company: company, amount: 0, count: 0 };
+    byCompany[company].amount = fineRound2_(byCompany[company].amount + amt);
+    byCompany[company].count += 1;
+
+    if (!byProject[project]) byProject[project] = { project: project, count: 0, amount: 0 };
+    byProject[project].count += 1;
+    byProject[project].amount = fineRound2_(byProject[project].amount + amt);
+
+    if (!byRider[riderLabel]) byRider[riderLabel] = { rider: riderLabel, count: 0, amount: 0, blackPoints: 0 };
+    byRider[riderLabel].count += 1;
+    byRider[riderLabel].amount = fineRound2_(byRider[riderLabel].amount + amt);
+    byRider[riderLabel].blackPoints += bp;
+
+    byPayStatus[payStatus] = (byPayStatus[payStatus] || 0) + 1;
+
+    if (bp <= 0) bpBuckets['0 Pts']++;
+    else if (bp <= 4) bpBuckets['1\u20134 Pts']++;
+    else if (bp <= 8) bpBuckets['5\u20138 Pts']++;
+    else bpBuckets['9+ Pts']++;
+  }
+
+  var pendingVerifyCount = 0;
+  for (var pi = 0; pi < payments.length; pi++) {
+    if (String(payments[pi].Verification_Status || '').toLowerCase() === 'verification pending') {
+      pendingVerifyCount++;
+    }
+  }
+
+  function mapValuesSorted(mapObj, sortField, limit) {
+    var arr = Object.keys(mapObj).map(function (k) { return mapObj[k]; });
+    if (sortField) {
+      arr.sort(function (a, b) { return b[sortField] - a[sortField]; });
+    }
+    return limit ? arr.slice(0, limit) : arr;
+  }
+
+  var payStatusArr = Object.keys(byPayStatus).map(function (k) { return { name: k, value: byPayStatus[k] }; });
+  var bpChartArr = Object.keys(bpBuckets).map(function (k) { return { name: k, value: bpBuckets[k] }; });
+
+  return jsonOk_('Fine dashboard analytics loaded.', {
+    kpis: {
+      totalFines: totalFines,
+      matchedCount: matchedCount,
+      unmatchedCount: totalFines - matchedCount,
+      totalOriginalAmount: fineRound2_(totalOrig),
+      totalDiscountedAmount: fineRound2_(totalDisc),
+      paidAmount: fineRound2_(paidAmt),
+      pendingAmount: Math.max(0, fineRound2_(totalDisc - paidAmt)),
+      totalBlackPoints: totalBp,
+      verificationPendingCount: pendingVerifyCount,
+      invoicesCount: invoices.length
+    },
+    charts: {
+      monthlyChart: mapValuesSorted(byMonth, null, 0),
+      companyChart: mapValuesSorted(byCompany, 'amount', 10),
+      projectChart: mapValuesSorted(byProject, 'count', 10),
+      riderChart: mapValuesSorted(byRider, 'count', 10),
+      paymentStatusChart: payStatusArr,
+      blackPointsChart: bpChartArr
+    }
+  });
+}
+
+function handleAdminGetFines_(payload) {
+  requireAdminSession_(payload);
+  var rawFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+  var allNonDeleted = [];
+  var companiesSet = {};
+  var projectsSet = {};
+  var sourcesSet = {};
+  var brandsSet = {};
+  var authStatusesSet = {};
+  var yearsSet = {};
+
+  for (var i = 0; i < rawFines.length; i++) {
+    var f = rawFines[i];
+    if (String(f.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    allNonDeleted.push(f);
+    if (f.Company_Name) companiesSet[String(f.Company_Name)] = true;
+    if (f.Project_Name) projectsSet[String(f.Project_Name)] = true;
+    if (f.Source) sourcesSet[String(f.Source)] = true;
+    if (f.Bike_Brand) brandsSet[String(f.Bike_Brand)] = true;
+    if (f.Status) authStatusesSet[String(f.Status)] = true;
+    if (f.Reporting_Year) yearsSet[String(f.Reporting_Year)] = true;
+  }
+
+  var filtered = filterFinesListGas_(allNonDeleted, payload.filters || {});
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+  var riderById = {};
+  for (var ri = 0; ri < riders.length; ri++) {
+    riderById[String(riders[ri].RiderID || '').trim().toUpperCase()] = riders[ri];
+  }
+  var bikeById = {};
+  for (var bi = 0; bi < bikes.length; bi++) {
+    bikeById[String(bikes[bi].BikeID || '').trim().toUpperCase()] = bikes[bi];
+  }
+
+  var enriched = [];
+  for (var fi = 0; fi < filtered.length; fi++) {
+    var rec = filtered[fi];
+    var ridKey = String(rec.Rider_ID || '').trim().toUpperCase();
+    var bidKey = String(rec.Bike_ID || '').trim().toUpperCase();
+    var rider = ridKey ? riderById[ridKey] : null;
+    var bike = bidKey ? bikeById[bidKey] : null;
+    var item = {};
+    var ks = Object.keys(rec);
+    for (var ki = 0; ki < ks.length; ki++) {
+      if (ks[ki] !== '_rowIndex') item[ks[ki]] = rec[ks[ki]];
+    }
+    item.Rider_Name = rec.Rider_Name || (rider && rider.FullName) || '';
+    item.Rider_Mobile = rec.Rider_Mobile || (rider && rider.Mobile) || '';
+    item.Rider_Email = (rider && rider.Email) || '';
+    item.Rider_Location = (rider && rider.WorkLocation) || (bike && bike.WorkLocation) || '';
+    item.Rider_Status = (rider && rider.Status) || '';
+    item.Project_Name = rec.Project_Name || (rider && rider.Project) || '';
+    item.Bike_Brand = rec.Bike_Brand || (bike && bike.BikeBrand) || '';
+    item.Bike_Number = rec.Bike_Number || (bike && bike.RegistrationNumber) || rec.Plate_Number || '';
+    enriched.push(item);
+  }
+  enriched.reverse();
+
+  var matchedCount = 0;
+  for (var mi = 0; mi < allNonDeleted.length; mi++) {
+    var ms = String(allNonDeleted[mi].Match_Status || '').toUpperCase();
+    if (ms === 'MATCHED' || ms === 'MANUALLY_MATCHED' || Boolean(String(allNonDeleted[mi].Rider_ID || '').trim())) {
+      matchedCount++;
+    }
+  }
+
+  var openUnmatched = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED).filter(function (u) {
+    return String(u.Resolution_Status || 'OPEN') === 'OPEN';
+  });
+
+  return jsonOk_('Fine records loaded.', {
+    records: enriched,
+    totalCount: allNonDeleted.length,
+    filteredCount: enriched.length,
+    matchedCount: matchedCount,
+    unmatchedCount: allNonDeleted.length - matchedCount,
+    facets: {
+      companies: Object.keys(companiesSet).sort(),
+      projects: Object.keys(projectsSet).sort(),
+      sources: Object.keys(sourcesSet).sort(),
+      brands: Object.keys(brandsSet).sort(),
+      authorityStatuses: Object.keys(authStatusesSet).sort(),
+      years: Object.keys(yearsSet).sort()
+    },
+    importHistory: getAllRows_(FLEDX_SHEETS.FINE_IMPORT_HISTORY).reverse(),
+    unmatched: openUnmatched.reverse(),
+    invoices: getAllRows_(FLEDX_SHEETS.FINE_INVOICES).reverse(),
+    blackPoints: getAllRows_(FLEDX_SHEETS.FINE_BLACK_POINTS).reverse(),
+    transferHistory: getAllRows_(FLEDX_SHEETS.FINE_TRANSFER_HISTORY).reverse(),
+    auditLogs: getAllRows_(FLEDX_SHEETS.FINE_AUDIT_LOG).reverse().slice(0, 200)
+  });
+}
+
+function handleAdminGetMonthlyFineReports_(payload) {
+  requireAdminSession_(payload);
+  var allFines = filterFinesListGas_(getAllRows_(FLEDX_SHEETS.FINE_RECORDS), payload.filters || {});
+  var groups = {};
+  for (var i = 0; i < allFines.length; i++) {
+    var f = allFines[i];
+    var key = (f.Reporting_Year || '') + '||' + (f.Reporting_Month || '');
+    if (!groups[key]) {
+      groups[key] = {
+        Reporting_Month: f.Reporting_Month || '',
+        Reporting_Year: f.Reporting_Year || '',
+        Reporting_Period: f.Reporting_Period || 'Unassigned',
+        Fine_Count: 0,
+        Original_Amount_AED: 0,
+        Total_Amount_AED: 0,
+        Discounted_Total_AED: 0,
+        Paid_Amount_AED: 0,
+        Pending_Amount_AED: 0,
+        Total_Black_Points: 0,
+        Payable_Count: 0,
+        Unpayable_Count: 0
+      };
+    }
+    var cur = groups[key];
+    var effAmt = Number(f.Total_Amount_After_Discount !== undefined && f.Total_Amount_After_Discount !== '' ? f.Total_Amount_After_Discount : (f.Total_Amount || 0));
+    var isPaid = String(f.FLEDX_Payment_Status || '').toLowerCase() === 'paid';
+    var paidAmt = isPaid ? Number(f.Paid_Amount || effAmt) : 0;
+    cur.Fine_Count += 1;
+    cur.Original_Amount_AED = fineRound2_(cur.Original_Amount_AED + Number(f.Amount || 0));
+    cur.Total_Amount_AED = fineRound2_(cur.Total_Amount_AED + Number(f.Total_Amount || 0));
+    cur.Discounted_Total_AED = fineRound2_(cur.Discounted_Total_AED + effAmt);
+    cur.Paid_Amount_AED = fineRound2_(cur.Paid_Amount_AED + paidAmt);
+    cur.Pending_Amount_AED = fineRound2_(Math.max(0, cur.Discounted_Total_AED - cur.Paid_Amount_AED));
+    cur.Total_Black_Points += Number(f.Black_Points || 0);
+    if (String(f.Status || '').toLowerCase().indexOf('unpayable') !== -1) cur.Unpayable_Count += 1;
+    else cur.Payable_Count += 1;
+  }
+  var reports = Object.keys(groups).map(function (k) { return groups[k]; });
+  return jsonOk_('Monthly fine reports generated.', { reports: reports });
+}
+
+function handleAdminBulkFineAction_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var fineIds = Array.isArray(payload.Fine_IDs) ? payload.Fine_IDs.map(String) : [];
+    var bulkType = String(payload.BulkAction || '').trim().toUpperCase();
+    var value = payload.Value;
+
+    if (fineIds.length === 0) return jsonErr_('Please select at least one fine record.');
+    if (bulkType === 'APPROVE_PAYMENTS' || bulkType === 'MARK_PAID') {
+      return jsonErr_('Policy block: Rider payments cannot be bulk-approved without individual receipt verification.');
+    }
+    if (bulkType === 'PERMANENT_DELETE' && String(admin.Role || '').toUpperCase() !== 'SUPER_ADMIN') {
+      return jsonErr_('Only SUPER_ADMIN can permanently delete traffic fines.');
+    }
+
+    var ts = nowDubai_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var allFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+    var allUnmatched = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
+    var fineById = {};
+    for (var fi = 0; fi < allFines.length; fi++) {
+      fineById[String(allFines[fi].Fine_ID || '')] = allFines[fi];
+    }
+
+    var succeeded = 0;
+    var failed = 0;
+    var errors = [];
+    var exportedRows = [];
+
+    for (var i = 0; i < fineIds.length; i++) {
+      var fid = fineIds[i];
+      var fine = fineById[fid];
+      if (!fine) {
+        failed++;
+        errors.push(fid + ': Record not found.');
+        continue;
+      }
+      try {
+        if (bulkType === 'EXPORT_SELECTED') {
+          exportedRows.push(fine);
+        } else if (bulkType === 'GENERATE_INVOICES') {
+          ensureInvoiceForFineGas_(fine, ts);
+        } else if (bulkType === 'ASSIGN_COMPANY') {
+          if (!String(value || '').trim()) throw new Error('Company name required.');
+          fine.Company_Name = String(value).trim();
+          fine.Updated_At = ts;
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, { Company_Name: fine.Company_Name, Updated_At: ts });
+          ensureInvoiceForFineGas_(fine, ts);
+        } else if (bulkType === 'ASSIGN_PROJECT') {
+          if (!String(value || '').trim()) throw new Error('Project name required.');
+          fine.Project_Name = String(value).trim();
+          fine.Updated_At = ts;
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, { Project_Name: fine.Project_Name, Updated_At: ts });
+          ensureInvoiceForFineGas_(fine, ts);
+        } else if (bulkType === 'MARK_UNDER_REVIEW') {
+          fine.Transfer_Eligibility = 'Under Review';
+          fine.Dispute_Status = 'UNDER_REVIEW';
+          fine.Updated_At = ts;
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, { Transfer_Eligibility: 'Under Review', Dispute_Status: 'UNDER_REVIEW', Updated_At: ts });
+          upsertBlackPointsGas_(fine, ts, actor);
+        } else if (bulkType === 'UPDATE_TRANSFER_ELIGIBILITY') {
+          var vStr = String(value || '');
+          if (['Transferable', 'Not Transferable', 'Under Review'].indexOf(vStr) === -1) {
+            throw new Error('Invalid Transfer Eligibility value.');
+          }
+          fine.Transfer_Eligibility = vStr;
+          fine.Updated_At = ts;
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, { Transfer_Eligibility: vStr, Updated_At: ts });
+          upsertBlackPointsGas_(fine, ts, actor);
+        } else if (bulkType === 'ADD_REMARKS') {
+          fine.Admin_Remarks = String(value || '').trim();
+          fine.Updated_At = ts;
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, { Admin_Remarks: fine.Admin_Remarks, Updated_At: ts });
+        } else if (bulkType === 'ARCHIVE_SOFT_DELETE') {
+          updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, {
+            Is_Deleted: 'TRUE',
+            Deleted_At: ts,
+            Deleted_By: actor,
+            Updated_At: ts
+          });
+          if (typeof recordSheetDeletionTombstoneGas_ === 'function') {
+            recordSheetDeletionTombstoneGas_(FLEDX_SHEETS.FINE_RECORDS, fid, actor, 'SOFT_DELETE', String(value || 'Bulk archived by Admin').trim(), 'ADMIN_PANEL');
+          }
+          for (var ui = 0; ui < allUnmatched.length; ui++) {
+            var u = allUnmatched[ui];
+            if (String(u.Fine_ID || '').toUpperCase() === fid.toUpperCase() && String(u.Resolution_Status || 'OPEN') === 'OPEN') {
+              updateRowObj_(FLEDX_SHEETS.FINE_UNMATCHED, u._rowIndex, { Resolution_Status: 'DELETED' });
+            }
+          }
+        } else if (bulkType === 'PERMANENT_DELETE') {
+          if (typeof checkProtectedFinancialDeletionGas_ === 'function') {
+            var guard = checkProtectedFinancialDeletionGas_(FLEDX_SHEETS.FINE_RECORDS, fine);
+            if (!guard.allowed) throw new Error(guard.reason || 'Paid/verified fine is protected from permanent deletion.');
+          }
+          if (typeof recordSheetDeletionTombstoneGas_ === 'function') {
+            recordSheetDeletionTombstoneGas_(FLEDX_SHEETS.FINE_RECORDS, fid, actor, 'HARD_DELETE', String(value || 'Bulk permanently deleted by SUPER_ADMIN').trim(), 'ADMIN_PANEL');
+          }
+          var finesSheet = ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_RECORDS);
+          if (typeof deleteRowsByRecordIdVerifiedGas_ === 'function') {
+            deleteRowsByRecordIdVerifiedGas_(finesSheet, 'Fine_ID', fid);
+            var unmSheet = ensureSheetWithHeaders_(FLEDX_SHEETS.FINE_UNMATCHED);
+            deleteRowsByRecordIdVerifiedGas_(unmSheet, 'Fine_ID', fid);
+          }
+        } else if (bulkType === 'SYNC_TO_SHEETS') {
+          // Already persisted directly in Google Sheets
+        } else {
+          throw new Error('Unsupported bulk action: ' + bulkType);
+        }
+
+        appendFineAuditGas_({
+          fineId: fid,
+          fineNumber: String(fine.Fine_Number || ''),
+          action: 'BULK_' + bulkType,
+          performedBy: actor,
+          details: value ? ('Value: ' + String(value)) : bulkType,
+          ts: ts
+        });
+        succeeded++;
+      } catch (e) {
+        failed++;
+        errors.push(fid + ': ' + (e && e.message ? e.message : 'Failed'));
+      }
+    }
+
+    return jsonOk_('Bulk action completed: ' + succeeded + ' succeeded, ' + failed + ' failed.', {
+      total: fineIds.length,
+      succeeded: succeeded,
+      failed: failed,
+      errors: errors,
+      exportedRows: exportedRows
+    });
+  });
+}
+
+function handleAdminRematchUnmatchedFines_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var ts = nowDubai_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var fines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+    var unmatched = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
+    var ctxDb = getFineMatchingContextGas_();
+
+    var matchedNow = 0;
+    var stillUnmatched = 0;
+
+    for (var i = 0; i < fines.length; i++) {
+      var fine = fines[i];
+      if (String(fine.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      var ms = String(fine.Match_Status || '').toUpperCase();
+      if (ms === 'MATCHED' || ms === 'MANUALLY_MATCHED') continue;
+      var rematch = matchFineToBikeAndRiderGas_(ctxDb, {
+        plateNumber: String(fine.Plate_Number || fine.Original_Plate_Number || ''),
+        originalFineDate: String(fine.Original_Fine_Date || '')
+      });
+      if (rematch.matched) {
+        var upd = {
+          Match_Status: 'MATCHED',
+          Unmatched_Reason: '',
+          Bike_ID: rematch.bikeId,
+          Bike_Number: rematch.bikeNumber,
+          Bike_Brand: rematch.bikeBrand,
+          Rider_ID: rematch.riderId,
+          Rider_Name: rematch.riderName,
+          Rider_Mobile: rematch.riderMobile,
+          Project_Name: rematch.projectName || fine.Project_Name || '',
+          Company_Name: rematch.companyName || fine.Company_Name || '',
+          Assignment_Start_Date: rematch.assignmentStartDate || fine.Assignment_Start_Date || '',
+          Assignment_End_Date: rematch.assignmentEndDate || fine.Assignment_End_Date || '',
+          Updated_At: ts
+        };
+        var uKeys = Object.keys(upd);
+        for (var uk = 0; uk < uKeys.length; uk++) fine[uKeys[uk]] = upd[uKeys[uk]];
+        updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, upd);
+
+        for (var ui = 0; ui < unmatched.length; ui++) {
+          var unm = unmatched[ui];
+          if (String(unm.Fine_ID) === String(fine.Fine_ID) && String(unm.Resolution_Status) === 'OPEN') {
+            updateRowObj_(FLEDX_SHEETS.FINE_UNMATCHED, unm._rowIndex, {
+              Resolution_Status: 'RESOLVED',
+              Resolved_Rider_ID: rematch.riderId,
+              Resolved_Bike_ID: rematch.bikeId,
+              Resolved_By: actor,
+              Resolved_At: ts
+            });
+          }
+        }
+        ensureInvoiceForFineGas_(fine, ts);
+        upsertBlackPointsGas_(fine, ts, actor);
+        matchedNow++;
+      } else {
+        stillUnmatched++;
+      }
+    }
+
+    if (matchedNow > 0) {
+      logActivity_('ADMIN', actor, 'FINE_AUTO_REMATCH', 'Re-matched ' + matchedNow + ' fine(s) to riders by plate number (' + stillUnmatched + ' remain unmatched).');
+    }
+
+    return jsonOk_(
+      matchedNow > 0
+        ? ('Re-matched ' + matchedNow + ' fine(s) to riders with full details. ' + stillUnmatched + ' remain unmatched.')
+        : ('No new matches found (' + stillUnmatched + ' still unmatched). Check bike plate numbers and active assignments.'),
+      { matchedNow: matchedNow, stillUnmatched: stillUnmatched }
+    );
+  });
+}
+
+function handleAdminResolveUnmatchedFine_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var fineId = String(payload.Fine_ID || '').trim();
+    var riderId = String(payload.Rider_ID || '').trim().toUpperCase();
+    var bikeId = String(payload.Bike_ID || '').trim().toUpperCase();
+    var remarks = String(payload.Remarks || '').trim();
+
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', fineId);
+    if (!fine) return jsonErr_('Fine record not found.');
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Selected Rider not found.');
+    var bike = bikeId ? findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId) : null;
+
+    var ts = nowDubai_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var upd = {
+      Original_Plate_Number: fine.Original_Plate_Number || fine.Plate_Number,
+      Rider_ID: rider.RiderID,
+      Rider_Name: rider.FullName || '',
+      Rider_Mobile: rider.Mobile || '',
+      Project_Name: String(payload.Project_Name || rider.Project || fine.Project_Name || ''),
+      Company_Name: String(payload.Company_Name || (bike && bike.BikeOwner) || rider.BikeOwner || fine.Company_Name || ''),
+      Match_Status: 'MANUALLY_MATCHED',
+      Unmatched_Reason: '',
+      Updated_At: ts
+    };
+    if (bike) {
+      upd.Bike_ID = bike.BikeID;
+      upd.Bike_Number = bike.RegistrationNumber || fine.Plate_Number;
+      upd.Bike_Brand = bike.BikeBrand || fine.Bike_Brand || '';
+    }
+    if (remarks) upd.Admin_Remarks = remarks;
+
+    var uKeys = Object.keys(upd);
+    for (var i = 0; i < uKeys.length; i++) fine[uKeys[i]] = upd[uKeys[i]];
+    updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, upd);
+
+    var unmatched = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
+    for (var ui = 0; ui < unmatched.length; ui++) {
+      if (String(unmatched[ui].Fine_ID) === fineId) {
+        updateRowObj_(FLEDX_SHEETS.FINE_UNMATCHED, unmatched[ui]._rowIndex, {
+          Resolution_Status: 'RESOLVED',
+          Resolved_Rider_ID: rider.RiderID,
+          Resolved_Bike_ID: (bike && bike.BikeID) || fine.Bike_ID || '',
+          Resolved_By: actor,
+          Resolved_At: ts
+        });
+      }
+    }
+
+    ensureInvoiceForFineGas_(fine, ts);
+    upsertBlackPointsGas_(fine, ts, actor);
+    appendFineAuditGas_({
+      fineId: fineId,
+      fineNumber: String(fine.Fine_Number || ''),
+      action: 'UNMATCHED_RESOLVED',
+      performedBy: actor,
+      details: 'Manually matched to ' + rider.RiderID + ' (' + rider.FullName + ')' + (bike ? (' \u00b7 Bike ' + bike.RegistrationNumber) : ''),
+      ts: ts
+    });
+    createNotification_(
+      String(rider.RiderID),
+      'Traffic Fine Assigned (' + fine.Fine_Number + ')',
+      'Traffic fine ' + fine.Fine_Number + ' (' + Number(fine.Total_Amount_After_Discount || 0).toFixed(2) + ' AED) has been linked to your account. Open MY FINES to review.',
+      'TRAFFIC_FINE'
+    );
+
+    return jsonOk_('Fine ' + fine.Fine_Number + ' assigned to ' + rider.FullName + ' (' + rider.RiderID + ').', { fine: fine });
+  });
+}
+
+function handleAdminGetFinePayments_(payload) {
+  requireAdminSession_(payload);
+  var payments = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS).reverse();
+  return jsonOk_('Fine payments loaded.', { payments: payments });
+}
+
+function handleAdminVerifyFinePayment_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var paymentId = String(payload.Payment_ID || '').trim();
+    var decision = String(payload.Decision || '').trim().toUpperCase();
+    var rejectionReason = String(payload.Rejection_Reason || '').trim();
+    var remarks = String(payload.Admin_Remarks || '').trim();
+
+    var payment = findRowObj_(FLEDX_SHEETS.FINE_PAYMENTS, 'Payment_ID', paymentId);
+    if (!payment) return jsonErr_('Payment submission not found.');
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', payment.Fine_ID);
+    if (!fine) return jsonErr_('Linked Fine record not found.');
+    if (decision !== 'APPROVE' && decision !== 'REJECT') {
+      return jsonErr_('Decision must be APPROVE or REJECT.');
+    }
+    if (decision === 'REJECT' && !rejectionReason) {
+      return jsonErr_('Rejection Reason is mandatory when rejecting a rider payment submission.');
+    }
+
+    var ts = nowDubai_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var payUpd = {
+      Verified_By: actor,
+      Verified_At: ts,
+      Admin_Remarks: remarks,
+      Updated_At: ts
+    };
+    var fineUpd = { Updated_At: ts };
+
+    if (decision === 'APPROVE') {
+      payUpd.Verification_Status = 'Verified';
+      payUpd.Rejection_Reason = '';
+      fineUpd.FLEDX_Payment_Status = 'Paid';
+      fineUpd.Payment_Verification_Status = 'Verified';
+      fineUpd.Paid_Amount = Number(payment.Paid_Amount || fine.Total_Amount_After_Discount || 0);
+      fineUpd.Payment_Date = payment.Payment_Date || ts.slice(0, 10);
+      fineUpd.Payment_Reference = payment.Payment_Reference || '';
+      fineUpd.Payment_Rejection_Reason = '';
+      createNotification_(
+        String(payment.Rider_ID),
+        'Fine Payment Verified \u00b7 ' + fine.Fine_Number,
+        'Your payment submission of ' + Number(fineUpd.Paid_Amount).toFixed(2) + ' AED for fine ' + fine.Fine_Number + ' has been verified and marked Paid.',
+        'FINE_PAYMENT_APPROVED'
+      );
+    } else {
+      payUpd.Verification_Status = 'Rejected';
+      payUpd.Rejection_Reason = rejectionReason;
+      fineUpd.FLEDX_Payment_Status = 'Rejected';
+      fineUpd.Payment_Verification_Status = 'Rejected';
+      fineUpd.Payment_Rejection_Reason = rejectionReason;
+      createNotification_(
+        String(payment.Rider_ID),
+        'Fine Payment Rejected \u00b7 ' + fine.Fine_Number,
+        'Your payment submission (' + paymentId + ') was rejected. Reason: ' + rejectionReason + '. Please re-submit a clear receipt in MY FINES.',
+        'FINE_PAYMENT_REJECTED'
+      );
+    }
+
+    var pk = Object.keys(payUpd);
+    for (var i = 0; i < pk.length; i++) payment[pk[i]] = payUpd[pk[i]];
+    updateRowObj_(FLEDX_SHEETS.FINE_PAYMENTS, payment._rowIndex, payUpd);
+
+    var fk = Object.keys(fineUpd);
+    for (var j = 0; j < fk.length; j++) fine[fk[j]] = fineUpd[fk[j]];
+    updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, fineUpd);
+
+    ensureInvoiceForFineGas_(fine, ts);
+    appendFineAuditGas_({
+      fineId: String(fine.Fine_ID),
+      fineNumber: String(fine.Fine_Number || ''),
+      action: decision === 'APPROVE' ? 'PAYMENT_VERIFIED_PAID' : 'PAYMENT_REJECTED',
+      performedBy: actor,
+      details: decision === 'APPROVE'
+        ? ('Approved ' + paymentId + ' (' + payment.Paid_Amount + ' AED)')
+        : ('Rejected ' + paymentId + ': ' + rejectionReason),
+      ts: ts
+    });
+
+    return jsonOk_(
+      decision === 'APPROVE' ? 'Payment verified and marked Paid.' : 'Payment rejected with reason; rider notified.',
+      { payment: payment, fine: fine }
+    );
+  });
+}
+
+function handleAdminUpdateBlackPoints_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var fineId = String(payload.Fine_ID || '').trim();
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', fineId);
+    if (!fine) return jsonErr_('Fine record not found.');
+
+    var eligibility = String(payload.Transfer_Eligibility || fine.Transfer_Eligibility || 'Under Review');
+    var status = String(payload.Transfer_Status || fine.Transfer_Status || 'Pending');
+    if (['Transferable', 'Not Transferable', 'Under Review'].indexOf(eligibility) === -1) {
+      return jsonErr_('Invalid Transfer Eligibility option.');
+    }
+    if (['Pending', 'Transferred', 'Not Transferred', 'Transfer Rejected'].indexOf(status) === -1) {
+      return jsonErr_('Invalid Transfer Status option.');
+    }
+
+    var ts = nowDubai_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var prevSummary = (fine.Transfer_Eligibility || '') + ' / ' + (fine.Transfer_Status || '');
+    var tDate = String(payload.Transfer_Date !== undefined ? payload.Transfer_Date : (fine.Transfer_Date || '')).trim();
+    var tRef = String(payload.Transfer_Reference !== undefined ? payload.Transfer_Reference : (fine.Transfer_Reference || '')).trim();
+    var tRemarks = String(payload.Transfer_Remarks !== undefined ? payload.Transfer_Remarks : (fine.Transfer_Remarks || '')).trim();
+
+    var upd = {
+      Transfer_Eligibility: eligibility,
+      Transfer_Status: status,
+      Transfer_Date: tDate,
+      Transfer_Reference: tRef,
+      Transfer_Remarks: tRemarks,
+      Updated_At: ts
+    };
+    var uk = Object.keys(upd);
+    for (var i = 0; i < uk.length; i++) fine[uk[i]] = upd[uk[i]];
+    updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, upd);
+
+    upsertBlackPointsGas_(fine, ts, actor);
+    appendRowObj_(FLEDX_SHEETS.FINE_TRANSFER_HISTORY, {
+      Transfer_ID: generateId_('FTR'),
+      Fine_ID: fineId,
+      Fine_Number: fine.Fine_Number || '',
+      Rider_ID: fine.Rider_ID || '',
+      Rider_Name: fine.Rider_Name || '',
+      Bike_Number: fine.Bike_Number || fine.Plate_Number || '',
+      Black_Points: Number(fine.Black_Points || 0),
+      Previous_State: prevSummary,
+      Transfer_Eligibility: eligibility,
+      Transfer_Status: status,
+      Transfer_Date: tDate,
+      Transfer_Reference: tRef,
+      Remarks: tRemarks,
+      Updated_By: actor,
+      Created_At: ts
+    });
+
+    ensureInvoiceForFineGas_(fine, ts);
+    appendFineAuditGas_({
+      fineId: fineId,
+      fineNumber: String(fine.Fine_Number || ''),
+      action: 'BLACK_POINTS_TRANSFER_UPDATED',
+      performedBy: actor,
+      previousValue: prevSummary,
+      newValue: eligibility + ' / ' + status,
+      details: 'Ref: ' + (tRef || '\u2014') + ' \u00b7 ' + tRemarks,
+      ts: ts
+    });
+
+    if (fine.Rider_ID) {
+      createNotification_(
+        String(fine.Rider_ID),
+        'Black Points Update \u00b7 ' + fine.Fine_Number,
+        'Black points (' + (fine.Black_Points || 0) + ' pts) transfer status updated to ' + status + ' (' + eligibility + ').',
+        'BLACK_POINTS_UPDATE'
+      );
+    }
+    return jsonOk_('Black Points & Transfer status updated.', { fine: fine });
+  });
+}
+
+function handleAdminGetFineSettings_(payload) {
+  requireAdminSession_(payload);
+  return jsonOk_('Fine settings loaded.', getFineSettingsGas_());
+}
+
+function handleAdminSaveFineSettings_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var current = getFineSettingsGas_();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+
+    var logoUrl = String(payload.companyLogoUrl !== undefined ? payload.companyLogoUrl : current.companyLogoUrl).trim();
+    var logoFileId = current.companyLogoFileId || '';
+
+    if (payload.LogoBase64Data && payload.LogoMimeType) {
+      var uploaded = savePrivateDriveFileWithMeta_(
+        PROP_KEYS.DOCS_FOLDER_ID,
+        'COMPANY_LOGO',
+        String(payload.LogoFileName || 'fledx_logo.png'),
+        String(payload.LogoMimeType),
+        String(payload.LogoBase64Data),
+        { fileType: 'COMPANY_LOGO', uploadedBy: actor }
+      );
+      logoFileId = uploaded.fileId;
+      logoUrl = 'https://drive.google.com/uc?export=view&id=' + encodeURIComponent(uploaded.fileId);
+    }
+
+    var next = {
+      companyName: String(payload.companyName !== undefined ? payload.companyName : current.companyName).trim() || FINE_DEFAULT_SETTINGS_.companyName,
+      companyLogoUrl: logoUrl || FINE_DEFAULT_SETTINGS_.companyLogoUrl,
+      companyLogoFileId: logoFileId,
+      companyAddress: String(payload.companyAddress !== undefined ? payload.companyAddress : current.companyAddress).trim(),
+      companyContactInfo: String(payload.companyContactInfo !== undefined ? payload.companyContactInfo : current.companyContactInfo).trim(),
+      companyEmail: String(payload.companyEmail !== undefined ? payload.companyEmail : current.companyEmail).trim(),
+      invoiceFooterText: String(payload.invoiceFooterText !== undefined ? payload.invoiceFooterText : current.invoiceFooterText).trim(),
+      smsWebhookUrl: String(payload.smsWebhookUrl !== undefined ? payload.smsWebhookUrl : current.smsWebhookUrl).trim(),
+      smsEnabled: Boolean(payload.smsEnabled !== undefined ? payload.smsEnabled : current.smsEnabled)
+    };
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SETTINGS);
+    var existing = findRowObj_(FLEDX_SHEETS.SETTINGS, 'SettingKey', 'FINE_SETTINGS_JSON');
+    if (existing && existing._rowIndex) {
+      updateRowObj_(FLEDX_SHEETS.SETTINGS, existing._rowIndex, { SettingValue: JSON.stringify(next) });
+    } else {
+      appendRowObj_(FLEDX_SHEETS.SETTINGS, {
+        SettingKey: 'FINE_SETTINGS_JSON',
+        SettingValue: JSON.stringify(next),
+        Description: 'FLEDX Fine & Corporate Invoice settings'
+      });
+    }
+
+    logActivity_('ADMIN', actor, 'FINE_SETTINGS_SAVED', 'Updated FLEDX Fine & Invoice settings.');
+    return jsonOk_('Fine & Invoice settings saved.', next);
+  });
+}
+
+function handleGetFineInvoiceDetail_(payload) {
+  var fineId = String(payload.Fine_ID || '').trim();
+  var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', fineId);
+  if (!fine || String(fine.Is_Deleted || '').toUpperCase() === 'TRUE') {
+    return jsonErr_('Traffic fine record not found.');
+  }
+
+  var sess = getSession_(payload && payload.token);
+  if (!sess) return jsonErr_('UNAUTHORIZED: Valid session required.');
+  if (sess.type === 'ADMIN') {
+    requireAdminSession_(payload);
+  } else if (sess.type === 'RIDER') {
+    var rAuth = requireRiderSession_(payload);
+    var ctxDb = getFineMatchingContextGas_();
+    if (!isRiderAuthorizedForFineGas_(ctxDb, fine, String(rAuth.rider.RiderID))) {
+      return jsonErr_('FORBIDDEN: You can only view invoices for fines assigned to your bike on the fine date.');
+    }
+  } else {
+    return jsonErr_('FORBIDDEN: Unauthorized role for fine invoice.');
+  }
+
+  var invoice = findRowObj_(FLEDX_SHEETS.FINE_INVOICES, 'Fine_ID', fineId);
+  var allPayments = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS);
+  var latestPayment = null;
+  for (var i = allPayments.length - 1; i >= 0; i--) {
+    if (String(allPayments[i].Fine_ID || '') === fineId) {
+      latestPayment = allPayments[i];
+      break;
+    }
+  }
+  var settings = getFineSettingsGas_();
+  var viewModel = buildFineInvoiceViewModelGas_(fine, invoice, latestPayment, settings);
+  return jsonOk_('Invoice detail loaded.', { fine: fine, invoice: invoice, latestPayment: latestPayment, viewModel: viewModel });
+}
+
+function handleRiderGetMyFines_(payload) {
+  var rAuth = requireRiderSession_(payload);
+  var rider = rAuth.rider;
+  var riderId = String(rider.RiderID || '').trim().toUpperCase();
+  var settings = getFineSettingsGas_();
+  var ctxDb = getFineMatchingContextGas_();
+
+  var activeBikeMatches = getRiderActiveAssignedBikesGas_(ctxDb, riderId);
+  var assignedBike = activeBikeMatches.length > 0
+    ? {
+        BikeID: activeBikeMatches[0].bikeId,
+        RegistrationNumber: activeBikeMatches[0].plates[0] || '',
+        BikeBrand: activeBikeMatches[0].bikeBrand || ''
+      }
+    : null;
+
+  var allFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+  var allPayments = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS);
+  var allInvoices = getAllRows_(FLEDX_SHEETS.FINE_INVOICES);
+  var invMap = {};
+  for (var ii = 0; ii < allInvoices.length; ii++) {
+    invMap[String(allInvoices[ii].Fine_ID || '')] = allInvoices[ii];
+  }
+
+  var myFines = [];
+  var paidTotal = 0;
+  var pendingTotal = 0;
+  var totalBp = 0;
+
+  for (var fi = allFines.length - 1; fi >= 0; fi--) {
+    var f = allFines[fi];
+    if (!isRiderAuthorizedForFineGas_(ctxDb, f, riderId)) continue;
+
+    var payHist = [];
+    for (var pi = allPayments.length - 1; pi >= 0; pi--) {
+      var p = allPayments[pi];
+      if (String(p.Fine_ID || '') === String(f.Fine_ID || '') && String(p.Rider_ID || '').toUpperCase() === riderId) {
+        payHist.push(p);
+      }
+    }
+
+    var inv = invMap[String(f.Fine_ID || '')] || null;
+    var disp = {};
+    var fk = Object.keys(f);
+    for (var k = 0; k < fk.length; k++) {
+      if (fk[k] !== '_rowIndex') disp[fk[k]] = f[fk[k]];
+    }
+    disp.Rider_ID = f.Rider_ID || riderId;
+    disp.Rider_Name = f.Rider_Name || rider.FullName || '';
+    disp.Rider_Mobile = f.Rider_Mobile || rider.Mobile || '';
+    disp.Bike_ID = f.Bike_ID || (assignedBike ? assignedBike.BikeID : '');
+    disp.Bike_Number = f.Bike_Number || f.Plate_Number || (assignedBike ? assignedBike.RegistrationNumber : '');
+    disp.Bike_Brand = f.Bike_Brand || (assignedBike ? assignedBike.BikeBrand : '');
+    disp.Payment_History = payHist;
+    disp.Latest_Payment = payHist[0] || null;
+    disp.Invoice_ViewModel = buildFineInvoiceViewModelGas_(disp, inv, payHist[0] || null, settings);
+
+    myFines.push(disp);
+
+    var paySt = String(f.FLEDX_Payment_Status || '').toLowerCase();
+    var effAmt = Number(f.Total_Amount_After_Discount !== undefined && f.Total_Amount_After_Discount !== '' ? f.Total_Amount_After_Discount : (f.Total_Amount || 0));
+    if (paySt === 'paid') {
+      paidTotal += Number(f.Paid_Amount || effAmt);
+    } else if (paySt !== 'cancelled' && paySt !== 'waived') {
+      pendingTotal += effAmt;
+    }
+    totalBp += Number(f.Black_Points || 0);
+  }
+
+  return jsonOk_('Rider fines loaded.', {
+    fines: myFines,
+    summary: {
+      totalFines: myFines.length,
+      paidAmount: fineRound2_(paidTotal),
+      pendingAmount: fineRound2_(pendingTotal),
+      totalBlackPoints: totalBp
+    },
+    assignedBike: assignedBike
+  });
+}
+
+function handleRiderSubmitFinePayment_(payload) {
+  return withLock_(function () {
+    var rAuth = requireRiderSession_(payload);
+    var rider = rAuth.rider;
+    var riderId = String(rider.RiderID || '').toUpperCase();
+    var fineId = String(payload.Fine_ID || '').trim();
+    var paidAmount = Number(payload.Paid_Amount);
+    var paymentDate = normalizeFineDateGas_(payload.Payment_Date || todayDubai_());
+    var paymentRef = String(payload.Payment_Reference || '').trim();
+    var notes = String(payload.Notes || '').trim();
+
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', fineId);
+    var ctxDb = getFineMatchingContextGas_();
+    if (!fine || !isRiderAuthorizedForFineGas_(ctxDb, fine, riderId)) {
+      return jsonErr_('FORBIDDEN: Fine record not found or not assigned to your rider account.');
+    }
+    if (String(fine.FLEDX_Payment_Status || '').toLowerCase() === 'paid') {
+      return jsonErr_('This fine has already been verified as Paid.');
+    }
+    if (!isFinite(paidAmount) || paidAmount <= 0) {
+      return jsonErr_('Please enter a valid Paid Amount greater than 0 AED.');
+    }
+    if (!paymentDate) return jsonErr_('Payment Date is required.');
+    if (!paymentRef) return jsonErr_('Payment Reference / Transaction Number is required.');
+
+    var base64Data = String(payload.Base64Data || '').trim();
+    var mimeType = String(payload.MimeType || '').trim().toLowerCase();
+    var fileName = String(payload.FileName || ('fine_receipt_' + Date.now() + '.jpg')).trim();
+    if (!base64Data || mimeType.indexOf('image/') !== 0) {
+      return jsonErr_('Please attach a valid payment receipt photo (JPG/PNG/WEBP).');
+    }
+
+    var uploaded = savePrivateDriveFileWithMeta_(
+      PROP_KEYS.DOCS_FOLDER_ID,
+      'FINE_PAYMENT_PROOFS/' + riderId,
+      fineId + '_' + fileName,
+      mimeType,
+      base64Data,
+      {
+        fileType: 'FINE_PAYMENT_PROOF',
+        relatedRecordId: fineId,
+        relatedRiderId: riderId,
+        relatedBikeId: String(fine.Bike_ID || ''),
+        bikeNumber: String(fine.Bike_Number || fine.Plate_Number || ''),
+        uploadedBy: riderId,
+        documentStatus: 'ACTIVE'
+      }
+    );
+
+    var ts = nowDubai_();
+    var paymentId = generateId_('FPAY');
+    var driveUrl = uploaded.driveViewLink || ('https://drive.google.com/file/d/' + encodeURIComponent(uploaded.fileId) + '/view');
+    var paymentRec = {
+      Payment_ID: paymentId,
+      Fine_ID: fineId,
+      Fine_Number: fine.Fine_Number || '',
+      Invoice_Number: fine.Invoice_Number || '',
+      Rider_ID: riderId,
+      Rider_Name: rider.FullName || fine.Rider_Name || '',
+      Bike_ID: fine.Bike_ID || '',
+      Bike_Number: fine.Bike_Number || fine.Plate_Number || '',
+      Paid_Amount: fineRound2_(paidAmount),
+      Payment_Date: paymentDate,
+      Payment_Reference: paymentRef,
+      Receipt_File_ID: uploaded.fileId,
+      Receipt_Drive_File_ID: uploaded.fileId,
+      Receipt_URL: driveUrl,
+      Notes: notes,
+      Verification_Status: 'Verification Pending',
+      Rejection_Reason: '',
+      Verified_By: '',
+      Verified_At: '',
+      Admin_Remarks: '',
+      Created_At: ts,
+      Updated_At: ts
+    };
+
+    appendRowObj_(FLEDX_SHEETS.FINE_PAYMENTS, paymentRec);
+    var fineUpd = {
+      FLEDX_Payment_Status: 'Verification Pending',
+      Payment_Verification_Status: 'Verification Pending',
+      Payment_Date: paymentDate,
+      Payment_Reference: paymentRef,
+      Payment_Rejection_Reason: '',
+      Updated_At: ts
+    };
+    var fk = Object.keys(fineUpd);
+    for (var i = 0; i < fk.length; i++) fine[fk[i]] = fineUpd[fk[i]];
+    updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, fineUpd);
+
+    ensureInvoiceForFineGas_(fine, ts);
+    appendFineAuditGas_({
+      fineId: fineId,
+      fineNumber: String(fine.Fine_Number || ''),
+      action: 'RIDER_PAYMENT_SUBMITTED',
+      performedBy: riderId,
+      details: 'Submitted ' + paymentId + ' (' + paidAmount.toFixed(2) + ' AED \u00b7 Ref ' + paymentRef + ')',
+      ts: ts
+    });
+    createNotification_(
+      'ADMIN',
+      'Fine Payment Proof Submitted \u00b7 ' + fine.Fine_Number,
+      'Rider ' + (rider.FullName || riderId) + ' submitted payment proof (' + paidAmount.toFixed(2) + ' AED, Ref: ' + paymentRef + ') for fine ' + fine.Fine_Number + '. Review in Payment Verification.',
+      'FINE_PAYMENT_SUBMITTED'
+    );
+
+    return jsonOk_('Payment proof submitted for Admin verification.', { payment: paymentRec, fine: fine });
+  });
+}
+
+function handleRiderSubmitFineDispute_(payload) {
+  return withLock_(function () {
+    var rAuth = requireRiderSession_(payload);
+    var rider = rAuth.rider;
+    var riderId = String(rider.RiderID || '').toUpperCase();
+    var fineId = String(payload.Fine_ID || '').trim();
+    var reason = String(payload.Reason || payload.Explanation || '').trim();
+    var explanation = String(payload.Explanation || payload.Reason || '').trim();
+    if (!reason) return jsonErr_('Please enter your dispute explanation.');
+
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', fineId);
+    var ctxDb = getFineMatchingContextGas_();
+    if (!fine || !isRiderAuthorizedForFineGas_(ctxDb, fine, riderId)) {
+      return jsonErr_('FORBIDDEN: Fine record not found or not assigned to your account.');
+    }
+
+    var ts = nowDubai_();
+    var rawPhotos = [];
+    if (Array.isArray(payload.SupportingPhotos)) {
+      for (var ri = 0; ri < Math.min(4, payload.SupportingPhotos.length); ri++) {
+        if (payload.SupportingPhotos[ri] && typeof payload.SupportingPhotos[ri] === 'object') {
+          rawPhotos.push(payload.SupportingPhotos[ri]);
+        }
+      }
+    } else if (payload.Base64Data && payload.MimeType) {
+      rawPhotos.push({ Base64Data: payload.Base64Data, MimeType: payload.MimeType, FileName: payload.FileName });
+    }
+
+    var disputeId = generateId_('FDSP');
+    var photoIds = [];
+    var photoUrls = [];
+    for (var i = 0; i < rawPhotos.length; i++) {
+      var p = rawPhotos[i];
+      var b64 = String(p.Base64Data || '').trim();
+      var mime = String(p.MimeType || '').trim().toLowerCase();
+      if (!b64 || mime.indexOf('image/') !== 0) continue;
+      var safeName = String(p.FileName || 'evidence.jpg').replace(/[^\w.\-]/g, '_');
+      var uploaded = savePrivateDriveFileWithMeta_(
+        PROP_KEYS.DOCS_FOLDER_ID,
+        'FINE_DISPUTES/' + riderId,
+        disputeId + '_' + (i + 1) + '_' + safeName,
+        mime,
+        b64,
+        {
+          fileType: 'FINE_DISPUTE_PHOTO',
+          relatedRecordId: disputeId,
+          relatedRiderId: riderId,
+          relatedBikeId: String(fine.Bike_ID || ''),
+          uploadedBy: riderId,
+          documentStatus: 'ACTIVE'
+        }
+      );
+      photoIds.push(uploaded.fileId);
+      photoUrls.push(uploaded.driveViewLink || ('https://drive.google.com/file/d/' + encodeURIComponent(uploaded.fileId) + '/view'));
+    }
+
+    var initialHistory = appendDisputeHistoryGas_('[]', {
+      status: 'Pending',
+      by: riderId,
+      at: ts,
+      note: explanation.slice(0, 240)
+    });
+
+    var disputeRec = {
+      Dispute_ID: disputeId,
+      Fine_ID: fineId,
+      Fine_Number: String(fine.Fine_Number || ''),
+      Plate_Number: String(fine.Plate_Number || fine.Bike_Number || ''),
+      Bike_ID: String(fine.Bike_ID || ''),
+      Rider_ID: riderId,
+      Rider_Name: String(rider.FullName || fine.Rider_Name || riderId),
+      Rider_Mobile: String(rider.Mobile || fine.Rider_Mobile || ''),
+      Project_Name: String(rider.Project || fine.Project_Name || ''),
+      Fine_Amount_AED: Number(fine.Total_Amount_After_Discount !== undefined && fine.Total_Amount_After_Discount !== '' ? fine.Total_Amount_After_Discount : (fine.Total_Amount || fine.Amount || 0)),
+      Fine_Date: String(fine.Original_Fine_Date || ''),
+      Reason: reason.slice(0, 240),
+      Explanation: explanation,
+      Supporting_Photo_FileIDs: photoIds.join(','),
+      Status: 'Pending',
+      Admin_Reply: '',
+      Internal_Notes: '',
+      Reviewed_By: '',
+      Reviewed_At: '',
+      Status_History_JSON: initialHistory,
+      created_at: ts,
+      updated_at: ts,
+      updated_by: riderId,
+      Is_Deleted: 'FALSE'
+    };
+
+    appendRowObj_(FLEDX_SHEETS.FINE_DISPUTES, disputeRec);
+    var fineUpd = {
+      Dispute_Status: 'DISPUTED',
+      Dispute_Reason: reason,
+      Transfer_Eligibility: 'Under Review',
+      Updated_At: ts
+    };
+    var fk = Object.keys(fineUpd);
+    for (var j = 0; j < fk.length; j++) fine[fk[j]] = fineUpd[fk[j]];
+    updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, fineUpd);
+
+    upsertBlackPointsGas_(fine, ts, riderId);
+    appendFineAuditGas_({
+      fineId: fineId,
+      fineNumber: String(fine.Fine_Number || ''),
+      action: 'RIDER_DISPUTE_SUBMITTED',
+      performedBy: riderId,
+      details: disputeId + ': ' + explanation + (photoIds.length ? (' (' + photoIds.length + ' photo(s))') : ''),
+      ts: ts
+    });
+    createNotification_(
+      'ADMIN',
+      'New Fine Dispute \u00b7 ' + fine.Fine_Number,
+      'Rider ' + (rider.FullName || riderId) + ' (' + riderId + ') submitted dispute ' + disputeId + ' for fine ' + fine.Fine_Number + ': ' + reason,
+      'FINE_DISPUTE'
+    );
+
+    disputeRec.Status_History = parseDisputeHistoryGas_(disputeRec.Status_History_JSON);
+    disputeRec.Supporting_Photo_URLs = photoUrls;
+    return jsonOk_('Dispute submitted to Fleet Admin Operations.', { dispute: disputeRec, fine: fine });
+  });
+}
+
+function handleRiderGetMyDisputes_(payload) {
+  var rAuth = requireRiderSession_(payload);
+  var riderId = String(rAuth.rider.RiderID || '').toUpperCase();
+  var all = getAllRows_(FLEDX_SHEETS.FINE_DISPUTES);
+  var out = [];
+  for (var i = all.length - 1; i >= 0; i--) {
+    var d = all[i];
+    if (String(d.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (String(d.Rider_ID || '').toUpperCase() !== riderId) continue;
+
+    var copy = {};
+    var ks = Object.keys(d);
+    for (var k = 0; k < ks.length; k++) {
+      // Never leak Internal_Notes or sheet _rowIndex to riders
+      if (ks[k] !== 'Internal_Notes' && ks[k] !== '_rowIndex') {
+        copy[ks[k]] = d[ks[k]];
+      }
+    }
+    var photoIds = String(d.Supporting_Photo_FileIDs || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    copy.Status_History = parseDisputeHistoryGas_(d.Status_History_JSON);
+    copy.Supporting_Photo_URLs = photoIds.map(function (id) {
+      return 'https://drive.google.com/file/d/' + encodeURIComponent(id) + '/view';
+    });
+    out.push(copy);
+  }
+  out.sort(function (a, b) {
+    return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+  });
+  return jsonOk_('Rider disputes loaded.', { disputes: out });
+}
+
+function handleAdminGetFineDisputes_(payload) {
+  requireAdminSession_(payload);
+  var statusFilter = String(payload.status || 'ALL').trim().toUpperCase();
+  var all = getAllRows_(FLEDX_SHEETS.FINE_DISPUTES);
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var fines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
+  var riderById = {};
+  for (var ri = 0; ri < riders.length; ri++) riderById[String(riders[ri].RiderID || '').toUpperCase()] = riders[ri];
+  var fineById = {};
+  for (var fi = 0; fi < fines.length; fi++) fineById[String(fines[fi].Fine_ID || '')] = fines[fi];
+
+  var out = [];
+  var counts = { total: 0, Pending: 0, 'Under Review': 0, Approved: 0, Rejected: 0, Resolved: 0 };
+
+  for (var i = 0; i < all.length; i++) {
+    var d = all[i];
+    if (String(d.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    var st = String(d.Status || 'Pending');
+    if (statusFilter !== 'ALL' && st.toUpperCase() !== statusFilter) continue;
+
+    var rider = riderById[String(d.Rider_ID || '').toUpperCase()] || null;
+    var fine = fineById[String(d.Fine_ID || '')] || null;
+    var copy = {};
+    var ks = Object.keys(d);
+    for (var k = 0; k < ks.length; k++) {
+      if (ks[k] !== '_rowIndex') copy[ks[k]] = d[ks[k]];
+    }
+    copy.Rider_Name = d.Rider_Name || (rider && rider.FullName) || '';
+    copy.Rider_Mobile = d.Rider_Mobile || (rider && rider.Mobile) || '';
+    copy.Project_Name = d.Project_Name || (rider && rider.Project) || '';
+    copy.Rider_Location = (rider && rider.WorkLocation) || '';
+    copy.Fine_Description = (fine && fine.Fine_Description) || '';
+    copy.Fine_Location = (fine && fine.Fine_Location) || '';
+    copy.Fine_Source = (fine && fine.Source) || '';
+    copy.Fine_Payment_Status = (fine && fine.FLEDX_Payment_Status) || '';
+    copy.Status_History = parseDisputeHistoryGas_(d.Status_History_JSON);
+    var pIds = String(d.Supporting_Photo_FileIDs || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    copy.Supporting_Photo_URLs = pIds.map(function (id) {
+      return 'https://drive.google.com/file/d/' + encodeURIComponent(id) + '/view';
+    });
+    out.push(copy);
+
+    counts.total++;
+    if (counts[st] !== undefined) counts[st]++;
+  }
+  out.sort(function (a, b) {
+    return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+  });
+  return jsonOk_('Fine disputes loaded.', { disputes: out, counts: counts });
+}
+
+function handleAdminReviewFineDispute_(payload) {
+  return withLock_(function () {
+    var auth = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var admin = auth.admin;
+    var disputeId = String(payload.Dispute_ID || '').trim();
+    if (!disputeId) return jsonErr_('Dispute_ID is required.');
+    var dispute = findRowObj_(FLEDX_SHEETS.FINE_DISPUTES, 'Dispute_ID', disputeId);
+    if (!dispute) return jsonErr_('Fine dispute record not found.');
+
+    var nextStatus = normalizeDisputeStatusGas_(payload.Status);
+    if (FINE_DISPUTE_VALID_STATUSES_.indexOf(nextStatus) === -1) {
+      return jsonErr_('Invalid dispute status.');
+    }
+    var adminReply = String(payload.Admin_Reply !== undefined ? payload.Admin_Reply : (dispute.Admin_Reply || '')).trim();
+    var internalNotes = String(payload.Internal_Notes !== undefined ? payload.Internal_Notes : (dispute.Internal_Notes || '')).trim();
+    var actor = String(admin.AdminEmail || admin.AdminID);
+    var ts = nowDubai_();
+
+    var dispUpd = {
+      Status: nextStatus,
+      Admin_Reply: adminReply,
+      Internal_Notes: internalNotes,
+      Reviewed_By: actor,
+      Reviewed_At: ts,
+      updated_at: ts,
+      updated_by: actor,
+      Status_History_JSON: appendDisputeHistoryGas_(dispute.Status_History_JSON, {
+        status: nextStatus,
+        by: actor,
+        at: ts,
+        note: adminReply || ('Status updated to ' + nextStatus)
+      })
+    };
+    var dk = Object.keys(dispUpd);
+    for (var i = 0; i < dk.length; i++) dispute[dk[i]] = dispUpd[dk[i]];
+    updateRowObj_(FLEDX_SHEETS.FINE_DISPUTES, dispute._rowIndex, dispUpd);
+
+    var fine = findRowObj_(FLEDX_SHEETS.FINE_RECORDS, 'Fine_ID', dispute.Fine_ID);
+    if (fine) {
+      var fineUpd = {
+        Dispute_Status: mapDisputeStatusToFineStatusGas_(nextStatus),
+        Updated_At: ts
+      };
+      if (adminReply) fineUpd.Admin_Remarks = adminReply;
+      var fk = Object.keys(fineUpd);
+      for (var j = 0; j < fk.length; j++) fine[fk[j]] = fineUpd[fk[j]];
+      updateRowObj_(FLEDX_SHEETS.FINE_RECORDS, fine._rowIndex, fineUpd);
+
+      appendFineAuditGas_({
+        fineId: String(fine.Fine_ID),
+        fineNumber: String(fine.Fine_Number || ''),
+        action: 'DISPUTE_' + nextStatus.toUpperCase().replace(/\s+/g, '_'),
+        performedBy: actor,
+        details: disputeId + ': ' + (adminReply || nextStatus),
+        ts: ts
+      });
+    }
+
+    createNotification_(
+      String(dispute.Rider_ID),
+      'Dispute Update (' + nextStatus + ') \u00b7 ' + dispute.Fine_Number,
+      adminReply
+        ? ('Your fine dispute (' + disputeId + ') is now ' + nextStatus + '. Admin reply: ' + adminReply)
+        : ('Your fine dispute (' + disputeId + ') status has been updated to ' + nextStatus + '.'),
+      'FINE_DISPUTE_UPDATE'
+    );
+
+    dispute.Status_History = parseDisputeHistoryGas_(dispute.Status_History_JSON);
+    return jsonOk_('Dispute ' + disputeId + ' updated to ' + nextStatus + ' and rider notified.', {
+      dispute: dispute,
+      fine: fine
+    });
+  });
+}
+
+/****************************************
  * MODULE: Code.gs
  ****************************************/
 
@@ -8891,6 +12357,31 @@ function doPost(e) {
       case 'bulkPermanentDeleteRecords': return handlePermanentDeleteRecord_(payload);
       case 'emptyRecycleBin': return handleEmptyRecycleBin_(payload);
       case 'bulkImportData': return handleBulkImportData_(payload);
+      case 'getSyncVersion': return handleGetSyncVersion_();
+      case 'ensureCentralDriveFolders': return handleEnsureCentralDriveFolders_(payload);
+      case 'shareAdminAccessGas': return handleShareAdminAccessGas_(payload);
+
+      // Fine Management, Matching, Invoices, Payments, Black Points & Disputes
+      case 'adminPreviewFineImport': return handleAdminPreviewFineImport_(payload);
+      case 'adminCommitFineImport': return handleAdminCommitFineImport_(payload);
+      case 'adminGetFineDashboard': return handleAdminGetFineDashboard_(payload);
+      case 'adminGetFines': return handleAdminGetFines_(payload);
+      case 'adminGetMonthlyFineReports': return handleAdminGetMonthlyFineReports_(payload);
+      case 'adminBulkFineAction': return handleAdminBulkFineAction_(payload);
+      case 'adminRematchUnmatchedFines': return handleAdminRematchUnmatchedFines_(payload);
+      case 'adminResolveUnmatchedFine': return handleAdminResolveUnmatchedFine_(payload);
+      case 'adminGetFinePayments': return handleAdminGetFinePayments_(payload);
+      case 'adminVerifyFinePayment': return handleAdminVerifyFinePayment_(payload);
+      case 'adminUpdateBlackPoints': return handleAdminUpdateBlackPoints_(payload);
+      case 'adminGetFineSettings': return handleAdminGetFineSettings_(payload);
+      case 'adminSaveFineSettings': return handleAdminSaveFineSettings_(payload);
+      case 'getFineInvoiceDetail': return handleGetFineInvoiceDetail_(payload);
+      case 'riderGetMyFines': return handleRiderGetMyFines_(payload);
+      case 'riderSubmitFinePayment': return handleRiderSubmitFinePayment_(payload);
+      case 'riderSubmitFineDispute': return handleRiderSubmitFineDispute_(payload);
+      case 'riderGetMyDisputes': return handleRiderGetMyDisputes_(payload);
+      case 'adminGetFineDisputes': return handleAdminGetFineDisputes_(payload);
+      case 'adminReviewFineDispute': return handleAdminReviewFineDispute_(payload);
 
       default:
         return jsonErr_('Unknown API action: ' + action);

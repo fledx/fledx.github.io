@@ -14,6 +14,7 @@ import {
   CreditCard,
 } from 'lucide-react';
 import type { FineInvoiceViewModel } from '../utils/fineInvoiceData.ts';
+import { isUsingAppsScriptBackend } from '../services/fledxClient.ts';
 
 interface FineInvoiceModalProps {
   isOpen: boolean;
@@ -88,14 +89,24 @@ export const FineInvoiceModal: React.FC<FineInvoiceModalProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <a
-              href={pdfDownloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition"
-            >
-              <Download className="w-4 h-4" /> Download PDF
-            </a>
+            {isUsingAppsScriptBackend() ? (
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition"
+              >
+                <Download className="w-4 h-4" /> Save / Print PDF
+              </button>
+            ) : (
+              <a
+                href={pdfDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition"
+              >
+                <Download className="w-4 h-4" /> Download PDF
+              </a>
+            )}
             <button
               onClick={handlePrint}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition"

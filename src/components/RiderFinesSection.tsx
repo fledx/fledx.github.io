@@ -17,6 +17,7 @@ import {
 import { FineInvoiceModal } from './FineInvoiceModal.tsx';
 import { callFledxApi } from '../services/fledxClient.ts';
 import { useFledxLanguage } from '../hooks/useFledxLanguage.tsx';
+import { isUnknownActionError } from '../services/finePreviewClient.ts';
 
 interface RiderFinesSectionProps {
   token: string;
@@ -65,7 +66,12 @@ export const RiderFinesSection: React.FC<RiderFinesSectionProps> = ({ token, isR
         callFledxApi<any>('riderGetMyFines', { token }, 'rider'),
         callFledxApi<{ disputes: any[] }>('riderGetMyDisputes', { token }, 'rider').catch(() => null),
       ]);
-      if (!json.success) throw new Error(json.message);
+      if (!json.success) {
+        if (isUnknownActionError(json.message)) {
+          throw new Error('Traffic Fines service is waiting for the updated Google Apps Script deployment.');
+        }
+        throw new Error(json.message);
+      }
       setFinesList(json.data.fines || []);
       setSummary(json.data.summary || { totalFines: 0, pendingAmount: 0, paidAmount: 0, totalBlackPoints: 0 });
       setAssignedBike(json.data.assignedBike || null);

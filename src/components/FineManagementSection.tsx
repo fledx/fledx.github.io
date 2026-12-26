@@ -40,7 +40,12 @@ import { type FineSettingsConfig } from '../utils/fineInvoiceData.ts';
 import { MONTH_NAMES } from '../utils/fineImportParser.ts';
 import { FineInvoiceModal } from './FineInvoiceModal.tsx';
 import { AdminFineDisputesTab } from './AdminFineDisputesTab.tsx';
-import { callFledxApi } from '../services/fledxClient.ts';
+import { callFledxApi, getSecureFileUrl, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
+import {
+  base64ToUint8Array,
+  buildClientFineImportPreview,
+  isUnknownActionError,
+} from '../services/finePreviewClient.ts';
 
 interface FineManagementSectionProps {
   token: string;
@@ -162,6 +167,12 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
   const [previewResult, setPreviewResult] = useState<any>(null);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadBase64, setUploadBase64] = useState('');
+  const [parsedUploadMeta, setParsedUploadMeta] = useState<{
+    worksheetName: string;
+    detectedColumns: string[];
+    missingColumns: string[];
+    rows: Array<Record<string, unknown>>;
+  } | null>(null);
   const [committingUpload, setCommittingUpload] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -217,7 +228,11 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
 
       const firstErr = [dashJson, finesJson, payJson, setJson].find((r) => !r.success);
       if (firstErr && firstErr.message) {
-        setErrorMsg(firstErr.message);
+        setErrorMsg(
+          isUnknownActionError(firstErr.message)
+            ? 'Google Apps Script needs a one-time update for Fine Management: copy google_apps_script/FledxMasterScript.gs into Apps Script and Deploy -> New version. (Excel/CSV preview still works below.)'
+            : firstErr.message
+        );
       }
 
       if (dashJson.success) setDashboardData(dashJson.data);
@@ -277,27 +292,98 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       setLoading(true);
       setErrorMsg('');
       setSuccessMsg('');
+
+      // Parse file locally in browser first so GAS receives clean structured rows AND fallback preview works offline
+      let localParsedMeta: {
+        worksheetName: string;
+        detectedColumns: string[];
+        missingColumns: string[];
+        rows: Array<Record<string, unknown>>;
+      } | null = null;
+      let localPreviewData: Awaited<ReturnType<typeof buildClientFineImportPreview>> | null = null;
+
+      try {
+        const bytes = base64ToUint8Array(base64Data);
+        const [ridersRes, bikesRes, asnRes] = await Promise.all([
+          callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin').catch(() => null),
+          callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin').catch(() => null),
+          callFledxApi<{
+            active?: Array<Record<string, unknown>>;
+            handovers?: Array<Record<string, unknown>>;
+            receivings?: Array<Record<string, unknown>>;
+          }>('getLiveAssignments', {}, 'admin').catch(() => null),
+        ]);
+        localPreviewData = await buildClientFineImportPreview({
+          fileBuffer: bytes,
+          fileName,
+          reportingMonth: month,
+          reportingYear: year,
+          existingFines: finesList,
+          riders: ridersRes?.success && Array.isArray(ridersRes.data) ? ridersRes.data : [],
+          bikes: bikesRes?.success && Array.isArray(bikesRes.data) ? bikesRes.data : [],
+          activeAssignments: asnRes?.success && asnRes.data?.active ? asnRes.data.active : [],
+          handovers: asnRes?.success && asnRes.data?.handovers ? asnRes.data.handovers : [],
+          receivings: asnRes?.success && asnRes.data?.receivings ? asnRes.data.receivings : [],
+        });
+        localParsedMeta = {
+          worksheetName: localPreviewData.parsed.worksheetName,
+          detectedColumns: localPreviewData.parsed.detectedColumns,
+          missingColumns: localPreviewData.parsed.missingColumns,
+          rows: localPreviewData.parsed.rows as unknown as Array<Record<string, unknown>>,
+        };
+        setParsedUploadMeta(localParsedMeta);
+      } catch {
+        // Ignore browser pre-parse error and let backend try raw Base64Data
+      }
+
       const json = await callFledxApi<any>(
         'adminPreviewFineImport',
         {
           token,
           FileName: fileName,
-          Base64Data: base64Data,
+          ...(localParsedMeta
+            ? {
+                ParsedRows: localParsedMeta.rows,
+                WorksheetName: localParsedMeta.worksheetName,
+                DetectedColumns: localParsedMeta.detectedColumns,
+                MissingColumns: localParsedMeta.missingColumns,
+              }
+            : { Base64Data: base64Data }),
           ReportingMonth: month,
           ReportingYear: year,
         },
         'admin'
       );
-      if (!json.success) throw new Error(json.message);
-      setPreviewResult(json.data);
-      const validRowsCount = Number(json.data?.summary?.totalRows || 0) - Number(json.data?.summary?.invalidCount || 0);
+
+      let resolvedPreview = json.success ? json.data : null;
+      let usedLocalFallback = false;
+
+      if (!resolvedPreview) {
+        if (isUnknownActionError(json.message) && localPreviewData) {
+          resolvedPreview = {
+            summary: localPreviewData.summary,
+            rows: localPreviewData.rows,
+          };
+          usedLocalFallback = true;
+        } else {
+          throw new Error(json.message || 'Preview failed.');
+        }
+      }
+
+      setPreviewResult(resolvedPreview);
+      const validRowsCount =
+        Number(resolvedPreview?.summary?.totalRows || 0) - Number(resolvedPreview?.summary?.invalidCount || 0);
       if (validRowsCount === 0) {
         setErrorMsg(
           `0 valid fine rows detected in "${fileName}". Ensure the file has Fine Number, Plate Number, and Date columns.`
         );
+      } else if (usedLocalFallback) {
+        setSuccessMsg(
+          `Preview ready for "${fileName}": ${resolvedPreview?.summary?.matchedCount ?? 0} matched, ${resolvedPreview?.summary?.unmatchedCount ?? 0} unmatched. Note: update google_apps_script/FledxMasterScript.gs in Apps Script before clicking "Commit & Save Fines".`
+        );
       } else {
         setSuccessMsg(
-          `Preview ready for "${fileName}": ${json.data?.summary?.matchedCount ?? 0} matched, ${json.data?.summary?.unmatchedCount ?? 0} unmatched. Click "Commit & Save Fines" to save permanently.`
+          `Preview ready for "${fileName}": ${resolvedPreview?.summary?.matchedCount ?? 0} matched, ${resolvedPreview?.summary?.unmatchedCount ?? 0} unmatched. Click "Commit & Save Fines" to save permanently.`
         );
       }
     } catch (e) {
@@ -313,6 +399,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     if (!file) return;
     setUploadFile(file);
     setPreviewResult(null);
+    setParsedUploadMeta(null);
     setErrorMsg('');
     setSuccessMsg('');
     const reader = new FileReader();
@@ -354,17 +441,33 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
           token,
           FileName: uploadFile.name,
           Base64Data: uploadBase64,
+          ...(parsedUploadMeta
+            ? {
+                ParsedRows: parsedUploadMeta.rows,
+                WorksheetName: parsedUploadMeta.worksheetName,
+                DetectedColumns: parsedUploadMeta.detectedColumns,
+                MissingColumns: parsedUploadMeta.missingColumns,
+              }
+            : {}),
           ReportingMonth: uploadMonth,
           ReportingYear: Number(uploadYear),
           DuplicateMode: duplicateMode,
         },
         'admin'
       );
-      if (!json.success) throw new Error(json.message);
+      if (!json.success) {
+        if (isUnknownActionError(json.message)) {
+          throw new Error(
+            'Google Apps Script is still on the older version without Fine handlers. Paste google_apps_script/FledxMasterScript.gs into Apps Script and Deploy -> New version, then click Commit & Save Fines again.'
+          );
+        }
+        throw new Error(json.message);
+      }
 
       setPreviewResult(null);
       setUploadFile(null);
       setUploadBase64('');
+      setParsedUploadMeta(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -697,7 +800,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       )}
 
       {/* SUBTAB 1: FINE DASHBOARD */}
-      {activeSubTab === 'dashboard' && dashboardData && (
+      {activeSubTab === 'dashboard' && dashboardData?.kpis && dashboardData?.charts && (
         <div className="space-y-6">
           {/* KPI Cards */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -1310,14 +1413,25 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                   >
                     <FileText className="w-3.5 h-3.5" /> View A4 Invoice
                   </button>
-                  <a
-                    href={inv.PDF_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
-                  >
-                    <Download className="w-4 h-4" />
-                  </a>
+                  {!isUsingAppsScriptBackend() && inv.PDF_URL ? (
+                    <a
+                      href={inv.PDF_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+                    >
+                      <Download className="w-4 h-4" />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInvoice(inv.Fine_ID)}
+                      title="Print / Save PDF"
+                      className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -1353,7 +1467,13 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
 
                   <div className="flex items-center gap-2 w-full md:w-auto justify-end">
                     <a
-                      href={p.Receipt_URL}
+                      href={
+                        /^https?:\/\//i.test(String(p.Receipt_URL || ''))
+                          ? p.Receipt_URL
+                          : isUsingAppsScriptBackend() && (p.Receipt_Drive_File_ID || p.Receipt_File_ID)
+                          ? `https://drive.google.com/file/d/${encodeURIComponent(String(p.Receipt_Drive_File_ID || p.Receipt_File_ID))}/view`
+                          : getSecureFileUrl(String(p.Receipt_File_ID || p.Receipt_Drive_File_ID || ''), 'admin')
+                      }
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-bold transition flex items-center gap-1.5"
