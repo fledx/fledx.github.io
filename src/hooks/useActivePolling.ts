@@ -3,15 +3,19 @@ import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
 
 const STORAGE_POLL_KEY = 'fledx_polling_interval_seconds';
 const DEFAULT_POLL_SECONDS = 30;
+const DEFAULT_GAS_POLL_SECONDS = 90;
+const MIN_RESUME_POLL_GAP_MS = 15_000;
 
 export function getSavedPollingSeconds(): number {
+  const isGas = typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname);
+  const fallback = isGas ? DEFAULT_GAS_POLL_SECONDS : DEFAULT_POLL_SECONDS;
   try {
-    const raw = Number(localStorage.getItem(STORAGE_POLL_KEY) || DEFAULT_POLL_SECONDS);
+    const raw = Number(localStorage.getItem(STORAGE_POLL_KEY) || fallback);
     if (Number.isFinite(raw) && raw >= 10 && raw <= 300) return raw;
   } catch {
     // Ignore storage access errors
   }
-  return DEFAULT_POLL_SECONDS;
+  return fallback;
 }
 
 export function setSavedPollingSeconds(seconds: number) {
@@ -60,9 +64,13 @@ export function useActivePolling(
   const pollFnRef = useRef(onPoll);
   pollFnRef.current = onPoll;
   const inFlightRef = useRef(false);
+  const lastPollEndedAtRef = useRef(0);
 
-  const executePoll = useCallback(async () => {
+  const executePoll = useCallback(async (fromResume = false) => {
     if (!enabled || inFlightRef.current) return;
+    if (fromResume && Date.now() - lastPollEndedAtRef.current < MIN_RESUME_POLL_GAP_MS) {
+      return;
+    }
     inFlightRef.current = true;
     setIsRefreshing(true);
     try {
@@ -72,6 +80,7 @@ export function useActivePolling(
     } catch (err) {
       setLastError(err instanceof Error ? err.message : 'Sync refresh error');
     } finally {
+      lastPollEndedAtRef.current = Date.now();
       inFlightRef.current = false;
       setIsRefreshing(false);
     }
@@ -125,7 +134,7 @@ export function useActivePolling(
       const visible = !document.hidden;
       setIsActiveWindow(visible);
       if (visible) {
-        executePoll();
+        executePoll(true);
       }
     };
 
@@ -133,7 +142,7 @@ export function useActivePolling(
       const visible = !document.hidden;
       setIsActiveWindow(visible);
       if (visible) {
-        executePoll();
+        executePoll(true);
       }
     };
 
@@ -166,6 +175,6 @@ export function useActivePolling(
     intervalSeconds,
     lastRefreshAt,
     lastError,
-    refreshNow: executePoll,
+    refreshNow: () => executePoll(false),
   };
 }

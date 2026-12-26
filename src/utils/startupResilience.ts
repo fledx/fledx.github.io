@@ -68,6 +68,7 @@ const SAFE_READ_ACTIONS = new Set<string>([
   'getDriveFilesRegistry',
   'getRecycleBin',
   'getAdminSessionAudit',
+  'adminGetSessionAudit',
   'adminGetSyncOverview',
   'adminGetFineDashboard',
   'adminGetFineRecords',

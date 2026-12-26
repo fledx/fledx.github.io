@@ -651,15 +651,15 @@ export default function RiderMobileApp() {
       return;
     }
     refreshDashboard();
-    loadDocuments();
-    loadMyPenalties();
   }, [authScreen]);
 
+  const isGasMode =
+    typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname);
   const dashPolling = useActivePolling(() => {
     refreshDashboard();
     if (overlay === 'penalties') loadMyPenalties();
   }, authScreen === 'main');
-  useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', 4);
+  useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', isGasMode ? 10 : 4);
   useRealtimeSync(() => {
     refreshDashboard();
     if (overlay === 'penalties') loadMyPenalties();

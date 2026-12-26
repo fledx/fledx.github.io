@@ -6,6 +6,14 @@ import {
   isTransientRetryableStatus,
 } from '../utils/startupResilience.ts';
 import { broadcastLocalSyncEvent } from '../hooks/useRealtimeSync.ts';
+import {
+  LONG_LIVED_READ_ACTIONS,
+  buildReadCacheKey,
+  clearSessionRefCache,
+  getReadCacheTtlMs,
+  readSessionRefCache,
+  writeSessionRefCache,
+} from '../utils/gasCache.ts';
 
 export interface ApiResponse<T = unknown> {
   success: boolean;
@@ -22,9 +30,19 @@ const lastUnauthorizedAt: Partial<Record<FledxAuthScope, number>> = {};
 let inFlightAdminRefresh: Promise<boolean> | null = null;
 let inFlightFormsRefresh: Promise<boolean> | null = null;
 
-const MAX_CONCURRENT_GAS_REQUESTS = 4;
+const MAX_CONCURRENT_GAS_REQUESTS = 6;
 let activeGasRequests = 0;
 const gasWaitQueue: Array<() => void> = [];
+
+const readCacheMap = new Map<string, { value: ApiResponse<unknown>; expiresAt: number }>();
+const inFlightReadMap = new Map<string, Promise<ApiResponse<unknown>>>();
+
+export function invalidateFledxReadCache(clearSessionRef = false) {
+  readCacheMap.clear();
+  if (clearSessionRef) {
+    clearSessionRefCache();
+  }
+}
 
 async function runWithGasLimit<R>(fn: () => Promise<R>, priority = false): Promise<R> {
   if (activeGasRequests >= MAX_CONCURRENT_GAS_REQUESTS) {
@@ -329,7 +347,8 @@ export async function refreshFormsSessionClient(): Promise<boolean> {
 export async function callFledxApi<T = unknown>(
   action: string,
   payload: Record<string, unknown> = {},
-  authScope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic' | 'none' = 'none'
+  authScope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic' | 'none' = 'none',
+  options?: { bypassCache?: boolean }
 ): Promise<ApiResponse<T>> {
   const endpoint = getApiEndpoint();
   const payloadToken = typeof payload.token === 'string' ? payload.token.trim() : '';
@@ -362,70 +381,119 @@ export async function callFledxApi<T = unknown>(
     delete sanitizedPayload.token;
   }
 
-  try {
-    let first = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, token, authScope);
+  const isExternalGas = endpoint.startsWith('http');
+  const isSafeRead = isSafeReadAction(action);
+  const cacheTtlMs = isSafeRead ? getReadCacheTtlMs(action, isExternalGas) : 0;
+  const cacheKey = isSafeRead ? buildReadCacheKey(endpoint, action, authScope, sanitizedPayload) : '';
+  const bypassCache = Boolean(options?.bypassCache);
 
-    // Automatically retry safe read/auth-check actions once on cold-start 502/503/timeout (never retry mutations)
-    if (!first.json && first.retryable && isSafeReadAction(action)) {
-      await new Promise((resolve) => setTimeout(resolve, 650));
-      first = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, token, authScope);
+  if (isSafeRead && !bypassCache && cacheTtlMs > 0) {
+    const now = Date.now();
+    const memHit = readCacheMap.get(cacheKey);
+    if (memHit && memHit.expiresAt > now) {
+      return memHit.value as ApiResponse<T>;
     }
+    if (LONG_LIVED_READ_ACTIONS.has(action)) {
+      const sessHit = readSessionRefCache<ApiResponse<T>>(cacheKey, now);
+      if (sessHit && sessHit.success) {
+        readCacheMap.set(cacheKey, { value: sessHit, expiresAt: now + cacheTtlMs });
+        return sessHit;
+      }
+    }
+  }
 
-    if (!first.json) {
+  if (isSafeRead && !bypassCache && cacheKey) {
+    const existingFlight = inFlightReadMap.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight as Promise<ApiResponse<T>>;
+    }
+  }
+
+  const runRequest = async (): Promise<ApiResponse<T>> => {
+    try {
+      let first = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, token, authScope);
+
+      // Automatically retry safe read/auth-check actions once on cold-start 502/503/timeout (never retry mutations)
+      if (!first.json && first.retryable && isSafeRead) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        first = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, token, authScope);
+      }
+
+      if (!first.json) {
+        return {
+          success: false,
+          message: first.rawError || 'Server is temporarily unavailable. Please retry.',
+          data: null as T,
+        };
+      }
+
+      let json = first.json;
+      const isUnauthorized = Boolean(!json.success && json.message && json.message.toUpperCase().includes('UNAUTHORIZED'));
+      const isExplicitlyRevoked = Boolean(
+        json.message && /revoked|signed out|inactive/i.test(json.message)
+      );
+
+      if (
+        isUnauthorized &&
+        !isExplicitlyRevoked &&
+        (authScope === 'admin' || authScope === 'forms') &&
+        action !== 'refreshAdminSession' &&
+        action !== 'adminLogout' &&
+        action !== 'adminLogin'
+      ) {
+        const recovered = authScope === 'forms'
+          ? await refreshFormsSessionClient()
+          : await refreshAdminSessionClient();
+        if (recovered) {
+          const retryToken = (authScope === 'forms' ? getFormsToken() : getAdminToken()) || token;
+          const retry = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, retryToken, authScope);
+          if (retry.json) {
+            json = retry.json;
+          }
+        }
+      }
+
+      if (!json.success && json.message && json.message.toUpperCase().includes('UNAUTHORIZED')) {
+        if (authScope !== 'none') {
+          writeScopedToken(authScope, '');
+          notifyUnauthorized(authScope, json.message);
+        }
+      }
+      if (json.success && !isSafeRead) {
+        invalidateFledxReadCache(action === 'manageDropdowns' || action === 'updateSettings' || action === 'adminSavePart');
+        broadcastLocalSyncEvent({
+          action,
+          sourceApp: authScope,
+        });
+      } else if (json.success && isSafeRead && cacheTtlMs > 0 && cacheKey) {
+        const now = Date.now();
+        readCacheMap.set(cacheKey, { value: json, expiresAt: now + cacheTtlMs });
+        if (LONG_LIVED_READ_ACTIONS.has(action)) {
+          writeSessionRefCache(cacheKey, json, cacheTtlMs, now);
+        }
+      }
+      return json;
+    } catch (err) {
+      const info = classifyStartupFailure(err);
       return {
         success: false,
-        message: first.rawError || 'Server is temporarily unavailable. Please retry.',
+        message: info.guidance,
         data: null as T,
       };
     }
+  };
 
-    let json = first.json;
-    const isUnauthorized = Boolean(!json.success && json.message && json.message.toUpperCase().includes('UNAUTHORIZED'));
-    const isExplicitlyRevoked = Boolean(
-      json.message && /revoked|signed out|inactive/i.test(json.message)
-    );
-
-    if (
-      isUnauthorized &&
-      !isExplicitlyRevoked &&
-      (authScope === 'admin' || authScope === 'forms') &&
-      action !== 'refreshAdminSession' &&
-      action !== 'adminLogout' &&
-      action !== 'adminLogin'
-    ) {
-      const recovered = authScope === 'forms'
-        ? await refreshFormsSessionClient()
-        : await refreshAdminSessionClient();
-      if (recovered) {
-        const retryToken = (authScope === 'forms' ? getFormsToken() : getAdminToken()) || token;
-        const retry = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, retryToken, authScope);
-        if (retry.json) {
-          json = retry.json;
-        }
+  if (isSafeRead && cacheKey) {
+    const promise = runRequest().finally(() => {
+      if (inFlightReadMap.get(cacheKey) === promise) {
+        inFlightReadMap.delete(cacheKey);
       }
-    }
-
-    if (!json.success && json.message && json.message.toUpperCase().includes('UNAUTHORIZED')) {
-      if (authScope !== 'none') {
-        writeScopedToken(authScope, '');
-        notifyUnauthorized(authScope, json.message);
-      }
-    }
-    if (json.success && !isSafeReadAction(action)) {
-      broadcastLocalSyncEvent({
-        action,
-        sourceApp: authScope,
-      });
-    }
-    return json;
-  } catch (err) {
-    const info = classifyStartupFailure(err);
-    return {
-      success: false,
-      message: info.guidance,
-      data: null as T,
-    };
+    });
+    inFlightReadMap.set(cacheKey, promise as Promise<ApiResponse<unknown>>);
+    return promise;
   }
+
+  return runRequest();
 }
 
 export function getSecureFileUrl(

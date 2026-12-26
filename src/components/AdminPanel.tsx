@@ -241,6 +241,7 @@ export default function AdminPanel() {
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncingDriveFiles, setSyncingDriveFiles] = useState(false);
   const [uploadingOilFilesId, setUploadingOilFilesId] = useState<string | null>(null);
+  const tabLoadedAtRef = useRef<Record<string, number>>({});
   const pendingOpenFileRef = useRef<string>(
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('openFile')?.trim() || ''
@@ -983,23 +984,15 @@ export default function AdminPanel() {
     return () => clearInterval(timer);
   }, [admin]);
 
-  const loadAllAdminData = async () => {
-    if (!admin) return;
-    if (!getAdminToken()) {
-      setAdmin(null);
-      return;
-    }
-    const reqSeq = ++loadSeqRef.current;
-    setLoadingDashboard(true);
-    setDashboardLoadError('');
-
-    // Wave 1: Load core summary & lookup tables first so Dashboard renders immediately without saturating Apps Script
+  const loadCoreAdminData = async (bypassCache = false, reqSeqOverride?: number) => {
+    const reqSeq = reqSeqOverride ?? ++loadSeqRef.current;
+    const opts = bypassCache ? { bypassCache: true } : undefined;
     const wave1 = await Promise.allSettled([
-      callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin'),
-      callFledxApi<typeof assignmentsData>('getLiveAssignments', {}, 'admin'),
-      callFledxApi<typeof dropdowns>('getDropdownData'),
+      callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', opts),
+      callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts),
+      callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts),
+      callFledxApi<typeof assignmentsData>('getLiveAssignments', {}, 'admin', opts),
+      callFledxApi<typeof dropdowns>('getDropdownData', {}, 'none', opts),
     ]);
     if (reqSeq !== loadSeqRef.current) return;
 
@@ -1021,144 +1014,236 @@ export default function AdminPanel() {
     if (bikesRes?.success && Array.isArray(bikesRes.data)) setBikes(bikesRes.data);
     if (asnRes?.success && asnRes.data) setAssignmentsData(asnRes.data);
     if (ddRes?.success && ddRes.data) setDropdowns(ddRes.data);
-    setLoadingDashboard(false);
+  };
 
-    // Wave 2: Populate remaining modules cleanly (queued through fledxClient concurrency limiter when on GAS)
-    const wave2 = await Promise.allSettled([
-      callFledxApi<Array<Record<string, unknown>>>('getAllDocuments', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getBikeInspections', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getMaintenanceHistory', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getPenaltyRecords', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getOilChangeRequests', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getOilBaselines', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAllRequests', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAllConversations', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getEmergencyAlerts', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getActivityLogs', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAdminUsers', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetTeamContacts', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetAllMechanics', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicJobs', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicAttendance', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicOvertime', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('adminGetSentAlerts', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getAppDownloads', {}, 'admin'),
-      callFledxApi<{ parts?: Array<Record<string, unknown>>; priceHistory?: Array<Record<string, unknown>> }>(
-        'getPartsCatalogue',
-        {},
-        'admin'
-      ),
-      callFledxApi<{
-        partRequests?: Array<Record<string, unknown>>;
-        repairRequests?: Array<Record<string, unknown>>;
-        otherPartRequests?: Array<Record<string, unknown>>;
-      }>('adminGetPartsAndRepairRequests', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getOilChangeInvoices', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getDriveFilesRegistry', {}, 'admin'),
-      callFledxApi<Array<Record<string, unknown>>>('getRecycleBin', {}, 'admin'),
-    ]);
-    // Ignore stale out-of-order responses so older polls never overwrite newer Handover/Receiving updates
-    if (reqSeq !== loadSeqRef.current) return;
+  const loadTabModuleData = async (
+    tab: AdminTab,
+    bypassCache = false,
+    reqSeqOverride?: number,
+    skipCoreDupes = false
+  ) => {
+    if (!admin || !getAdminToken()) return;
+    const now = Date.now();
+    if (!bypassCache && now - (tabLoadedAtRef.current[tab] || 0) < 60_000) {
+      return;
+    }
+    tabLoadedAtRef.current[tab] = now;
+    const reqSeq = reqSeqOverride ?? loadSeqRef.current;
+    const opts = bypassCache ? { bypassCache: true } : undefined;
 
-    const val = <T,>(idx: number): ApiResponse<T> | null => {
-      const settled = wave2[idx];
-      return settled && settled.status === 'fulfilled' ? (settled.value as ApiResponse<T>) : null;
-    };
+    const tasks: Array<Promise<void>> = [];
 
-    const docsRes = val<Array<Record<string, unknown>>>(0);
-    const inspRes = val<Array<Record<string, unknown>>>(1);
-    const maintRes = val<Array<Record<string, unknown>>>(2);
-    const penRes = val<Array<Record<string, unknown>>>(3);
-    const oilRes = val<Array<Record<string, unknown>>>(4);
-    const baseRes = val<Array<Record<string, unknown>>>(5);
-    const reqRes = val<Array<Record<string, unknown>>>(6);
-    const convRes = val<Array<Record<string, unknown>>>(7);
-    const emRes = val<Array<Record<string, unknown>>>(8);
-    const logRes = val<Array<Record<string, unknown>>>(9);
-    const admUsersRes = val<Array<Record<string, unknown>>>(10);
-    const setRes = val<Array<Record<string, unknown>>>(11);
-    const tcRes = val<Array<Record<string, unknown>>>(12);
-    const mechRes = val<Array<Record<string, unknown>>>(13);
-    const mechJobsRes = val<Array<Record<string, unknown>>>(14);
-    const mechAttRes = val<Array<Record<string, unknown>>>(15);
-    const mechOtRes = val<Array<Record<string, unknown>>>(16);
-    const sentAlertsRes = val<Array<Record<string, unknown>>>(17);
-    const downloadsRes = val<Array<Record<string, unknown>>>(18);
-    const partsCatRes = val<{ parts?: Array<Record<string, unknown>>; priceHistory?: Array<Record<string, unknown>> }>(19);
-    const partsReqRes = val<{
-      partRequests?: Array<Record<string, unknown>>;
-      repairRequests?: Array<Record<string, unknown>>;
-      otherPartRequests?: Array<Record<string, unknown>>;
-    }>(20);
-    const oilInvRes = val<Array<Record<string, unknown>>>(21);
-    const driveFilesRes = val<Array<Record<string, unknown>>>(22);
-    const recycleRes = val<Array<Record<string, unknown>>>(23);
-
-    if (docsRes?.success && Array.isArray(docsRes.data)) setDocuments(docsRes.data);
-    if (inspRes?.success && Array.isArray(inspRes.data)) setInspections(inspRes.data);
-    if (maintRes?.success && Array.isArray(maintRes.data)) setMaintenanceHistory(maintRes.data);
-    if (penRes?.success && Array.isArray(penRes.data)) setPenalties(penRes.data);
-    if (oilRes?.success && Array.isArray(oilRes.data)) setOilRequests(oilRes.data);
-    if (baseRes?.success && Array.isArray(baseRes.data)) setOilBaselines(baseRes.data);
-    if (reqRes?.success && Array.isArray(reqRes.data)) setRequests(reqRes.data);
-    if (convRes?.success && Array.isArray(convRes.data)) setConversations(convRes.data);
-    if (emRes?.success && Array.isArray(emRes.data)) setEmergencyAlerts(emRes.data);
-    if (logRes?.success && Array.isArray(logRes.data)) setLogs(logRes.data);
-    if (admUsersRes?.success && Array.isArray(admUsersRes.data)) setAdminUsers(admUsersRes.data);
-    if (setRes?.success && Array.isArray(setRes.data)) setSettingsList(setRes.data);
-    if (tcRes?.success && Array.isArray(tcRes.data)) setTeamContacts(tcRes.data);
-    if (mechRes?.success && Array.isArray(mechRes.data)) setMechanicsList(mechRes.data);
-    if (mechJobsRes?.success && Array.isArray(mechJobsRes.data)) setMechanicJobsList(mechJobsRes.data);
-    if (mechAttRes?.success && Array.isArray(mechAttRes.data)) setMechanicAttList(mechAttRes.data);
-    if (mechOtRes?.success && Array.isArray(mechOtRes.data)) setMechanicOtList(mechOtRes.data);
-    if (sentAlertsRes?.success && Array.isArray(sentAlertsRes.data)) setSentAlertsList(sentAlertsRes.data);
-    if (downloadsRes?.success && Array.isArray(downloadsRes.data)) setAppDownloads(downloadsRes.data);
-    if (partsCatRes?.success && partsCatRes.data) {
-      if (Array.isArray(partsCatRes.data.parts)) setPartsCatalogue(partsCatRes.data.parts);
-      if (Array.isArray(partsCatRes.data.priceHistory)) setPartsPriceHistory(partsCatRes.data.priceHistory);
-    }
-    if (partsReqRes?.success && partsReqRes.data) {
-      if (Array.isArray(partsReqRes.data.partRequests)) setRiderPartRequests(partsReqRes.data.partRequests);
-      if (Array.isArray(partsReqRes.data.repairRequests)) setRepairRequests(partsReqRes.data.repairRequests);
-      if (Array.isArray(partsReqRes.data.otherPartRequests)) setOtherPartRequests(partsReqRes.data.otherPartRequests);
-    }
-    if (oilInvRes?.success && Array.isArray(oilInvRes.data)) {
-      setOilInvoicesList(oilInvRes.data);
-    }
-    if (driveFilesRes?.success && Array.isArray(driveFilesRes.data)) {
-      setDriveFiles(driveFilesRes.data);
-    }
-    if (recycleRes?.success && Array.isArray(recycleRes.data)) {
-      setRecycleBinItems(recycleRes.data);
-    }
-    if (activeTabRef.current === 'reports') {
-      loadAdminReports().catch(() => {});
-    }
-    if (pendingOpenFileRef.current) {
-      const targetId = pendingOpenFileRef.current;
-      pendingOpenFileRef.current = '';
-      const matchedDrive = (driveFilesRes?.data || []).find(
-        (f) => String(f.File_ID || '') === targetId || String(f.DRIVE_FILE_ID || f.Drive_File_ID || '') === targetId
+    if (!skipCoreDupes && (tab === 'riders' || tab === 'rider_accounts' || tab === 'fines')) {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setRiders(res.data);
+        })
       );
-      const matchedDoc = (docsRes?.data || []).find(
-        (d) => String(d.File_ID || '') === targetId || String(d.DriveFileID || '') === targetId
-      );
-      setViewerDoc({
-        fileId: targetId,
-        title: String(matchedDrive?.FILE_NAME || matchedDrive?.File_Name || matchedDoc?.FileName || targetId),
-        subtitle: matchedDrive
-          ? `${String(matchedDrive.FILE_TYPE || matchedDrive.File_Type || 'File')} · Record ${String(
-              matchedDrive.OIL_CHANGE_RECORD_ID || matchedDrive.Related_Record_ID || '-'
-            )}`
-          : 'Private FLEDX Drive / Vault File',
-      });
-      if (typeof window !== 'undefined') {
-        const cleanUrl = new URL(window.location.href);
-        cleanUrl.searchParams.delete('openFile');
-        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
-      }
     }
+    if (!skipCoreDupes && (tab === 'bikes' || tab === 'fines')) {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setBikes(res.data);
+        })
+      );
+    }
+    if (!skipCoreDupes && tab === 'handovers') {
+      tasks.push(
+        callFledxApi<typeof assignmentsData>('getLiveAssignments', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && res.data) setAssignmentsData(res.data);
+        })
+      );
+    }
+    if (tab === 'inspections') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getBikeInspections', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setInspections(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('getMaintenanceHistory', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMaintenanceHistory(res.data);
+        })
+      );
+    }
+    if (tab === 'penalties') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getPenaltyRecords', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setPenalties(res.data);
+        })
+      );
+    }
+    if (tab === 'documents' || pendingOpenFileRef.current) {
+      tasks.push(
+        Promise.all([
+          callFledxApi<Array<Record<string, unknown>>>('getAllDocuments', {}, 'admin', opts),
+          callFledxApi<Array<Record<string, unknown>>>('getDriveFilesRegistry', {}, 'admin', opts),
+        ]).then(([docsRes, driveFilesRes]) => {
+          if (reqSeq !== loadSeqRef.current) return;
+          if (docsRes.success && Array.isArray(docsRes.data)) setDocuments(docsRes.data);
+          if (driveFilesRes.success && Array.isArray(driveFilesRes.data)) setDriveFiles(driveFilesRes.data);
+          if (pendingOpenFileRef.current) {
+            const targetId = pendingOpenFileRef.current;
+            pendingOpenFileRef.current = '';
+            const matchedDrive = (driveFilesRes.data || []).find(
+              (f) => String(f.File_ID || '') === targetId || String(f.DRIVE_FILE_ID || f.Drive_File_ID || '') === targetId
+            );
+            const matchedDoc = (docsRes.data || []).find(
+              (d) => String(d.File_ID || '') === targetId || String(d.DriveFileID || '') === targetId
+            );
+            setViewerDoc({
+              fileId: targetId,
+              title: String(matchedDrive?.FILE_NAME || matchedDrive?.File_Name || matchedDoc?.FileName || targetId),
+              subtitle: matchedDrive
+                ? `${String(matchedDrive.FILE_TYPE || matchedDrive.File_Type || 'File')} · Record ${String(
+                    matchedDrive.OIL_CHANGE_RECORD_ID || matchedDrive.Related_Record_ID || '-'
+                  )}`
+                : 'Private FLEDX Drive / Vault File',
+            });
+            if (typeof window !== 'undefined') {
+              const cleanUrl = new URL(window.location.href);
+              cleanUrl.searchParams.delete('openFile');
+              window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+            }
+          }
+        })
+      );
+    }
+    if (tab === 'oil') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getOilChangeRequests', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setOilRequests(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('getOilBaselines', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setOilBaselines(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('getOilChangeInvoices', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setOilInvoicesList(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetAllMechanics', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicsList(res.data);
+        })
+      );
+    }
+    if (tab === 'parts_catalogue' || tab === 'parts_requests') {
+      tasks.push(
+        callFledxApi<{ parts?: Array<Record<string, unknown>>; priceHistory?: Array<Record<string, unknown>> }>(
+          'getPartsCatalogue',
+          {},
+          'admin',
+          opts
+        ).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && res.data) {
+            if (Array.isArray(res.data.parts)) setPartsCatalogue(res.data.parts);
+            if (Array.isArray(res.data.priceHistory)) setPartsPriceHistory(res.data.priceHistory);
+          }
+        })
+      );
+    }
+    if (tab === 'parts_requests') {
+      tasks.push(
+        callFledxApi<{
+          partRequests?: Array<Record<string, unknown>>;
+          repairRequests?: Array<Record<string, unknown>>;
+          otherPartRequests?: Array<Record<string, unknown>>;
+        }>('adminGetPartsAndRepairRequests', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && res.data) {
+            if (Array.isArray(res.data.partRequests)) setRiderPartRequests(res.data.partRequests);
+            if (Array.isArray(res.data.repairRequests)) setRepairRequests(res.data.repairRequests);
+            if (Array.isArray(res.data.otherPartRequests)) setOtherPartRequests(res.data.otherPartRequests);
+          }
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetAllMechanics', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicsList(res.data);
+        })
+      );
+    }
+    if (tab === 'requests') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getAllRequests', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setRequests(res.data);
+        })
+      );
+    }
+    if (tab === 'chat') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getAllConversations', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setConversations(res.data);
+        })
+      );
+    }
+    if (tab === 'emergency') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getEmergencyAlerts', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setEmergencyAlerts(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetSentAlerts', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setSentAlertsList(res.data);
+        })
+      );
+    }
+    if (tab === 'team_contacts') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('adminGetTeamContacts', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setTeamContacts(res.data);
+        })
+      );
+    }
+    if (tab === 'mechanics') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('adminGetAllMechanics', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicsList(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicJobs', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicJobsList(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicAttendance', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicAttList(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicOvertime', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicOtList(res.data);
+        })
+      );
+    }
+    if (tab === 'recycleBin') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getRecycleBin', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setRecycleBinItems(res.data);
+        })
+      );
+    }
+    if (tab === 'admins') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getAdminUsers', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setAdminUsers(res.data);
+        })
+      );
+    }
+    if (tab === 'settings' || tab === 'downloads') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setSettingsList(res.data);
+        }),
+        callFledxApi<Array<Record<string, unknown>>>('getAppDownloads', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setAppDownloads(res.data);
+        })
+      );
+    }
+    if (tab === 'logs') {
+      tasks.push(
+        callFledxApi<Array<Record<string, unknown>>>('getActivityLogs', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setLogs(res.data);
+        })
+      );
+    }
+    if (tab === 'reports') {
+      tasks.push(loadAdminReports());
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  };
+
+  const syncGoogleBannerStatus = async () => {
     if (
       (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
       isUsingAppsScriptBackend()
@@ -1186,6 +1271,37 @@ export default function AdminPanel() {
       }
     } catch {
       // Ignore transient poll errors
+    }
+  };
+
+  const loadAllAdminData = async (forceFresh = false) => {
+    if (!admin) return;
+    if (!getAdminToken()) {
+      setAdmin(null);
+      return;
+    }
+    const currentTab = activeTabRef.current;
+    tabLoadedAtRef.current = { [currentTab]: Date.now() };
+    const reqSeq = ++loadSeqRef.current;
+    setLoadingDashboard(true);
+    setDashboardLoadError('');
+
+    await loadCoreAdminData(forceFresh, reqSeq);
+    if (reqSeq !== loadSeqRef.current) return;
+    setLoadingDashboard(false);
+
+    await loadTabModuleData(currentTab, forceFresh, reqSeq, true);
+    await syncGoogleBannerStatus();
+  };
+
+  const pollActiveAdminTab = async () => {
+    if (!admin || !getAdminToken()) return;
+    const reqSeq = loadSeqRef.current;
+    const tab = activeTabRef.current;
+    if (tab === 'dashboard') {
+      await loadCoreAdminData(true, reqSeq);
+    } else {
+      await loadTabModuleData(tab, true, reqSeq);
     }
   };
 
@@ -1236,7 +1352,7 @@ export default function AdminPanel() {
         (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
         isUsingAppsScriptBackend()
       ) {
-        await loadAllAdminData();
+        await loadAllAdminData(true);
         setGoogleSyncStatus({
           syncState: 'CONNECTED',
           lastSyncedAt: 'Live 24/7 Google Sheet',
@@ -1256,7 +1372,7 @@ export default function AdminPanel() {
       });
       const json = await res.json();
       notify(Boolean(json.success), String(json.message || 'Sync complete.'));
-      await loadAllAdminData();
+      await loadAllAdminData(true);
     } catch {
       notify(false, 'Manual sync request failed.');
     } finally {
@@ -1343,9 +1459,12 @@ export default function AdminPanel() {
     loadAllAdminData();
   }, [admin]);
 
-  const adminPolling = useActivePolling(loadAllAdminData, Boolean(admin));
-  const adminRealtime = useRealtimeSync(loadAllAdminData, Boolean(admin));
-  useActivePolling(loadAdminConversations, Boolean(admin) && activeTab === 'chat', 4);
+  const isGasAdmin =
+    (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
+    isUsingAppsScriptBackend();
+  const adminPolling = useActivePolling(pollActiveAdminTab, Boolean(admin));
+  const adminRealtime = useRealtimeSync(pollActiveAdminTab, Boolean(admin));
+  useActivePolling(loadAdminConversations, Boolean(admin) && activeTab === 'chat', isGasAdmin ? 10 : 4);
 
   const loadDropdownCategory = async (cat: typeof ddCategory) => {
     const res = await callFledxApi<Array<Record<string, unknown>>>(
@@ -1396,10 +1515,10 @@ export default function AdminPanel() {
   }, []);
 
   useEffect(() => {
-    if (admin && activeTab === 'dropdowns') loadDropdownCategory(ddCategory);
-    if (admin && activeTab === 'reports') loadAdminReports();
-    if (admin && activeTab === 'chat') loadAdminConversations();
-    if (admin && activeTab === 'admins') loadAdminSessionAudit();
+    if (!admin) return;
+    loadTabModuleData(activeTab, false).catch(() => {});
+    if (activeTab === 'dropdowns') loadDropdownCategory(ddCategory);
+    if (activeTab === 'admins') loadAdminSessionAudit();
   }, [admin, activeTab, ddCategory]);
 
   const handleAdminLogin = async (e: React.FormEvent) => {
@@ -1959,7 +2078,7 @@ export default function AdminPanel() {
             </div>
             <button
               type="button"
-              onClick={() => loadAllAdminData()}
+              onClick={() => loadAllAdminData(true)}
               disabled={loadingDashboard}
               className="px-4 py-2 rounded-xl bg-[#102139] text-white text-xs font-semibold hover:bg-[#193256] disabled:opacity-50 shrink-0"
             >
@@ -7562,7 +7681,7 @@ export default function AdminPanel() {
               </div>
               <button
                 type="button"
-                onClick={loadAllAdminData}
+                onClick={() => void loadAllAdminData(true)}
                 className="self-start sm:self-auto px-4 py-2 bg-[#102139] text-white text-xs font-semibold rounded-xl flex items-center gap-2 shrink-0"
               >
                 Refresh Alerts
