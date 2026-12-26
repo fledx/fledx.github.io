@@ -6,9 +6,37 @@ export const LONG_LIVED_READ_ACTIONS = new Set([
 ]);
 
 export const LONG_LIVED_TTL_MS = 10 * 60 * 1000; // 10 minutes
-export const SHORT_GAS_READ_TTL_MS = 20 * 1000; // 20 seconds on Apps Script mode
+export const SHORT_GAS_READ_TTL_MS = 15 * 1000; // 15 seconds on Apps Script mode
 
 const DROPDOWN_SESSION_PREFIX = 'fledx_ref_cache_v1:';
+const inMemoryReadCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+export function getInMemoryReadCache<T = unknown>(key: string, now = Date.now()): T | null {
+  const hit = inMemoryReadCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= now) {
+    inMemoryReadCache.delete(key);
+    return null;
+  }
+  return hit.value as T;
+}
+
+export function setInMemoryReadCache<T = unknown>(
+  key: string,
+  value: T,
+  ttlMs: number,
+  now = Date.now()
+): void {
+  if (!key || ttlMs <= 0) return;
+  inMemoryReadCache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+export function invalidateFledxReadCache(clearSessionRef = false): void {
+  inMemoryReadCache.clear();
+  if (clearSessionRef) {
+    clearSessionRefCache();
+  }
+}
 
 export interface CachedReadEntry<T = unknown> {
   value: T;

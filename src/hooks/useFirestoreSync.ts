@@ -37,10 +37,11 @@ export interface FirestoreSyncStatus {
  * Re-validates against the server on boot, browser `online`, and tab reopen (`visibilitychange`)
  * so reopening after 1 week+ never presents stale cached data as confirmed current server data.
  */
-export function useFirestoreConnection(): FirestoreSyncStatus {
+export function useFirestoreConnection(options?: { disabled?: boolean }): FirestoreSyncStatus {
+  const disabled = Boolean(options?.disabled);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [state, setState] = useState<FirestoreConnectionState>('INITIALIZING');
+  const [state, setState] = useState<FirestoreConnectionState>(disabled ? 'LIVE' : 'INITIALIZING');
   const [serverConfirmed, setServerConfirmed] = useState(false);
   const [lastServerSyncAt, setLastServerSyncAt] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -48,6 +49,7 @@ export function useFirestoreConnection(): FirestoreSyncStatus {
   const offlineInfo = getFirestoreOfflineStatus();
 
   const probe = useCallback(async () => {
+    if (disabled) return;
     setState((prev) => (prev === 'LIVE' ? 'SYNCING' : prev));
     const res = await testFirestoreConnection();
     setState(res.state);
@@ -58,18 +60,19 @@ export function useFirestoreConnection(): FirestoreSyncStatus {
       const synced = await syncPendingFirestoreWrites(5000);
       setHasPendingWrites(!synced);
     }
-  }, []);
+  }, [disabled]);
 
   useEffect(() => {
+    if (disabled) return;
     const unsub = subscribeFirebaseAuth(({ authReady: ready, user: u }) => {
       setAuthReady(ready);
       setUser(u);
     });
     return unsub;
-  }, []);
+  }, [disabled]);
 
   useEffect(() => {
-    if (!authReady) return;
+    if (disabled || !authReady) return;
     if (!user) {
       setState('AUTH_REQUIRED');
       setServerConfirmed(false);
@@ -77,9 +80,10 @@ export function useFirestoreConnection(): FirestoreSyncStatus {
       return;
     }
     void probe();
-  }, [authReady, user, probe]);
+  }, [disabled, authReady, user, probe]);
 
   useEffect(() => {
+    if (disabled) return;
     const onOnline = () => {
       if (authReady && user) void probe();
     };
@@ -101,7 +105,7 @@ export function useFirestoreConnection(): FirestoreSyncStatus {
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authReady, user, probe]);
+  }, [disabled, authReady, user, probe]);
 
   return {
     state,

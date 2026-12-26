@@ -21,8 +21,12 @@ var FLEDX_CENTRAL_DRIVE_SUBFOLDERS = [
 
 function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
   var props = PropertiesService.getScriptProperties();
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
   var nowMs = new Date().getTime();
-  var prev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var cachedPrev = cache ? Number(cache.get('FLEDX_DB_VERSION') || 0) : 0;
+  var propPrev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var prev = Math.max(cachedPrev, propPrev);
   var next = Math.max(prev + 1, nowMs);
   var meta = {
     version: next,
@@ -32,17 +36,22 @@ function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
     recordId: String(recordId || ''),
     actor: String(actorEmail || '')
   };
+  var metaStr = JSON.stringify(meta);
+  if (cache) {
+    try {
+      cache.put('FLEDX_DB_VERSION', String(next), 300);
+      cache.put('FLEDX_DB_VERSION_META', metaStr, 300);
+    } catch (e) {}
+  }
   props.setProperty('FLEDX_DB_VERSION', String(next));
-  props.setProperty('FLEDX_DB_VERSION_META', JSON.stringify(meta));
-  try {
-    CacheService.getScriptCache().put('FLEDX_DB_VERSION_META', JSON.stringify(meta), 300);
-  } catch (e) {}
+  props.setProperty('FLEDX_DB_VERSION_META', metaStr);
   return meta;
 }
 
 function handleGetSyncVersion_() {
-  var cache = CacheService.getScriptCache();
+  var cache = null;
   try {
+    cache = CacheService.getScriptCache();
     var cached = cache.get('FLEDX_DB_VERSION_META');
     if (cached) {
       return jsonOk_('Sync version ready.', JSON.parse(cached));
@@ -52,17 +61,22 @@ function handleGetSyncVersion_() {
   var raw = props.getProperty('FLEDX_DB_VERSION_META');
   if (raw) {
     try {
+      if (cache) cache.put('FLEDX_DB_VERSION_META', raw, 300);
       return jsonOk_('Sync version ready.', JSON.parse(raw));
     } catch (e) {}
   }
-  return jsonOk_('Sync version ready.', {
+  var fallbackMeta = {
     version: Number(props.getProperty('FLEDX_DB_VERSION') || Date.now()),
     updatedAt: nowDubai_(),
     module: 'system',
     action: 'READY',
     recordId: '',
     actor: ''
-  });
+  };
+  if (cache) {
+    try { cache.put('FLEDX_DB_VERSION_META', JSON.stringify(fallbackMeta), 300); } catch (e) {}
+  }
+  return jsonOk_('Sync version ready.', fallbackMeta);
 }
 
 function ensureCentralFledxDriveFolders_() {

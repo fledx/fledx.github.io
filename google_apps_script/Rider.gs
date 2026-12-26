@@ -3,6 +3,15 @@
  */
 
 function handleGetDropdownData_() {
+  var cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get('FLEDX_DROPDOWNS_V1');
+    if (cached) {
+      return jsonOk_('Dropdowns loaded.', JSON.parse(cached));
+    }
+  } catch (e) {}
+
   var activeOnly = function (sheetName, nameCol) {
     return getAllRows_(sheetName).filter(function (r) {
       return String(r.IsActive).toUpperCase() === 'TRUE';
@@ -10,12 +19,16 @@ function handleGetDropdownData_() {
       return r[nameCol];
     });
   };
-  return jsonOk_('Dropdowns loaded.', {
+  var data = {
     projects: activeOnly(FLEDX_SHEETS.PROJECTS, 'ProjectName'),
     bikeBrands: activeOnly(FLEDX_SHEETS.BIKE_BRANDS, 'BrandName'),
     bikeOwners: activeOnly(FLEDX_SHEETS.BIKE_OWNERS, 'OwnerName'),
     workLocations: activeOnly(FLEDX_SHEETS.WORK_LOCATIONS, 'LocationName')
-  });
+  };
+  if (cache) {
+    try { cache.put('FLEDX_DROPDOWNS_V1', JSON.stringify(data), 300); } catch (e) {}
+  }
+  return jsonOk_('Dropdowns loaded.', data);
 }
 
 function roundAedGas_(v) {

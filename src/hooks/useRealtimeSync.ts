@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
+import { isStaticOrExternalGasBackend, resolveDefaultApiEndpoint } from '../utils/appRouting.ts';
+import { invalidateFledxReadCache } from '../utils/gasCache.ts';
 
 export type RealtimeConnectionStatus = 'LIVE' | 'SYNCING' | 'RECONNECTING' | 'OFFLINE';
 
@@ -16,6 +17,60 @@ export interface RealtimeChangePayload {
 }
 
 const BROADCAST_CHANNEL_NAME = 'fledx_realtime_sync_v1';
+const LOCAL_STORAGE_PING_KEY = 'fledx_sync_ping_v1';
+const GAS_VERSION_POLL_MS = 6000;
+const EXPRESS_VERSION_POLL_MS = 3000;
+const LONG_REF_CLEAR_ACTIONS = new Set(['manageDropdowns', 'updateSettings', 'adminSavePart', 'FULL_RESYNC']);
+
+function getStoredGasEndpointSafe(): string {
+  if (typeof window === 'undefined') return '';
+  let stored = '';
+  try {
+    stored = localStorage.getItem('fledx_api_endpoint') || '';
+  } catch {
+    stored = '';
+  }
+  return resolveDefaultApiEndpoint(window.location.hostname, stored);
+}
+
+export function parseSyncVersionResponse(text: string): {
+  supported: boolean;
+  payload?: RealtimeChangePayload;
+} {
+  try {
+    const json = JSON.parse(text) as {
+      success?: boolean;
+      message?: string;
+      data?: Partial<RealtimeChangePayload>;
+    };
+    if (!json || typeof json !== 'object') {
+      return { supported: true };
+    }
+    const msg = String(json.message || '');
+    if (!json.success && /unknown api action/i.test(msg)) {
+      return { supported: false };
+    }
+    if (json.success && json.data && typeof json.data === 'object') {
+      return {
+        supported: true,
+        payload: {
+          bootId: String(json.data.bootId || ''),
+          version: Number(json.data.version || 0),
+          updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+          module: String(json.data.module || 'general'),
+          action: String(json.data.action || 'SYNC'),
+          recordId: json.data.recordId ? String(json.data.recordId) : undefined,
+          actor: json.data.actor ? String(json.data.actor) : undefined,
+          sourceApp: json.data.sourceApp ? String(json.data.sourceApp) : undefined,
+          source: 'server',
+        },
+      };
+    }
+    return { supported: true };
+  } catch {
+    return { supported: true };
+  }
+}
 
 export function shouldApplyRealtimeServerEvent(
   event: { bootId?: string; version?: number; source?: string },
@@ -43,22 +98,34 @@ export function shouldApplyRealtimeServerEvent(
 }
 
 export function broadcastLocalSyncEvent(event: Partial<RealtimeChangePayload>): void {
-  try {
-    if (typeof BroadcastChannel === 'undefined') return;
-    const ch = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
-    ch.postMessage({
-      version: 0,
-      updatedAt: event.updatedAt || new Date().toISOString(),
-      module: event.module || 'general',
-      action: event.action || 'CLIENT_MUTATION',
-      recordId: event.recordId || '',
-      actor: event.actor || '',
-      sourceApp: event.sourceApp || 'pwa',
-      source: 'local-client',
-    } satisfies RealtimeChangePayload);
-    ch.close();
-  } catch {
-    // BroadcastChannel unavailable or blocked in restricted browser contexts
+  const payload: RealtimeChangePayload = {
+    version: 0,
+    updatedAt: event.updatedAt || new Date().toISOString(),
+    module: event.module || 'general',
+    action: event.action || 'CLIENT_MUTATION',
+    recordId: event.recordId || '',
+    actor: event.actor || '',
+    sourceApp: event.sourceApp || 'pwa',
+    source: 'local-client',
+  };
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      ch.postMessage(payload);
+      ch.close();
+    } catch {
+      // BroadcastChannel unavailable or blocked in restricted browser contexts
+    }
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(
+        LOCAL_STORAGE_PING_KEY,
+        JSON.stringify({ ...payload, _nonce: Math.random().toString(36).slice(2) })
+      );
+    } catch {
+      // Ignore restricted or full localStorage
+    }
   }
 }
 
@@ -105,6 +172,7 @@ export function useRealtimeSync(
     }
     inFlightRef.current = true;
     setStatus('SYNCING');
+    invalidateFledxReadCache(Boolean(evt?.action && LONG_REF_CLEAR_ACTIONS.has(evt.action)));
     Promise.resolve(callbackRef.current(evt))
       .catch(() => {})
       .finally(() => {
@@ -137,24 +205,43 @@ export function useRealtimeSync(
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
       triggerCallback(evt);
-    }, 100);
+    }, 80);
   }, [triggerCallback]);
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') return;
 
-    const staticHost = isStaticOrExternalGasBackend(window.location.hostname);
+    const endpoint = getStoredGasEndpointSafe();
+    const isGasMode =
+      isStaticOrExternalGasBackend(window.location.hostname) ||
+      /^https:\/\/script\.google\.com\//i.test(endpoint);
+
     let es: EventSource | null = null;
     let bc: BroadcastChannel | null = null;
     let versionTimer: number | null = null;
+    let bootSeedTimer: number | null = null;
     let cancelled = false;
+    let gasVersionUnsupported = false;
+    let versionCheckInFlight = false;
+    let lastVersionCheckAt = 0;
 
-    if (staticHost) {
+    if (isGasMode) {
       setStatus(navigator.onLine ? 'LIVE' : 'OFFLINE');
     }
 
+    const applyServerPayload = (remote: RealtimeChangePayload) => {
+      // Seed initial server cursor silently without forcing an immediate redundant boot reload
+      if (latestVersionRef.current === 0 && !bootIdRef.current) {
+        bootIdRef.current = String(remote.bootId || '');
+        latestVersionRef.current = Number(remote.version || 0);
+        setVersion(latestVersionRef.current);
+        return;
+      }
+      scheduleChange({ ...remote, source: 'server' });
+    };
+
     const connectSse = () => {
-      if (staticHost || cancelled || typeof EventSource === 'undefined') return;
+      if (isGasMode || cancelled || typeof EventSource === 'undefined') return;
       try {
         es = new EventSource('/api/events/stream');
         es.onopen = () => {
@@ -164,13 +251,7 @@ export function useRealtimeSync(
           if (cancelled) return;
           try {
             const data = JSON.parse(e.data) as RealtimeChangePayload;
-            if (latestVersionRef.current === 0 && !bootIdRef.current) {
-              bootIdRef.current = String(data.bootId || '');
-              latestVersionRef.current = Number(data.version || 0);
-              setVersion(latestVersionRef.current);
-            } else {
-              scheduleChange({ ...data, source: 'server' });
-            }
+            applyServerPayload(data);
             setStatus('LIVE');
           } catch {
             // ignore parse failure
@@ -197,7 +278,7 @@ export function useRealtimeSync(
 
     connectSse();
 
-    // Instant same-browser cross-tab updates (Form App <-> Admin Panel <-> Rider App)
+    // Instant same-browser cross-tab / cross-PWA updates (Form App <-> Admin Panel <-> Rider App <-> Mechanic)
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
@@ -211,50 +292,106 @@ export function useRealtimeSync(
       }
     }
 
-    // Lightweight version-check fallback (every 3s while tab is active; only triggers refresh when version or bootId changes)
-    const checkVersion = async () => {
-      if (staticHost || cancelled || document.hidden || !navigator.onLine) return;
+    const onStoragePing = (e: StorageEvent) => {
+      if (cancelled || e.key !== LOCAL_STORAGE_PING_KEY || !e.newValue) return;
       try {
-        const res = await fetch('/api/sync/version', { cache: 'no-store' });
-        if (!res.ok) return;
-        const ct = String(res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('json')) return;
-        const json = (await res.json()) as { success?: boolean; data?: RealtimeChangePayload };
-        const remote = json?.data;
-        if (remote) {
-          scheduleChange({ ...remote, source: 'server' });
+        const incoming = JSON.parse(e.newValue) as RealtimeChangePayload;
+        scheduleChange({ ...incoming, source: 'local-client' });
+      } catch {
+        // Ignore malformed local sync ping
+      }
+    };
+    window.addEventListener('storage', onStoragePing);
+
+    // Lightweight version-check across devices:
+    // - Local/Cloud Run backend: /api/sync/version every 3s
+    // - Google Apps Script / GitHub Pages: POST { action: 'getSyncVersion' } every 6s (bypasses heavy sheet reads via CacheService)
+    const checkVersion = async (force = false) => {
+      if (cancelled || document.hidden || !navigator.onLine) return;
+      if (isGasMode && gasVersionUnsupported) return;
+      if (versionCheckInFlight) return;
+      const now = Date.now();
+      if (!force && now - lastVersionCheckAt < 1800) return;
+
+      versionCheckInFlight = true;
+      lastVersionCheckAt = now;
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(() => controller.abort(), 6500);
+      try {
+        if (isGasMode) {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'getSyncVersion' }),
+            signal: controller.signal,
+          });
+          if (!res.ok) return;
+          const text = await res.text();
+          const parsed = parseSyncVersionResponse(text);
+          if (!parsed.supported) {
+            gasVersionUnsupported = true;
+            return;
+          }
+          if (parsed.payload) {
+            applyServerPayload(parsed.payload);
+          }
+        } else {
+          const res = await fetch('/api/sync/version', { cache: 'no-store', signal: controller.signal });
+          if (!res.ok) return;
+          const ct = String(res.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('json')) return;
+          const json = (await res.json()) as { success?: boolean; data?: RealtimeChangePayload };
+          if (json?.data) {
+            applyServerPayload(json.data);
+          }
         }
       } catch {
         // transient network error handled gracefully
+      } finally {
+        window.clearTimeout(abortTimer);
+        versionCheckInFlight = false;
       }
     };
 
-    if (!staticHost) {
-      versionTimer = window.setInterval(checkVersion, 3000);
+    if (isGasMode) {
+      bootSeedTimer = window.setTimeout(() => {
+        if (!cancelled) void checkVersion(true);
+      }, 1500);
     }
 
+    versionTimer = window.setInterval(() => {
+      void checkVersion(false);
+    }, isGasMode ? GAS_VERSION_POLL_MS : EXPRESS_VERSION_POLL_MS);
+
     const onOnline = () => {
-      setStatus(staticHost ? 'LIVE' : 'RECONNECTING');
-      if (!staticHost) checkVersion();
+      setStatus(isGasMode ? 'LIVE' : 'RECONNECTING');
+      void checkVersion(true);
     };
     const onOffline = () => setStatus('OFFLINE');
     const onVisible = () => {
-      if (!document.hidden) checkVersion();
+      if (!document.hidden) void checkVersion(false);
+    };
+    const onFocus = () => {
+      if (!document.hidden) void checkVersion(false);
     };
 
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
 
     return () => {
       cancelled = true;
       if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+      if (bootSeedTimer !== null) window.clearTimeout(bootSeedTimer);
       if (versionTimer !== null) window.clearInterval(versionTimer);
       if (es) es.close();
       if (bc) bc.close();
+      window.removeEventListener('storage', onStoragePing);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
     };
   }, [enabled, scheduleChange]);
 

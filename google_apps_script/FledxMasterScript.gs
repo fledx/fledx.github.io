@@ -891,22 +891,81 @@ function withLock_(fn) {
   }
 }
 
+var _REQ_SHEET_ROWS_CACHE = {};
+var _REQ_SHEET_HEADERS_CACHE = {};
+var _REQ_SYNC_BUMPED = false;
+
+var _SYNC_IGNORE_SHEETS = {
+  Admin_Sessions: true,
+  Admin_Login_History: true,
+  Rider_Sessions: true,
+  Activity_Logs: true,
+  Sync_Queue: true,
+  Sync_Audit: true,
+  Sync_Conflicts: true,
+  Sync_Deletions: true
+};
+
+function cloneRowListFast_(rows) {
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var src = rows[i];
+    var copy = {};
+    var keys = Object.keys(src);
+    for (var k = 0; k < keys.length; k++) {
+      copy[keys[k]] = src[keys[k]];
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
+function invalidateReqSheetCache_(sheetName) {
+  if (sheetName) {
+    delete _REQ_SHEET_ROWS_CACHE[sheetName];
+  } else {
+    _REQ_SHEET_ROWS_CACHE = {};
+  }
+}
+
+function bumpSyncVersionSafe_(sheetName, actionName) {
+  if (!sheetName || _SYNC_IGNORE_SHEETS[sheetName] || _REQ_SYNC_BUMPED) return;
+  _REQ_SYNC_BUMPED = true;
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    try {
+      getOrBumpSyncVersion_(sheetName, actionName || 'MUTATION', '', '');
+    } catch (e) {}
+  }
+}
+
 function getAllRows_(sheetName) {
+  if (_REQ_SHEET_ROWS_CACHE[sheetName]) {
+    return cloneRowListFast_(_REQ_SHEET_ROWS_CACHE[sheetName]);
+  }
   var sheet = getSheetCached_(sheetName);
-  if (!sheet || sheet.getLastRow() <= 1) return [];
+  if (!sheet || sheet.getLastRow() <= 1) {
+    _REQ_SHEET_ROWS_CACHE[sheetName] = [];
+    return [];
+  }
   var values = sheet.getDataRange().getValues();
-  var headers = values[0];
+  var rawHeaders = values[0];
+  var headers = [];
+  for (var h = 0; h < rawHeaders.length; h++) {
+    headers.push(String(rawHeaders[h] || '').trim());
+  }
+  _REQ_SHEET_HEADERS_CACHE[sheetName] = headers;
   var result = [];
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
     if (row.join('') === '') continue;
     var obj = { _rowIndex: r + 1 };
-    for (var c = 0; c < headers.length; c++) {
-      obj[headers[c]] = row[c];
+    for (var c = 0; c < rawHeaders.length; c++) {
+      obj[rawHeaders[c]] = row[c];
     }
     result.push(obj);
   }
-  return result;
+  _REQ_SHEET_ROWS_CACHE[sheetName] = result;
+  return cloneRowListFast_(result);
 }
 
 function ensureSheetWithHeaders_(sheetName) {
@@ -931,10 +990,13 @@ function ensureSheetWithHeaders_(sheetName) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#102139').setFontColor('#FFFFFF');
     sheet.setFrozenRows(1);
+    _REQ_SHEET_HEADERS_CACHE[sheetName] = headers.slice();
     _ensuredHeadersByName_[sheetName] = true;
     return sheet;
   }
-  var row1 = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); });
+  var row1 = _REQ_SHEET_HEADERS_CACHE[sheetName]
+    ? _REQ_SHEET_HEADERS_CACHE[sheetName].slice()
+    : sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); });
   var existingSet = {};
   for (var i = 0; i < row1.length; i++) {
     if (row1[i]) existingSet[row1[i]] = true;
@@ -948,9 +1010,26 @@ function ensureSheetWithHeaders_(sheetName) {
     while (startCol > 1 && !row1[startCol - 2]) startCol--;
     sheet.getRange(1, startCol, 1, missing.length).setValues([missing]);
     sheet.getRange(1, startCol, 1, missing.length).setFontWeight('bold').setBackground('#102139').setFontColor('#FFFFFF');
+    for (var m = 0; m < missing.length; m++) {
+      row1[startCol - 1 + m] = missing[m];
+    }
+    delete _REQ_SHEET_ROWS_CACHE[sheetName];
   }
+  _REQ_SHEET_HEADERS_CACHE[sheetName] = row1;
   _ensuredHeadersByName_[sheetName] = true;
   return sheet;
+}
+
+function getSheetHeadersFast_(sheet, sheetName, fallbackKeys) {
+  if (_REQ_SHEET_HEADERS_CACHE[sheetName] && _REQ_SHEET_HEADERS_CACHE[sheetName].length > 0) {
+    return _REQ_SHEET_HEADERS_CACHE[sheetName];
+  }
+  var lastCol = sheet.getLastColumn();
+  var headers = lastCol > 0
+    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
+    : (FLEDX_HEADERS[sheetName] || fallbackKeys || []);
+  _REQ_SHEET_HEADERS_CACHE[sheetName] = headers;
+  return headers;
 }
 
 function findRowObj_(sheetName, keyCol, keyVal) {
@@ -968,22 +1047,18 @@ function findRowObj_(sheetName, keyCol, keyVal) {
 
 function appendRowObj_(sheetName, obj) {
   var sheet = ensureSheetWithHeaders_(sheetName);
-  var lastCol = sheet.getLastColumn();
-  var headers = lastCol > 0
-    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
-    : (FLEDX_HEADERS[sheetName] || Object.keys(obj));
+  var headers = getSheetHeadersFast_(sheet, sheetName, Object.keys(obj));
   var row = headers.map(function (h) {
     return obj[h] !== undefined && obj[h] !== null ? obj[h] : '';
   });
   sheet.appendRow(row);
+  invalidateReqSheetCache_(sheetName);
+  bumpSyncVersionSafe_(sheetName, 'APPEND');
 }
 
 function updateRowObj_(sheetName, rowIndex, updates) {
   var sheet = ensureSheetWithHeaders_(sheetName);
-  var lastCol = sheet.getLastColumn();
-  var headers = lastCol > 0
-    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
-    : (FLEDX_HEADERS[sheetName] || []);
+  var headers = getSheetHeadersFast_(sheet, sheetName, []);
   if (headers.length === 0) return;
   var range = sheet.getRange(rowIndex, 1, 1, headers.length);
   var current = range.getValues()[0];
@@ -994,6 +1069,8 @@ function updateRowObj_(sheetName, rowIndex, updates) {
     }
   }
   range.setValues([current]);
+  invalidateReqSheetCache_(sheetName);
+  bumpSyncVersionSafe_(sheetName, 'UPDATE');
 }
 
 function getSettingsMap_() {
@@ -1714,6 +1791,8 @@ function deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId) {
   }
   if (deletedRows > 0) {
     SpreadsheetApp.flush();
+    if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheet.getName());
+    if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheet.getName(), 'DELETE');
   }
   // Verify deletion by re-reading Google Sheets
   var checkLastRow = sheet.getLastRow();
@@ -3256,6 +3335,15 @@ function handleAdminGetSessionAudit_(payload) {
  */
 
 function handleGetDropdownData_() {
+  var cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get('FLEDX_DROPDOWNS_V1');
+    if (cached) {
+      return jsonOk_('Dropdowns loaded.', JSON.parse(cached));
+    }
+  } catch (e) {}
+
   var activeOnly = function (sheetName, nameCol) {
     return getAllRows_(sheetName).filter(function (r) {
       return String(r.IsActive).toUpperCase() === 'TRUE';
@@ -3263,12 +3351,16 @@ function handleGetDropdownData_() {
       return r[nameCol];
     });
   };
-  return jsonOk_('Dropdowns loaded.', {
+  var data = {
     projects: activeOnly(FLEDX_SHEETS.PROJECTS, 'ProjectName'),
     bikeBrands: activeOnly(FLEDX_SHEETS.BIKE_BRANDS, 'BrandName'),
     bikeOwners: activeOnly(FLEDX_SHEETS.BIKE_OWNERS, 'OwnerName'),
     workLocations: activeOnly(FLEDX_SHEETS.WORK_LOCATIONS, 'LocationName')
-  });
+  };
+  if (cache) {
+    try { cache.put('FLEDX_DROPDOWNS_V1', JSON.stringify(data), 300); } catch (e) {}
+  }
+  return jsonOk_('Dropdowns loaded.', data);
 }
 
 function roundAedGas_(v) {
@@ -7985,6 +8077,10 @@ function handleManageDropdowns_(payload) {
     rowObj[meta.nameCol] = String(payload.Value || '').trim();
     rowObj.IsActive = 'TRUE';
     appendRowObj_(meta.sheet, rowObj);
+    try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
+    }
     logActivity_('ADMIN', ctx.admin.AdminID, 'DROPDOWN_ADD', 'Added ' + payload.Value + ' to ' + payload.Category);
     return jsonOk_('Dropdown item added.', rowObj);
   }
@@ -7995,6 +8091,10 @@ function handleManageDropdowns_(payload) {
     if (payload.Value !== undefined) upd[meta.nameCol] = String(payload.Value).trim();
     if (payload.IsActive !== undefined) upd.IsActive = String(payload.IsActive).toUpperCase();
     updateRowObj_(meta.sheet, item._rowIndex, upd);
+    try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
+    }
     return jsonOk_('Dropdown item updated.', null);
   }
   return jsonErr_('Unknown dropdown operation.');
@@ -8717,8 +8817,12 @@ var FLEDX_CENTRAL_DRIVE_SUBFOLDERS = [
 
 function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
   var props = PropertiesService.getScriptProperties();
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
   var nowMs = new Date().getTime();
-  var prev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var cachedPrev = cache ? Number(cache.get('FLEDX_DB_VERSION') || 0) : 0;
+  var propPrev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var prev = Math.max(cachedPrev, propPrev);
   var next = Math.max(prev + 1, nowMs);
   var meta = {
     version: next,
@@ -8728,17 +8832,22 @@ function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
     recordId: String(recordId || ''),
     actor: String(actorEmail || '')
   };
+  var metaStr = JSON.stringify(meta);
+  if (cache) {
+    try {
+      cache.put('FLEDX_DB_VERSION', String(next), 300);
+      cache.put('FLEDX_DB_VERSION_META', metaStr, 300);
+    } catch (e) {}
+  }
   props.setProperty('FLEDX_DB_VERSION', String(next));
-  props.setProperty('FLEDX_DB_VERSION_META', JSON.stringify(meta));
-  try {
-    CacheService.getScriptCache().put('FLEDX_DB_VERSION_META', JSON.stringify(meta), 300);
-  } catch (e) {}
+  props.setProperty('FLEDX_DB_VERSION_META', metaStr);
   return meta;
 }
 
 function handleGetSyncVersion_() {
-  var cache = CacheService.getScriptCache();
+  var cache = null;
   try {
+    cache = CacheService.getScriptCache();
     var cached = cache.get('FLEDX_DB_VERSION_META');
     if (cached) {
       return jsonOk_('Sync version ready.', JSON.parse(cached));
@@ -8748,17 +8857,22 @@ function handleGetSyncVersion_() {
   var raw = props.getProperty('FLEDX_DB_VERSION_META');
   if (raw) {
     try {
+      if (cache) cache.put('FLEDX_DB_VERSION_META', raw, 300);
       return jsonOk_('Sync version ready.', JSON.parse(raw));
     } catch (e) {}
   }
-  return jsonOk_('Sync version ready.', {
+  var fallbackMeta = {
     version: Number(props.getProperty('FLEDX_DB_VERSION') || Date.now()),
     updatedAt: nowDubai_(),
     module: 'system',
     action: 'READY',
     recordId: '',
     actor: ''
-  });
+  };
+  if (cache) {
+    try { cache.put('FLEDX_DB_VERSION_META', JSON.stringify(fallbackMeta), 300); } catch (e) {}
+  }
+  return jsonOk_('Sync version ready.', fallbackMeta);
 }
 
 function ensureCentralFledxDriveFolders_() {
@@ -10167,10 +10281,14 @@ function buildFineInvoiceViewModelGas_(fine, invoice, payment, settings) {
 function appendRowsBatchGas_(sheetName, objs) {
   if (!objs || objs.length === 0) return;
   var sheet = ensureSheetWithHeaders_(sheetName);
-  var lastCol = sheet.getLastColumn();
-  var headers = lastCol > 0
-    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
-    : (FLEDX_HEADERS[sheetName] || Object.keys(objs[0]));
+  var headers = typeof getSheetHeadersFast_ === 'function'
+    ? getSheetHeadersFast_(sheet, sheetName, Object.keys(objs[0]))
+    : (function () {
+        var lastCol = sheet.getLastColumn();
+        return lastCol > 0
+          ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
+          : (FLEDX_HEADERS[sheetName] || Object.keys(objs[0]));
+      })();
   var rows2d = [];
   for (var i = 0; i < objs.length; i++) {
     var obj = objs[i];
@@ -10183,6 +10301,8 @@ function appendRowsBatchGas_(sheetName, objs) {
   }
   var startRow = Math.max(2, sheet.getLastRow() + 1);
   sheet.getRange(startRow, 1, rows2d.length, headers.length).setValues(rows2d);
+  if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheetName);
+  if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheetName, 'BATCH_APPEND');
 }
 
 function buildBlackPointsObjGas_(fine, existingBp, ts, updatedBy) {

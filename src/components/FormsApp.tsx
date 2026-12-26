@@ -351,15 +351,18 @@ export default function FormsApp() {
     }
     setLoadingData(true);
     try {
-      const [ridersRes, availRes, bikesRes, ddRes] = await Promise.all([
+      const [ridersRes, bikesRes, ddRes] = await Promise.all([
         callFledxApi<Array<Record<string, unknown>>>('searchRiders', { query: '' }, 'forms'),
-        callFledxApi<Array<Record<string, unknown>>>('getAvailableBikes', {}, 'forms'),
         callFledxApi<Array<Record<string, unknown>>>('searchBikes', { query: '' }, 'forms'),
         callFledxApi<typeof dropdowns>('getDropdownData'),
       ]);
       if (ridersRes.success && Array.isArray(ridersRes.data)) setRidersList(ridersRes.data);
-      if (availRes.success && Array.isArray(availRes.data)) setAvailableBikes(availRes.data);
-      if (bikesRes.success && Array.isArray(bikesRes.data)) setAllBikes(bikesRes.data);
+      if (bikesRes.success && Array.isArray(bikesRes.data)) {
+        setAllBikes(bikesRes.data);
+        setAvailableBikes(
+          bikesRes.data.filter((b) => String(b.BikeStatus || '').toUpperCase() === 'AVAILABLE')
+        );
+      }
       if (ddRes.success && ddRes.data) setDropdowns(ddRes.data);
     } finally {
       setLoadingData(false);

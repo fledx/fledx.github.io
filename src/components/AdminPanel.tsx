@@ -984,36 +984,50 @@ export default function AdminPanel() {
     return () => clearInterval(timer);
   }, [admin]);
 
-  const loadCoreAdminData = async (bypassCache = false, reqSeqOverride?: number) => {
+  const loadCoreAdminData = async (
+    bypassCache = false,
+    reqSeqOverride?: number,
+    onDashSettled?: () => void,
+    forceDropdownRefresh = false
+  ) => {
     const reqSeq = reqSeqOverride ?? ++loadSeqRef.current;
     const opts = bypassCache ? { bypassCache: true } : undefined;
-    const wave1 = await Promise.allSettled([
-      callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', opts),
-      callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts),
-      callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts),
-      callFledxApi<typeof assignmentsData>('getLiveAssignments', {}, 'admin', opts),
-      callFledxApi<typeof dropdowns>('getDropdownData', {}, 'none', opts),
+    const ddOpts = forceDropdownRefresh ? { bypassCache: true } : undefined;
+
+    await Promise.allSettled([
+      callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', opts).then((dashRes) => {
+        if (reqSeq !== loadSeqRef.current) return;
+        if (dashRes?.success && dashRes.data) {
+          setDashboard(dashRes.data);
+          setDashboardLoadError('');
+        } else if (!dashboard) {
+          setDashboardLoadError(
+            dashRes?.message || 'Could not load dashboard metrics yet. Tap Retry to refresh.'
+          );
+        }
+        onDashSettled?.();
+      }),
+      callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts).then((ridersRes) => {
+        if (reqSeq === loadSeqRef.current && ridersRes?.success && Array.isArray(ridersRes.data)) {
+          setRiders(ridersRes.data);
+        }
+      }),
+      callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts).then((bikesRes) => {
+        if (reqSeq === loadSeqRef.current && bikesRes?.success && Array.isArray(bikesRes.data)) {
+          setBikes(bikesRes.data);
+        }
+      }),
+      callFledxApi<typeof assignmentsData>('getLiveAssignments', {}, 'admin', opts).then((asnRes) => {
+        if (reqSeq === loadSeqRef.current && asnRes?.success && asnRes.data) {
+          setAssignmentsData(asnRes.data);
+        }
+      }),
+      callFledxApi<typeof dropdowns>('getDropdownData', {}, 'none', ddOpts).then((ddRes) => {
+        if (reqSeq === loadSeqRef.current && ddRes?.success && ddRes.data) {
+          setDropdowns(ddRes.data);
+        }
+      }),
     ]);
-    if (reqSeq !== loadSeqRef.current) return;
-
-    const dashRes = wave1[0].status === 'fulfilled' ? wave1[0].value : null;
-    const ridersRes = wave1[1].status === 'fulfilled' ? wave1[1].value : null;
-    const bikesRes = wave1[2].status === 'fulfilled' ? wave1[2].value : null;
-    const asnRes = wave1[3].status === 'fulfilled' ? wave1[3].value : null;
-    const ddRes = wave1[4].status === 'fulfilled' ? wave1[4].value : null;
-
-    if (dashRes?.success && dashRes.data) {
-      setDashboard(dashRes.data);
-      setDashboardLoadError('');
-    } else if (!dashboard) {
-      setDashboardLoadError(
-        dashRes?.message || 'Could not load dashboard metrics yet. Tap Retry to refresh.'
-      );
-    }
-    if (ridersRes?.success && Array.isArray(ridersRes.data)) setRiders(ridersRes.data);
-    if (bikesRes?.success && Array.isArray(bikesRes.data)) setBikes(bikesRes.data);
-    if (asnRes?.success && asnRes.data) setAssignmentsData(asnRes.data);
-    if (ddRes?.success && ddRes.data) setDropdowns(ddRes.data);
   };
 
   const loadTabModuleData = async (
@@ -1033,14 +1047,14 @@ export default function AdminPanel() {
 
     const tasks: Array<Promise<void>> = [];
 
-    if (!skipCoreDupes && (tab === 'riders' || tab === 'rider_accounts' || tab === 'fines')) {
+    if (!skipCoreDupes && (tab === 'riders' || tab === 'rider_accounts' || (tab === 'fines' && riders.length === 0))) {
       tasks.push(
         callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setRiders(res.data);
         })
       );
     }
-    if (!skipCoreDupes && (tab === 'bikes' || tab === 'fines')) {
+    if (!skipCoreDupes && (tab === 'bikes' || (tab === 'fines' && bikes.length === 0))) {
       tasks.push(
         callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setBikes(res.data);
@@ -1128,8 +1142,7 @@ export default function AdminPanel() {
         callFledxApi<{ parts?: Array<Record<string, unknown>>; priceHistory?: Array<Record<string, unknown>> }>(
           'getPartsCatalogue',
           {},
-          'admin',
-          opts
+          'admin'
         ).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && res.data) {
             if (Array.isArray(res.data.parts)) setPartsCatalogue(res.data.parts);
@@ -1219,7 +1232,7 @@ export default function AdminPanel() {
     }
     if (tab === 'settings' || tab === 'downloads') {
       tasks.push(
-        callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin', opts).then((res) => {
+        callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin').then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setSettingsList(res.data);
         }),
         callFledxApi<Array<Record<string, unknown>>>('getAppDownloads', {}, 'admin', opts).then((res) => {
@@ -1286,11 +1299,12 @@ export default function AdminPanel() {
     setLoadingDashboard(true);
     setDashboardLoadError('');
 
-    await loadCoreAdminData(forceFresh, reqSeq);
+    await Promise.allSettled([
+      loadCoreAdminData(forceFresh, reqSeq, () => setLoadingDashboard(false), forceFresh),
+      loadTabModuleData(currentTab, forceFresh, reqSeq, true),
+    ]);
     if (reqSeq !== loadSeqRef.current) return;
     setLoadingDashboard(false);
-
-    await loadTabModuleData(currentTab, forceFresh, reqSeq, true);
     await syncGoogleBannerStatus();
   };
 
@@ -1299,7 +1313,7 @@ export default function AdminPanel() {
     const reqSeq = loadSeqRef.current;
     const tab = activeTabRef.current;
     if (tab === 'dashboard') {
-      await loadCoreAdminData(true, reqSeq);
+      await loadCoreAdminData(true, reqSeq, undefined, false);
     } else {
       await loadTabModuleData(tab, true, reqSeq);
     }

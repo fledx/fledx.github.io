@@ -655,15 +655,20 @@ export default function RiderMobileApp() {
 
   const isGasMode =
     typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname);
-  const dashPolling = useActivePolling(() => {
-    refreshDashboard();
-    if (overlay === 'penalties') loadMyPenalties();
+  const dashPolling = useActivePolling(async () => {
+    const tasks: Array<Promise<unknown>> = [refreshDashboard()];
+    if (overlay === 'penalties') tasks.push(loadMyPenalties());
+    await Promise.allSettled(tasks);
   }, authScreen === 'main');
   useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', isGasMode ? 10 : 4);
-  useRealtimeSync(() => {
-    refreshDashboard();
-    if (overlay === 'penalties') loadMyPenalties();
-    if (overlay === 'chat') loadChat();
+  useRealtimeSync(async () => {
+    const tasks: Array<Promise<unknown>> = [refreshDashboard()];
+    if (tab === 'oil') tasks.push(loadOilStatus());
+    if (overlay === 'penalties') tasks.push(loadMyPenalties());
+    if (overlay === 'chat') tasks.push(loadChat());
+    if (overlay === 'requests') tasks.push(loadRequests());
+    if (overlay === 'parts') tasks.push(loadPartsAndRepairs());
+    await Promise.allSettled(tasks);
   }, authScreen === 'main');
 
   useEffect(() => {

@@ -1744,6 +1744,10 @@ function handleManageDropdowns_(payload) {
     rowObj[meta.nameCol] = String(payload.Value || '').trim();
     rowObj.IsActive = 'TRUE';
     appendRowObj_(meta.sheet, rowObj);
+    try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
+    }
     logActivity_('ADMIN', ctx.admin.AdminID, 'DROPDOWN_ADD', 'Added ' + payload.Value + ' to ' + payload.Category);
     return jsonOk_('Dropdown item added.', rowObj);
   }
@@ -1754,6 +1758,10 @@ function handleManageDropdowns_(payload) {
     if (payload.Value !== undefined) upd[meta.nameCol] = String(payload.Value).trim();
     if (payload.IsActive !== undefined) upd.IsActive = String(payload.IsActive).toUpperCase();
     updateRowObj_(meta.sheet, item._rowIndex, upd);
+    try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
+    }
     return jsonOk_('Dropdown item updated.', null);
   }
   return jsonErr_('Unknown dropdown operation.');

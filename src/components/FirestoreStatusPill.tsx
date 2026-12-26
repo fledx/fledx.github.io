@@ -14,11 +14,11 @@ export const FirestoreStatusPill: React.FC<FirestoreStatusPillProps> = ({
   className = '',
   firestoreOnly = false,
 }) => {
-  const fs = useFirestoreConnection();
   const isGasDirect =
     !firestoreOnly &&
     typeof window !== 'undefined' &&
     isStaticOrExternalGasBackend(window.location.hostname);
+  const fs = useFirestoreConnection({ disabled: isGasDirect });
 
   const isLive = (fs.state === 'LIVE' && fs.serverConfirmed) || isGasDirect;
   const isOffline = !isGasDirect && fs.state === 'OFFLINE_CACHE';

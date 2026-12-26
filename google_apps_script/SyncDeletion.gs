@@ -216,6 +216,8 @@ function deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId) {
   }
   if (deletedRows > 0) {
     SpreadsheetApp.flush();
+    if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheet.getName());
+    if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheet.getName(), 'DELETE');
   }
   // Verify deletion by re-reading Google Sheets
   var checkLastRow = sheet.getLastRow();

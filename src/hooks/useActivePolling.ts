@@ -3,7 +3,7 @@ import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
 
 const STORAGE_POLL_KEY = 'fledx_polling_interval_seconds';
 const DEFAULT_POLL_SECONDS = 30;
-const DEFAULT_GAS_POLL_SECONDS = 90;
+const DEFAULT_GAS_POLL_SECONDS = 45;
 const MIN_RESUME_POLL_GAP_MS = 15_000;
 
 export function getSavedPollingSeconds(): number {

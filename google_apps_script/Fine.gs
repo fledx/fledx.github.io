@@ -1248,10 +1248,14 @@ function buildFineInvoiceViewModelGas_(fine, invoice, payment, settings) {
 function appendRowsBatchGas_(sheetName, objs) {
   if (!objs || objs.length === 0) return;
   var sheet = ensureSheetWithHeaders_(sheetName);
-  var lastCol = sheet.getLastColumn();
-  var headers = lastCol > 0
-    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
-    : (FLEDX_HEADERS[sheetName] || Object.keys(objs[0]));
+  var headers = typeof getSheetHeadersFast_ === 'function'
+    ? getSheetHeadersFast_(sheet, sheetName, Object.keys(objs[0]))
+    : (function () {
+        var lastCol = sheet.getLastColumn();
+        return lastCol > 0
+          ? sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h || '').trim(); })
+          : (FLEDX_HEADERS[sheetName] || Object.keys(objs[0]));
+      })();
   var rows2d = [];
   for (var i = 0; i < objs.length; i++) {
     var obj = objs[i];
@@ -1264,6 +1268,8 @@ function appendRowsBatchGas_(sheetName, objs) {
   }
   var startRow = Math.max(2, sheet.getLastRow() + 1);
   sheet.getRange(startRow, 1, rows2d.length, headers.length).setValues(rows2d);
+  if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheetName);
+  if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheetName, 'BATCH_APPEND');
 }
 
 function buildBlackPointsObjGas_(fine, existingBp, ts, updatedBy) {

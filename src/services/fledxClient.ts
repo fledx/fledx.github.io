@@ -9,11 +9,15 @@ import { broadcastLocalSyncEvent } from '../hooks/useRealtimeSync.ts';
 import {
   LONG_LIVED_READ_ACTIONS,
   buildReadCacheKey,
-  clearSessionRefCache,
+  getInMemoryReadCache,
   getReadCacheTtlMs,
+  invalidateFledxReadCache,
   readSessionRefCache,
+  setInMemoryReadCache,
   writeSessionRefCache,
 } from '../utils/gasCache.ts';
+
+export { invalidateFledxReadCache };
 
 export interface ApiResponse<T = unknown> {
   success: boolean;
@@ -30,19 +34,11 @@ const lastUnauthorizedAt: Partial<Record<FledxAuthScope, number>> = {};
 let inFlightAdminRefresh: Promise<boolean> | null = null;
 let inFlightFormsRefresh: Promise<boolean> | null = null;
 
-const MAX_CONCURRENT_GAS_REQUESTS = 6;
+const MAX_CONCURRENT_GAS_REQUESTS = 8;
 let activeGasRequests = 0;
 const gasWaitQueue: Array<() => void> = [];
 
-const readCacheMap = new Map<string, { value: ApiResponse<unknown>; expiresAt: number }>();
 const inFlightReadMap = new Map<string, Promise<ApiResponse<unknown>>>();
-
-export function invalidateFledxReadCache(clearSessionRef = false) {
-  readCacheMap.clear();
-  if (clearSessionRef) {
-    clearSessionRefCache();
-  }
-}
 
 async function runWithGasLimit<R>(fn: () => Promise<R>, priority = false): Promise<R> {
   if (activeGasRequests >= MAX_CONCURRENT_GAS_REQUESTS) {
@@ -389,14 +385,14 @@ export async function callFledxApi<T = unknown>(
 
   if (isSafeRead && !bypassCache && cacheTtlMs > 0) {
     const now = Date.now();
-    const memHit = readCacheMap.get(cacheKey);
-    if (memHit && memHit.expiresAt > now) {
-      return memHit.value as ApiResponse<T>;
+    const memHit = getInMemoryReadCache<ApiResponse<T>>(cacheKey, now);
+    if (memHit) {
+      return memHit;
     }
     if (LONG_LIVED_READ_ACTIONS.has(action)) {
       const sessHit = readSessionRefCache<ApiResponse<T>>(cacheKey, now);
       if (sessHit && sessHit.success) {
-        readCacheMap.set(cacheKey, { value: sessHit, expiresAt: now + cacheTtlMs });
+        setInMemoryReadCache(cacheKey, sessHit, cacheTtlMs, now);
         return sessHit;
       }
     }
@@ -467,7 +463,7 @@ export async function callFledxApi<T = unknown>(
         });
       } else if (json.success && isSafeRead && cacheTtlMs > 0 && cacheKey) {
         const now = Date.now();
-        readCacheMap.set(cacheKey, { value: json, expiresAt: now + cacheTtlMs });
+        setInMemoryReadCache(cacheKey, json, cacheTtlMs, now);
         if (LONG_LIVED_READ_ACTIONS.has(action)) {
           writeSessionRefCache(cacheKey, json, cacheTtlMs, now);
         }
