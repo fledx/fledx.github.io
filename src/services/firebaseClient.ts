@@ -1,5 +1,14 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, onAuthStateChanged, type Auth, type User } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  inMemoryPersistence,
+  onAuthStateChanged,
+  setPersistence,
+  type Auth,
+  type User,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -20,6 +29,34 @@ export const FLEDX_FIRESTORE_DATABASE_ID = String(
 // Single shared Firebase App instance across Auth, Firestore, and Messaging
 export const firebaseApp: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth: Auth = getAuth(firebaseApp);
+
+let authPersistencePromise: Promise<void> | null = null;
+
+export function ensureFirebaseAuthPersistence(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!authPersistencePromise) {
+    authPersistencePromise = (async () => {
+      try {
+        await setPersistence(auth, browserLocalPersistence);
+      } catch {
+        try {
+          await setPersistence(auth, browserSessionPersistence);
+        } catch {
+          try {
+            await setPersistence(auth, inMemoryPersistence);
+          } catch {
+            // Keep default Firebase auth persistence if runtime restricts storage APIs
+          }
+        }
+      }
+    })();
+  }
+  return authPersistencePromise;
+}
+
+if (typeof window !== 'undefined') {
+  void ensureFirebaseAuthPersistence();
+}
 
 let persistenceEnabled = false;
 let persistenceMode: 'multi_tab_indexeddb' | 'memory' = 'memory';

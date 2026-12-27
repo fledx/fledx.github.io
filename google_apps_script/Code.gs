@@ -22,6 +22,7 @@ function doPost(e) {
       case 'validateSession': return handleValidateSession_(payload);
       case 'logoutRider': return handleLogoutRider_(payload);
       case 'adminLogin': return handleAdminLogin_(payload);
+      case 'adminGoogleSignIn': return handleAdminGoogleSignIn_(payload);
       case 'validateAdminSession': return handleValidateAdminSession_(payload);
       case 'refreshAdminSession': return handleRefreshAdminSession_(payload);
       case 'adminLogout': return handleAdminLogout_(payload);
@@ -137,6 +138,9 @@ function doPost(e) {
       case 'mechanicRequestOvertime': return handleMechanicRequestOvertime_(payload);
       case 'getMechanicAttendance': return handleGetMechanicAttendance_(payload);
       case 'getMechanicOvertime': return handleGetMechanicOvertime_(payload);
+      case 'mechanicStartDuty': return handleMechanicStartDuty_(payload);
+      case 'mechanicEndDuty': return handleMechanicEndDuty_(payload);
+      case 'getMechanicDutyState': return handleGetMechanicDutyState_(payload);
       case 'adminGetAllMechanics': return handleAdminGetAllMechanics_(payload);
       case 'adminCreateMechanic': return handleAdminCreateMechanic_(payload);
       case 'adminToggleMechanicStatus': return handleAdminToggleMechanicStatus_(payload);
@@ -146,6 +150,7 @@ function doPost(e) {
       case 'getMechanicAssignments': return handleGetMechanicAssignments_(payload);
       case 'adminAssignMechanicJob': return handleAdminAssignMechanicJob_(payload);
       case 'adminGetMechanicAttendance': return handleAdminGetMechanicAttendance_(payload);
+      case 'adminGetMechanicDutyRecords': return handleAdminGetMechanicDutyRecords_(payload);
       case 'adminGetMechanicOvertime': return handleAdminGetMechanicOvertime_(payload);
       case 'adminReviewMechanicOvertime': return handleAdminReviewMechanicOvertime_(payload);
       case 'adminGetMechanicJobs': return handleAdminGetMechanicJobs_(payload);

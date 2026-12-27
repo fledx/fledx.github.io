@@ -80,6 +80,7 @@ export function updateSyncCacheFromDb(db: FledxDatabase) {
     Documents: {},
     Requests: {},
     Penalty_Records: {},
+    Mechanic_Duty: {},
     Mechanic_Overtime: {},
     Emergency_Alerts: {},
     Team_Contacts: {},
@@ -132,6 +133,10 @@ export function updateSyncCacheFromDb(db: FledxDatabase) {
     const id = String(p.PenaltyID || '').trim();
     if (id) cache.Penalty_Records[id] = String(p.ApprovalStatus || '').trim().toUpperCase();
   }
+  for (const d of db.Mechanic_Duty || []) {
+    const id = String(d.Duty_ID || '').trim();
+    if (id) cache.Mechanic_Duty[id] = String(d.Duty_Status || '').trim().toUpperCase();
+  }
   for (const o of db.Mechanic_Overtime || []) {
     const id = String(o.OvertimeID || '').trim();
     if (id) cache.Mechanic_Overtime[id] = String(o.ApprovalStatus || '').trim().toUpperCase();
@@ -162,6 +167,7 @@ export function updateSyncCacheFromSnapshot(snapshot: Record<string, Array<Array
     Documents: { ...(prev.Documents || {}) },
     Requests: { ...(prev.Requests || {}) },
     Penalty_Records: { ...(prev.Penalty_Records || {}) },
+    Mechanic_Duty: { ...(prev.Mechanic_Duty || {}) },
     Mechanic_Overtime: { ...(prev.Mechanic_Overtime || {}) },
     Emergency_Alerts: { ...(prev.Emergency_Alerts || {}) },
     Team_Contacts: { ...(prev.Team_Contacts || {}) },
@@ -179,6 +185,7 @@ export function updateSyncCacheFromSnapshot(snapshot: Record<string, Array<Array
     { tab: 'Documents', idCols: ['DocumentID'], statusCols: ['ReviewStatus'] },
     { tab: 'Requests', idCols: ['RequestID'], statusCols: ['Status'] },
     { tab: 'Penalty_Records', idCols: ['PenaltyID'], statusCols: ['ApprovalStatus'] },
+    { tab: 'Mechanic_Duty', idCols: ['Duty_ID'], statusCols: ['Duty_Status'] },
     { tab: 'Mechanic_Overtime', idCols: ['OvertimeID'], statusCols: ['ApprovalStatus'] },
     { tab: 'Emergency_Alerts', idCols: ['AlertID'], statusCols: ['Status'] },
     { tab: 'Team_Contacts', idCols: ['ContactID'], statusCols: ['Status'] },
@@ -390,6 +397,11 @@ export const SHEET_HEADERS: Record<string, string[]> = {
   Mechanic_Attendance: [
     'AttendanceID', 'MechanicID', 'MechanicName', 'Date', 'CheckInTime',
     'CheckOutTime', 'BreakStartTime', 'BreakEndTime', 'DutyHours', 'Status', 'CreatedAt',
+  ],
+  Mechanic_Duty: [
+    'Duty_ID', 'Mechanic_ID', 'Mechanic_Name', 'Duty_Start_Date', 'Duty_Start_Time',
+    'Duty_Start_Timestamp', 'Duty_End_Date', 'Duty_End_Time', 'Duty_End_Timestamp',
+    'Total_Duty_Minutes', 'Duty_Status', 'Created_At',
   ],
   Mechanic_Jobs: [
     'JobID', 'MechanicID', 'MechanicName', 'BikeID', 'RegistrationNumber',

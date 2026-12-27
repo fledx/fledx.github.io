@@ -1,14 +1,57 @@
 import {
   GoogleAuthProvider,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   type User,
+  type UserCredential,
 } from 'firebase/auth';
-import { auth } from './firebaseClient.ts';
+import { auth, ensureFirebaseAuthPersistence } from './firebaseClient.ts';
+import {
+  extractFirebaseAuthErrorCode,
+  formatFirebaseAuthError,
+  isEmbeddedIframe,
+  shouldUseRedirectFallback,
+  type FirebaseAuthDiagnostic,
+} from '../utils/firebaseAuthHelpers.ts';
 
-const provider = new GoogleAuthProvider();
-provider.addScope('https://www.googleapis.com/auth/spreadsheets');
-provider.addScope('https://www.googleapis.com/auth/drive');
+const GOOGLE_REDIRECT_PENDING_KEY = 'fledx_google_redirect_pending';
+
+function createGoogleProvider(includeWorkspaceScopes: boolean): GoogleAuthProvider {
+  const p = new GoogleAuthProvider();
+  p.addScope('email');
+  p.addScope('profile');
+  if (includeWorkspaceScopes) {
+    p.addScope('https://www.googleapis.com/auth/spreadsheets');
+    p.addScope('https://www.googleapis.com/auth/drive');
+  }
+  p.setCustomParameters({ prompt: 'select_account' });
+  return p;
+}
+
+export class FirebaseGoogleAuthError extends Error {
+  readonly code: string;
+  readonly diagnostic: FirebaseAuthDiagnostic;
+
+  constructor(err: unknown, diagnostic: FirebaseAuthDiagnostic) {
+    super(diagnostic.userMessage);
+    this.name = 'FirebaseGoogleAuthError';
+    this.code = diagnostic.code;
+    this.diagnostic = diagnostic;
+    if (err instanceof Error && err.stack) {
+      this.stack = err.stack;
+    }
+  }
+}
+
+export interface GoogleAdminSignInResult {
+  user: User;
+  accessToken: string;
+  idToken: string;
+  firebaseIdToken: string;
+  oauthIdToken: string;
+}
 
 let isSigningIn = false;
 // Strictly in-memory OAuth token & metadata cache (never stored in localStorage/sessionStorage)
@@ -60,26 +103,139 @@ export function initGoogleAuth(
   });
 }
 
+async function extractSignInTokens(
+  result: UserCredential,
+  requireWorkspaceAccessToken: boolean
+): Promise<GoogleAdminSignInResult> {
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const oauthAccessToken = String(credential?.accessToken || '').trim();
+  const oauthIdToken = String(credential?.idToken || '').trim();
+  const firebaseIdToken = String((await result.user.getIdToken()) || '').trim();
+
+  if (requireWorkspaceAccessToken && !oauthAccessToken) {
+    throw new Error(
+      'Google did not grant Drive/Sheets access permission. Please click Sign in with Google again and allow requested permissions.'
+    );
+  }
+  if (!firebaseIdToken && !oauthIdToken) {
+    throw new Error('Google sign-in completed, but no verifiable ID token was returned.');
+  }
+
+  if (oauthAccessToken) {
+    cachedAccessToken = oauthAccessToken;
+    cachedTokenExpiresAt = Date.now() + 55 * 60 * 1000;
+  }
+  const effectiveIdToken = oauthIdToken || firebaseIdToken;
+  cachedIdToken = effectiveIdToken;
+  cachedUserEmail = result.user.email || '';
+
+  return {
+    user: result.user,
+    accessToken: oauthAccessToken,
+    idToken: effectiveIdToken,
+    firebaseIdToken,
+    oauthIdToken,
+  };
+}
+
+function toFriendlyAuthError(err: unknown): FirebaseGoogleAuthError {
+  if (err instanceof FirebaseGoogleAuthError) return err;
+  const diagnostic = formatFirebaseAuthError(err, {
+    hostname: typeof window !== 'undefined' ? window.location.hostname : '',
+    isIframe: isEmbeddedIframe(),
+  });
+  return new FirebaseGoogleAuthError(err, diagnostic);
+}
+
+function markRedirectPending(pending: boolean): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (pending) {
+      sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, String(Date.now()));
+    } else {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+export async function consumeGoogleRedirectResult(): Promise<GoogleAdminSignInResult | null> {
+  if (typeof window === 'undefined') return null;
+  await ensureFirebaseAuthPersistence();
+  let hadPendingFlag = false;
+  try {
+    hadPendingFlag = Boolean(
+      typeof sessionStorage !== 'undefined' && sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY)
+    );
+  } catch {
+    hadPendingFlag = false;
+  }
+  try {
+    const result = await getRedirectResult(auth);
+    markRedirectPending(false);
+    if (!result) return null;
+    return await extractSignInTokens(result, false);
+  } catch (err) {
+    markRedirectPending(false);
+    if (!hadPendingFlag && !extractFirebaseAuthErrorCode(err)) {
+      return null;
+    }
+    throw toFriendlyAuthError(err);
+  }
+}
+
+export async function getCurrentFirebaseIdToken(forceRefresh = false): Promise<string> {
+  await ensureFirebaseAuthPersistence();
+  if (!auth.currentUser) return '';
+  try {
+    return await auth.currentUser.getIdToken(forceRefresh);
+  } catch {
+    return '';
+  }
+}
+
 export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {
-  const res = await googleSignInForAdmin();
+  const res = await googleSignInForAdmin({
+    includeWorkspaceScopes: true,
+    requireWorkspaceAccessToken: true,
+    allowRedirectFallback: false,
+  });
   return { user: res.user, accessToken: res.accessToken };
 }
 
-export async function googleSignInForAdmin(): Promise<{ user: User; accessToken: string; idToken: string }> {
+export async function googleSignInForAdmin(options?: {
+  allowRedirectFallback?: boolean;
+  includeWorkspaceScopes?: boolean;
+  requireWorkspaceAccessToken?: boolean;
+}): Promise<GoogleAdminSignInResult> {
+  const allowRedirectFallback = options?.allowRedirectFallback ?? false;
+  const includeWorkspaceScopes = options?.includeWorkspaceScopes ?? false;
+  const requireWorkspaceAccessToken = options?.requireWorkspaceAccessToken ?? false;
+
+  await ensureFirebaseAuthPersistence();
+  const provider = createGoogleProvider(includeWorkspaceScopes);
+
   try {
     isSigningIn = true;
-    provider.setCustomParameters({ prompt: 'select_account' });
     const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Could not obtain Google Workspace access token.');
+    return await extractSignInTokens(result, requireWorkspaceAccessToken);
+  } catch (err) {
+    const code = extractFirebaseAuthErrorCode(err);
+    if (
+      shouldUseRedirectFallback(code, {
+        isIframe: isEmbeddedIframe(),
+        allowRedirectFallback,
+      })
+    ) {
+      markRedirectPending(true);
+      await signInWithRedirect(auth, provider);
+      throw toFriendlyAuthError({
+        code: 'auth/redirect-initiated',
+        message: 'Redirecting to Google Sign-In...',
+      });
     }
-    cachedAccessToken = credential.accessToken;
-    cachedIdToken = credential.idToken || '';
-    // Google browser OAuth access tokens expire after ~60 minutes
-    cachedTokenExpiresAt = Date.now() + 55 * 60 * 1000;
-    cachedUserEmail = result.user.email || '';
-    return { user: result.user, accessToken: cachedAccessToken, idToken: cachedIdToken };
+    throw toFriendlyAuthError(err);
   } finally {
     isSigningIn = false;
   }
@@ -102,7 +258,11 @@ export function getGoogleIdToken(): string | null {
 }
 
 export async function googleSignOut(): Promise<void> {
-  await auth.signOut();
-  clearExpiredGoogleToken();
-  cachedUserEmail = '';
+  markRedirectPending(false);
+  try {
+    await auth.signOut();
+  } finally {
+    clearExpiredGoogleToken();
+    cachedUserEmail = '';
+  }
 }

@@ -94,7 +94,16 @@ import { AdminManagementPanel } from './AdminManagementPanel.tsx';
 import StatusBadge from './StatusBadge.tsx';
 const FineManagementSection = lazy(() => import('./FineManagementSection.tsx').then((m) => ({ default: m.FineManagementSection })));
 import { RiderAccountManagement } from './RiderAccountManagement.tsx';
-import { getGoogleAccessToken, googleSignInForAdmin, isGoogleTokenValid } from '../services/googleAuth.ts';
+import {
+  consumeGoogleRedirectResult,
+  FirebaseGoogleAuthError,
+  getGoogleAccessToken,
+  googleSignInForAdmin,
+  googleSignOut,
+  isGoogleTokenValid,
+  type GoogleAdminSignInResult,
+} from '../services/googleAuth.ts';
+import { formatFirebaseAuthError, type FirebaseAuthDiagnostic } from '../utils/firebaseAuthHelpers.ts';
 import { formatDaysRemainingLabel } from '../utils/statusConfig.ts';
 import { downloadCsvRows, downloadExcelWorkbook } from '../utils/excelExport.ts';
 import { findConversationByRiderId, normalizeRiderId } from '../utils/chatHelpers.ts';
@@ -109,6 +118,15 @@ import {
   normalizeAndValidateRiderEquipment,
 } from '../utils/riderBranding.ts';
 import { isStaticOrExternalGasBackend, withBasePath } from '../utils/appRouting.ts';
+import {
+  computeElapsedDutySeconds,
+  formatDutyHmsBreakdown,
+  formatDutyMinutesAsHours,
+  isDutyActive,
+  summarizeMechanicDutyRecords,
+  type MechanicDutyRecord,
+  type MechanicDutySummaryRow,
+} from '../utils/mechanicDuty.ts';
 
 type AdminTab =
   | 'dashboard'
@@ -199,6 +217,8 @@ export default function AdminPanel() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginErr, setLoginErr] = useState('');
+  const [firebaseLoginDiag, setFirebaseLoginDiag] = useState<FirebaseAuthDiagnostic | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [activeTab, setActiveTabState] = useState<AdminTab>(readInitialAdminTab);
   const activeTabRef = useRef<AdminTab>(activeTab);
@@ -366,6 +386,14 @@ export default function AdminPanel() {
   const [mechanicJobsList, setMechanicJobsList] = useState<Array<Record<string, unknown>>>([]);
   const [mechanicAttList, setMechanicAttList] = useState<Array<Record<string, unknown>>>([]);
   const [mechanicOtList, setMechanicOtList] = useState<Array<Record<string, unknown>>>([]);
+  const [mechanicDutyList, setMechanicDutyList] = useState<MechanicDutyRecord[]>([]);
+  const [mechanicDutySummary, setMechanicDutySummary] = useState<{
+    totalSessions: number;
+    activeNowCount: number;
+    totalCompletedMinutes: number;
+    totalCompletedHoursDecimal: number;
+    byMechanic: MechanicDutySummaryRow[];
+  } | null>(null);
   const [showAssignJobModal, setShowAssignJobModal] = useState(false);
   const [assignJobForm, setAssignJobForm] = useState({
     MechanicID: '',
@@ -961,9 +989,54 @@ export default function AdminPanel() {
     setTimeout(() => setFeedback(null), 3800);
   };
 
+  const completeAdminGoogleBackendSignIn = async (
+    gRes: Pick<GoogleAdminSignInResult, 'idToken' | 'firebaseIdToken' | 'oauthIdToken'>
+  ): Promise<boolean> => {
+    if (!gRes.idToken && !gRes.firebaseIdToken) {
+      setLoginErr('Google did not return a verifiable ID token. Please try again.');
+      return false;
+    }
+    const deviceInfo = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Admin Web Browser';
+    const apiRes = await callFledxApi<{ token?: string; admin?: Record<string, unknown> }>('adminGoogleSignIn', {
+      idToken: gRes.oauthIdToken || gRes.idToken,
+      firebaseIdToken: gRes.firebaseIdToken,
+      DeviceInfo: deviceInfo,
+    });
+    if (apiRes.success && apiRes.data?.token && apiRes.data?.admin) {
+      setFirebaseLoginDiag(null);
+      setLoginErr('');
+      setAdminToken(apiRes.data.token);
+      setAdmin(apiRes.data.admin);
+      return true;
+    }
+    await googleSignOut().catch(() => {});
+    if (/unknown api action/i.test(String(apiRes.message || ''))) {
+      setLoginErr(
+        'Apps Script backend does not yet recognize adminGoogleSignIn. Re-deploy the updated Google Apps Script (Auth.gs / Code.gs / FledxMasterScript.gs) or sign in above with Admin Email and Password.'
+      );
+    } else {
+      setLoginErr(apiRes.message || 'Your Gmail account is not authorized as an Admin.');
+    }
+    return false;
+  };
+
   const verifyAdminSessionBoot = async () => {
     const token = getAdminToken();
     if (!token) {
+      try {
+        const redirectRes = await consumeGoogleRedirectResult();
+        if (redirectRes) {
+          setCheckingAuth(true);
+          await completeAdminGoogleBackendSignIn(redirectRes);
+        }
+      } catch (err) {
+        if (err instanceof FirebaseGoogleAuthError) {
+          setFirebaseLoginDiag(err.diagnostic);
+          setLoginErr(err.message);
+        } else {
+          setLoginErr(err instanceof Error ? err.message : 'Google sign-in redirect failed.');
+        }
+      }
       setStartupFailure(null);
       setCheckingAuth(false);
       return;
@@ -1241,6 +1314,25 @@ export default function AdminPanel() {
         }),
         callFledxApi<Array<Record<string, unknown>>>('adminGetMechanicOvertime', {}, 'admin', opts).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setMechanicOtList(res.data);
+        }),
+        callFledxApi<{
+          records?: MechanicDutyRecord[];
+          summary?: {
+            totalSessions: number;
+            activeNowCount: number;
+            totalCompletedMinutes: number;
+            totalCompletedHoursDecimal: number;
+            byMechanic: MechanicDutySummaryRow[];
+          };
+        }>('adminGetMechanicDutyRecords', {}, 'admin', opts).then((res) => {
+          if (reqSeq === loadSeqRef.current && res.success && res.data) {
+            const recs = Array.isArray(res.data.records) ? res.data.records : [];
+            setMechanicDutyList(recs);
+            setMechanicDutySummary(
+              res.data.summary ||
+                summarizeMechanicDutyRecords(recs as unknown as Array<Record<string, unknown>>)
+            );
+          }
         })
       );
     }
@@ -1566,6 +1658,7 @@ export default function AdminPanel() {
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginErr('');
+    setFirebaseLoginDiag(null);
     setLoggingIn(true);
     try {
       const deviceInfo = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Admin Web';
@@ -1605,8 +1698,15 @@ export default function AdminPanel() {
     } catch {
       // Clear local session regardless
     }
+    try {
+      await googleSignOut();
+    } catch {
+      // Clear Firebase session state regardless
+    }
     setAdminToken('');
     setAdmin(null);
+    setLoginErr('');
+    setFirebaseLoginDiag(null);
   };
 
   const selectedConversation = findConversationByRiderId(conversations, selectedChatRiderId);
@@ -1691,7 +1791,46 @@ export default function AdminPanel() {
           </div>
 
           {loginErr && (
-            <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">{loginErr}</div>
+            <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium space-y-2">
+              <div>{loginErr}</div>
+              {firebaseLoginDiag && firebaseLoginDiag.consoleGuideSteps.length > 0 && (
+                <div className="pt-2 border-t border-red-200/80 text-slate-700 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#102139]">
+                      Firebase Project: <code className="font-mono-num">{firebaseLoginDiag.projectId}</code>
+                    </span>
+                    {firebaseLoginDiag.unauthorizedHostname && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            navigator.clipboard?.writeText(firebaseLoginDiag.unauthorizedHostname);
+                            setCopiedDomain(true);
+                            setTimeout(() => setCopiedDomain(false), 2000);
+                          } catch {
+                            // Ignore clipboard unavailability
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-slate-300 text-[11px] font-semibold text-[#102139] hover:bg-slate-50"
+                      >
+                        {copiedDomain ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedDomain ? 'Domain Copied' : 'Copy Domain'}</span>
+                      </button>
+                    )}
+                  </div>
+                  {firebaseLoginDiag.unauthorizedHostname && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-white border border-red-200 font-mono-num text-[11px] text-[#102139] break-all">
+                      {firebaseLoginDiag.unauthorizedHostname}
+                    </div>
+                  )}
+                  <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-600">
+                    {firebaseLoginDiag.consoleGuideSteps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+            </div>
           )}
 
           <form onSubmit={handleAdminLogin} className="space-y-4">
@@ -1780,28 +1919,25 @@ export default function AdminPanel() {
             loading={loggingIn}
             onClick={async () => {
               setLoginErr('');
+              setFirebaseLoginDiag(null);
               setLoggingIn(true);
               try {
-                const gRes = await googleSignInForAdmin();
-                if (!gRes.idToken) {
-                  setLoginErr('Google did not return a verifiable ID token. Please try again.');
-                  return;
-                }
-                const deviceInfo = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Admin Web Browser';
-                const apiRes = await callFledxApi<{ token?: string; admin?: Record<string, unknown> }>('adminGoogleSignIn', {
-                  idToken: gRes.idToken,
-                  DeviceInfo: deviceInfo,
-                });
-                if (apiRes.success && apiRes.data?.token && apiRes.data?.admin) {
-                  setAdminToken(apiRes.data.token);
-                  setAdmin(apiRes.data.admin);
-                } else if (/unknown api action/i.test(String(apiRes.message || ''))) {
-                  setLoginErr('On the 24/7 free Google Sheet server, please sign in above using your Admin Email and Password (e.g. admin@fledx.ae).');
-                } else {
-                  setLoginErr(apiRes.message || 'Your Gmail account is not authorized as an Admin.');
-                }
+                const gRes = await googleSignInForAdmin({ allowRedirectFallback: true });
+                await completeAdminGoogleBackendSignIn(gRes);
               } catch (err) {
-                setLoginErr(err instanceof Error ? err.message : 'Google sign-in was cancelled or blocked.');
+                if (err instanceof FirebaseGoogleAuthError) {
+                  if (err.code === 'auth/redirect-initiated') {
+                    setLoginErr('Redirecting to Google Sign-In...');
+                    return;
+                  }
+                  setFirebaseLoginDiag(err.diagnostic);
+                  setLoginErr(err.message);
+                } else {
+                  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+                  const diag = formatFirebaseAuthError(err, { hostname: host });
+                  if (diag.code) setFirebaseLoginDiag(diag);
+                  setLoginErr(diag.userMessage);
+                }
               } finally {
                 setLoggingIn(false);
               }
@@ -8783,9 +8919,10 @@ export default function AdminPanel() {
             </div>
 
             {/* KPI Cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 sm:gap-4">
               {[
                 { label: 'Total Mechanics', val: mechanicsList.length, color: 'text-indigo-600' },
+                { label: 'Currently On Duty', val: mechanicDutySummary?.activeNowCount ?? 0, color: 'text-teal-600' },
                 { label: 'Active Jobs', val: mechanicJobsList.filter((j) => j.Status !== 'COMPLETED').length, color: 'text-amber-600' },
                 { label: 'Pending Overtime', val: mechanicOtList.filter((o) => o.ApprovalStatus === 'PENDING').length, color: 'text-red-600' },
                 { label: 'Completed Repairs', val: mechanicJobsList.filter((j) => j.Status === 'COMPLETED').length, color: 'text-emerald-600' },
@@ -8795,6 +8932,167 @@ export default function AdminPanel() {
                   <div className={`font-mono-num text-2xl sm:text-3xl font-extrabold ${s.color} mt-1`}>{s.val}</div>
                 </div>
               ))}
+            </div>
+
+            {/* Section 0: Live Duty Tracker & Total Working Hours Summary */}
+            <div
+              data-testid="admin-mechanic-duty-section"
+              className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display font-bold text-base text-[#102139]">
+                    Live Duty Sessions &amp; Total Working Hours (Mechanic_Duty)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Real-time duty sessions and cumulative verified working hours across all mechanics.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <span className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-mono-num font-bold">
+                    On Duty Now: {mechanicDutySummary?.activeNowCount ?? 0}
+                  </span>
+                  <span className="px-3 py-1.5 rounded-xl bg-slate-100 text-[#102139] text-xs font-mono-num font-bold">
+                    Total Completed: {(mechanicDutySummary?.totalCompletedHoursDecimal ?? 0).toFixed(2)} hrs
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => exportModuleRows('Mechanic_Duty', mechanicDutyList as unknown as Array<Record<string, unknown>>, 'XLSX')}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportModuleRows('Mechanic_Duty', mechanicDutyList as unknown as Array<Record<string, unknown>>, 'CSV')}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-slate-600" />
+                    <span>CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Per-Mechanic Total Working Hours Cards */}
+              {mechanicDutySummary && mechanicDutySummary.byMechanic.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {mechanicDutySummary.byMechanic.map((ms) => (
+                    <div
+                      key={ms.mechanicId}
+                      className={`rounded-xl border p-3.5 space-y-1.5 ${
+                        ms.isCurrentlyOnDuty
+                          ? 'bg-emerald-50/70 border-emerald-200'
+                          : 'bg-slate-50/70 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm text-[#102139] truncate">{ms.mechanicName}</div>
+                          <div className="font-mono-num text-[11px] text-slate-500">{ms.mechanicId}</div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold shrink-0 ${
+                            ms.isCurrentlyOnDuty
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {ms.isCurrentlyOnDuty ? 'ON DUTY' : 'OFF DUTY'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200/80 font-mono-num">
+                        <span className="text-slate-600">Total Hours:</span>
+                        <span className="font-extrabold text-[#0F766E]">
+                          {ms.totalHoursFormatted} ({ms.totalHoursDecimal.toFixed(2)} hrs)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 font-mono-num">
+                        <span>Sessions: {ms.completedSessions + ms.activeSessions}</span>
+                        <span>Last Date: {ms.lastDutyDate || '—'}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Full Duty Records Table */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                    <tr>
+                      <th className="p-3">Duty ID</th>
+                      <th className="p-3">Date</th>
+                      <th className="p-3">Mechanic</th>
+                      <th className="p-3">Start Time</th>
+                      <th className="p-3">End Time</th>
+                      <th className="p-3">Total Hours</th>
+                      <th className="p-3">Duty Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono-num">
+                    {mechanicDutyList.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="p-4 text-center text-slate-400">
+                          No mechanic live duty records yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      mechanicDutyList.map((rec) => {
+                        const active = isDutyActive(rec);
+                        const liveBreak = active
+                          ? formatDutyHmsBreakdown(
+                              computeElapsedDutySeconds(
+                                rec.Duty_Start_Timestamp,
+                                Date.now(),
+                                rec.Duty_Start_Date,
+                                rec.Duty_Start_Time
+                              )
+                            )
+                          : null;
+                        const completedFmt = formatDutyMinutesAsHours(rec.Total_Duty_Minutes);
+
+                        return (
+                          <tr key={rec.Duty_ID}>
+                            <td className="p-3 font-bold text-[#0F766E]">{rec.Duty_ID}</td>
+                            <td className="p-3 font-semibold">{rec.Duty_Start_Date}</td>
+                            <td className="p-3 font-sans font-bold text-[#102139]">
+                              {rec.Mechanic_Name || rec.Mechanic_ID}{' '}
+                              <span className="font-mono-num text-[11px] font-normal text-slate-500">
+                                ({rec.Mechanic_ID})
+                              </span>
+                            </td>
+                            <td className="p-3">{rec.Duty_Start_Time || '—'}</td>
+                            <td className="p-3">
+                              {active ? (
+                                <span className="text-emerald-700 font-bold">Running Now</span>
+                              ) : (
+                                rec.Duty_End_Time || '—'
+                              )}
+                            </td>
+                            <td className="p-3 font-bold text-[#102139]">
+                              {active && liveBreak
+                                ? liveBreak.formattedClock
+                                : `${completedFmt.hmsLabel} (${completedFmt.decimalHours.toFixed(2)} hrs)`}
+                            </td>
+                            <td className="p-3">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full font-bold text-[11px] ${
+                                  active
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {active ? 'ON DUTY' : 'OFF DUTY'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
 
             {/* Section 1: Mechanics Roster */}

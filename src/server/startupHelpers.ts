@@ -223,6 +223,8 @@ export const PULL_BEFORE_ACTIONS = new Set([
   'loginRider',
   'loginMechanic',
   'loginOilChangeMechanic',
+  'adminLogin',
+  'adminGoogleSignIn',
   'validateAdminSession',
   'getAdminDashboard',
   'getLiveAssignments',
@@ -236,6 +238,7 @@ export const PULL_BEFORE_ACTIONS = new Set([
   'getPartsCatalogue',
   'getDropdownData',
   'adminGetAllMechanics',
+  'adminGetMechanicDutyRecords',
   'adminGetFineDashboard',
   'adminGetFineRecords',
 ]);

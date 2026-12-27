@@ -30,6 +30,7 @@ var SYNC_TAB_ID_COL_ = {
   Mechanics: 'MechanicID',
   Mechanic_Assignments: 'Assignment_ID',
   Mechanic_Attendance: 'AttendanceID',
+  Mechanic_Duty: 'Duty_ID',
   Mechanic_Jobs: 'JobID',
   Mechanic_Overtime: 'OvertimeID',
   Projects: 'ProjectID',

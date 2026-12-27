@@ -41,6 +41,7 @@ var FLEDX_SHEETS = {
   MECHANICS: 'Mechanics',
   MECHANIC_ASSIGNMENTS: 'Mechanic_Assignments',
   MECHANIC_ATTENDANCE: 'Mechanic_Attendance',
+  MECHANIC_DUTY: 'Mechanic_Duty',
   MECHANIC_JOBS: 'Mechanic_Jobs',
   MECHANIC_OVERTIME: 'Mechanic_Overtime',
   PROJECTS: 'Projects',
@@ -237,6 +238,11 @@ var FLEDX_HEADERS = {
   Mechanic_Attendance: [
     'AttendanceID', 'MechanicID', 'MechanicName', 'Date', 'CheckInTime',
     'CheckOutTime', 'BreakStartTime', 'BreakEndTime', 'DutyHours', 'Status', 'CreatedAt'
+  ],
+  Mechanic_Duty: [
+    'Duty_ID', 'Mechanic_ID', 'Mechanic_Name', 'Duty_Start_Date', 'Duty_Start_Time',
+    'Duty_Start_Timestamp', 'Duty_End_Date', 'Duty_End_Time', 'Duty_End_Timestamp',
+    'Total_Duty_Minutes', 'Duty_Status', 'Created_At'
   ],
   Mechanic_Jobs: [
     'JobID', 'MechanicID', 'MechanicName', 'BikeID', 'RegistrationNumber',
@@ -1888,6 +1894,7 @@ var SYNC_TAB_ID_COL_ = {
   Mechanics: 'MechanicID',
   Mechanic_Assignments: 'Assignment_ID',
   Mechanic_Attendance: 'AttendanceID',
+  Mechanic_Duty: 'Duty_ID',
   Mechanic_Jobs: 'JobID',
   Mechanic_Overtime: 'OvertimeID',
   Projects: 'ProjectID',
@@ -3305,7 +3312,168 @@ function handleAdminLogin_(payload) {
       AdminID: admin.AdminID,
       AdminName: admin.AdminName,
       AdminEmail: admin.AdminEmail,
-      Role: admin.Role
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
+    }
+  });
+}
+
+function verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken) {
+  var oauthTok = String(idToken || '').trim();
+  var fbTok = String(firebaseIdToken || '').trim();
+  var expectedSenderPrefix = '524978838755-';
+  var expectedClientId = String(
+    PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID') || ''
+  ).trim();
+
+  if (oauthTok && oauthTok.split('.').length === 3) {
+    try {
+      var res = UrlFetchApp.fetch(
+        'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(oauthTok),
+        { muteHttpExceptions: true }
+      );
+      if (res.getResponseCode() === 200) {
+        var data = JSON.parse(res.getContentText() || '{}');
+        var iss = String(data.iss || '');
+        var expSec = Number(data.exp || 0);
+        var email = String(data.email || '').trim().toLowerCase();
+        var emailVerified = String(data.email_verified || '').toLowerCase() === 'true';
+        var aud = String(data.aud || '').trim();
+        var audOk = expectedClientId
+          ? aud === expectedClientId
+          : (!aud || aud.indexOf(expectedSenderPrefix) === 0);
+        if (
+          (iss === 'https://accounts.google.com' || iss === 'accounts.google.com') &&
+          expSec * 1000 > Date.now() &&
+          email &&
+          emailVerified &&
+          audOk
+        ) {
+          return {
+            ok: true,
+            email: email,
+            name: String(data.name || email.split('@')[0]),
+            uid: String(data.sub || '')
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  var fbApiKey = String(
+    PropertiesService.getScriptProperties().getProperty('FIREBASE_WEB_API_KEY') || ''
+  ).trim();
+  if (fbTok && fbApiKey) {
+    try {
+      var fbRes = UrlFetchApp.fetch(
+        'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(fbApiKey),
+        {
+          method: 'post',
+          contentType: 'application/json',
+          payload: JSON.stringify({ idToken: fbTok }),
+          muteHttpExceptions: true
+        }
+      );
+      if (fbRes.getResponseCode() === 200) {
+        var fbData = JSON.parse(fbRes.getContentText() || '{}');
+        var user = fbData.users && fbData.users[0];
+        if (user && !user.disabled && user.emailVerified && user.email) {
+          return {
+            ok: true,
+            email: String(user.email).trim().toLowerCase(),
+            name: String(user.displayName || String(user.email).split('@')[0]),
+            uid: String(user.localId || '')
+          };
+        }
+      }
+    } catch (e2) {}
+  }
+
+  return {
+    ok: false,
+    error: 'Google authentication token could not be verified. Please sign in with Google again.'
+  };
+}
+
+function handleAdminGoogleSignIn_(payload) {
+  var idToken = String((payload && payload.idToken) || '').trim();
+  var firebaseIdToken = String((payload && payload.firebaseIdToken) || '').trim();
+  var deviceInfo = String((payload && payload.DeviceInfo) || 'Admin Web Browser').trim();
+
+  var verified = verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken);
+  if (!verified.ok || !verified.email) {
+    return jsonErr_(verified.error || 'Google authentication failed.');
+  }
+
+  var email = verified.email;
+  var rows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
+  var admin = null;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+    if (String(row.AdminEmail || '').trim().toLowerCase() === email) {
+      admin = row;
+      break;
+    }
+  }
+
+  if (!admin) {
+    recordAdminLoginHistory_(
+      { AdminID: '', AdminName: verified.name || email, AdminEmail: email },
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Gmail not registered in Admin_Users'
+    );
+    return jsonErr_(
+      'Gmail account "' + email + '" is not authorized in FLEDX Admin_Users. Ask Super Admin to add and approve your account.'
+    );
+  }
+
+  var accStatus = String(admin.Account_Status || '').trim().toUpperCase();
+  var isActive = String(admin.IsActive || '').trim().toUpperCase();
+  if ((accStatus && accStatus !== 'APPROVED' && accStatus !== 'ACTIVE') || isActive !== 'TRUE') {
+    recordAdminLoginHistory_(
+      admin,
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Account status is ' + (accStatus || 'INACTIVE')
+    );
+    return jsonErr_(
+      'Your Admin account is currently ' + (accStatus || 'inactive').toLowerCase() + '. Contact Super Admin.'
+    );
+  }
+
+  var now = nowDubai_();
+  try {
+    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, admin._rowIndex, {
+      Last_Login: now,
+      Last_Activity: now,
+      Google_UID: verified.uid || admin.Google_UID || '',
+      Updated_At: now
+    });
+  } catch (updErr) {}
+
+  var session = createSession_('ADMIN', admin.AdminID, {
+    role: admin.Role,
+    email: admin.AdminEmail,
+    adminName: admin.AdminName,
+    deviceInfo: deviceInfo
+  });
+  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', 'GOOGLE_OAUTH', deviceInfo, 'Session ' + session.sessionId + ' created');
+  logActivity_('ADMIN', admin.AdminID, 'LOGIN_GOOGLE', 'Signed in with verified Gmail ' + email);
+
+  return jsonOk_('Signed in as ' + admin.AdminName + ' (' + email + ').', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    sessionId: session.sessionId,
+    admin: {
+      AdminID: admin.AdminID,
+      AdminName: admin.AdminName,
+      AdminEmail: admin.AdminEmail,
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
     }
   });
 }
@@ -5572,7 +5740,7 @@ function handleGetOilMechanicDashboard_(payload) {
 function handleGetMechanicDashboard_(payload) {
   var ctx = requireMechanicSession_(payload);
   var ss = getSpreadsheet_();
-  var mechId = ctx.mechanic.MechanicID;
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
   var jobsSheet = ss.getSheetByName('Mechanic_Jobs');
 
   var jobs = jobsSheet ? jobsSheet.getDataRange().getValues() : [];
@@ -5583,11 +5751,15 @@ function handleGetMechanicDashboard_(payload) {
     }
   }
 
+  var activeDuty = findActiveMechanicDutyGas_(mechId);
+
   return jsonOk_('Dashboard loaded.', {
     totalJobs: myJobs.length,
     assigned: myJobs.filter(function(j) { return j.Status === 'ASSIGNED'; }).length,
     inProgress: myJobs.filter(function(j) { return j.Status === 'IN_PROGRESS'; }).length,
-    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length
+    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length,
+    activeDuty: activeDuty,
+    serverTimestampMs: Date.now()
   });
 }
 
@@ -5782,6 +5954,327 @@ function handleGetMechanicOvertime_(payload) {
   return jsonOk_('Overtime loaded.', logs);
 }
 
+function parseDutyTimestampMsGas_(val, fallbackDate, fallbackTime) {
+  if (typeof val === 'number' && isFinite(val) && val > 0) return val;
+  if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
+  var raw = String(val || '').trim();
+  if (raw) {
+    if (/^\d{10,13}$/.test(raw)) {
+      var n = Number(raw);
+      return raw.length === 10 ? n * 1000 : n;
+    }
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+      var p = Date.parse(raw);
+      if (!isNaN(p)) return p;
+    }
+    var dm = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dm) {
+      return Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]) - 4, Number(dm[5]), Number(dm[6] || 0));
+    }
+    var fb = Date.parse(raw);
+    if (!isNaN(fb)) return fb;
+  }
+  var fd = String(fallbackDate || '').trim();
+  var ft = String(fallbackTime || '').trim();
+  if (fd) {
+    var dMatch = fd.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    var tMatch = ft.match(/^(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dMatch) {
+      return Date.UTC(
+        Number(dMatch[1]),
+        Number(dMatch[2]) - 1,
+        Number(dMatch[3]),
+        Number(tMatch ? tMatch[1] : 0) - 4,
+        Number(tMatch ? tMatch[2] : 0),
+        Number(tMatch && tMatch[3] ? tMatch[3] : 0)
+      );
+    }
+  }
+  return 0;
+}
+
+function normalizeDutyRowGas_(r) {
+  return {
+    Duty_ID: String(r.Duty_ID || ''),
+    Mechanic_ID: String(r.Mechanic_ID || '').trim().toUpperCase(),
+    Mechanic_Name: String(r.Mechanic_Name || ''),
+    Duty_Start_Date: String(r.Duty_Start_Date || ''),
+    Duty_Start_Time: String(r.Duty_Start_Time || ''),
+    Duty_Start_Timestamp: String(r.Duty_Start_Timestamp || ''),
+    Duty_End_Date: String(r.Duty_End_Date || ''),
+    Duty_End_Time: String(r.Duty_End_Time || ''),
+    Duty_End_Timestamp: String(r.Duty_End_Timestamp || ''),
+    Total_Duty_Minutes: Number(r.Total_Duty_Minutes || 0) || 0,
+    Duty_Status: String(r.Duty_Status || '').trim().toUpperCase() === 'ON DUTY' ? 'ON DUTY' : 'OFF DUTY',
+    Created_At: String(r.Created_At || ''),
+    _rowIndex: r._rowIndex
+  };
+}
+
+function findActiveMechanicDutyGas_(mechId) {
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  if (!sheet) return null;
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+  var target = String(mechId || '').trim().toUpperCase();
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (String(row.Mechanic_ID || '').trim().toUpperCase() === target &&
+        String(row.Duty_Status || '').trim().toUpperCase() === 'ON DUTY') {
+      return normalizeDutyRowGas_(row);
+    }
+  }
+  return null;
+}
+
+function summarizeMechanicDutyGas_(records) {
+  var byMechMap = {};
+  var totalSessions = 0;
+  var activeNowCount = 0;
+  var totalCompletedMinutes = 0;
+  for (var i = 0; i < records.length; i++) {
+    var r = records[i];
+    var mechId = String(r.Mechanic_ID || '').trim().toUpperCase();
+    if (!mechId) continue;
+    totalSessions++;
+    var active = String(r.Duty_Status || '').toUpperCase() === 'ON DUTY';
+    var mins = Math.max(0, Number(r.Total_Duty_Minutes || 0) || 0);
+    if (active) activeNowCount++;
+    else totalCompletedMinutes += mins;
+
+    if (!byMechMap[mechId]) {
+      byMechMap[mechId] = {
+        mechanicId: mechId,
+        mechanicName: String(r.Mechanic_Name || mechId),
+        totalMinutes: 0,
+        totalHoursDecimal: 0,
+        totalHoursFormatted: '0h 00m',
+        completedSessions: 0,
+        activeSessions: 0,
+        isCurrentlyOnDuty: false,
+        activeSinceTimestamp: '',
+        lastDutyDate: ''
+      };
+    }
+    var item = byMechMap[mechId];
+    if (active) {
+      item.activeSessions++;
+      item.isCurrentlyOnDuty = true;
+      item.activeSinceTimestamp = r.Duty_Start_Timestamp || item.activeSinceTimestamp;
+    } else {
+      item.completedSessions++;
+      item.totalMinutes = Math.round((item.totalMinutes + mins) * 100) / 100;
+    }
+    if (r.Duty_Start_Date && (!item.lastDutyDate || r.Duty_Start_Date > item.lastDutyDate)) {
+      item.lastDutyDate = r.Duty_Start_Date;
+    }
+  }
+
+  var byMechanic = Object.keys(byMechMap).map(function (k) {
+    var it = byMechMap[k];
+    var totalSec = Math.round(it.totalMinutes * 60);
+    var hrs = Math.floor(totalSec / 3600);
+    var remMins = Math.floor((totalSec % 3600) / 60);
+    it.totalHoursDecimal = Math.round((it.totalMinutes / 60) * 100) / 100;
+    it.totalHoursFormatted = hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm';
+    return it;
+  });
+  byMechanic.sort(function (a, b) {
+    if (a.isCurrentlyOnDuty !== b.isCurrentlyOnDuty) return a.isCurrentlyOnDuty ? -1 : 1;
+    return b.totalMinutes - a.totalMinutes;
+  });
+  return {
+    totalSessions: totalSessions,
+    activeNowCount: activeNowCount,
+    totalCompletedMinutes: Math.round(totalCompletedMinutes * 100) / 100,
+    totalCompletedHoursDecimal: Math.round((totalCompletedMinutes / 60) * 100) / 100,
+    byMechanic: byMechanic
+  };
+}
+
+function handleMechanicStartDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedRaw = props.getProperty('DUTY_START_' + mechId + '_' + clientReqId);
+      if (cachedRaw) {
+        try {
+          var cachedObj = JSON.parse(cachedRaw);
+          var existingMatch = findRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, 'Duty_ID', cachedObj.Duty_ID);
+          return jsonOk_('Duty session already recorded.', {
+            duty: existingMatch ? normalizeDutyRowGas_(existingMatch) : cachedObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (active) {
+      return jsonErr_('You already have an active ON DUTY session. End your current duty before starting a new one.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = nowMs;
+    if (payload.OfflineStartTimestamp) {
+      var parsedOffline = parseDutyTimestampMsGas_(payload.OfflineStartTimestamp);
+      if (parsedOffline > 0 && parsedOffline <= nowMs + 120000 && parsedOffline >= nowMs - 7 * 24 * 3600 * 1000) {
+        startMs = Math.min(parsedOffline, nowMs);
+      }
+    }
+    var startDateObj = new Date(startMs);
+    var startDate = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var startTime = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var startIso = startDateObj.toISOString();
+    var dutyId = generateId_('DUTY');
+    var record = {
+      Duty_ID: dutyId,
+      Mechanic_ID: mechId,
+      Mechanic_Name: mechName,
+      Duty_Start_Date: startDate,
+      Duty_Start_Time: startTime,
+      Duty_Start_Timestamp: startIso,
+      Duty_End_Date: '',
+      Duty_End_Time: '',
+      Duty_End_Timestamp: '',
+      Total_Duty_Minutes: 0,
+      Duty_Status: 'ON DUTY',
+      Created_At: nowDubai_()
+    };
+
+    appendRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, record);
+    if (clientReqId) {
+      props.setProperty('DUTY_START_' + mechId + '_' + clientReqId, JSON.stringify(record));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_START', 'Started duty ' + dutyId + ' at ' + startDate + ' ' + startTime);
+    return jsonOk_('Duty started successfully.', {
+      duty: record,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleMechanicEndDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var reqDutyId = String(payload.Duty_ID || '').trim().toUpperCase();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedEndRaw = props.getProperty('DUTY_END_' + mechId + '_' + clientReqId);
+      if (cachedEndRaw) {
+        try {
+          var cachedEndObj = JSON.parse(cachedEndRaw);
+          return jsonOk_('Duty end already saved.', {
+            duty: cachedEndObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (!active || (reqDutyId && String(active.Duty_ID || '').toUpperCase() !== reqDutyId)) {
+      return jsonErr_('Cannot end duty: no active ON DUTY session found.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = parseDutyTimestampMsGas_(active.Duty_Start_Timestamp, active.Duty_Start_Date, active.Duty_Start_Time) || nowMs;
+    var endMs = nowMs;
+    if (payload.OfflineEndTimestamp) {
+      var parsedEnd = parseDutyTimestampMsGas_(payload.OfflineEndTimestamp);
+      if (parsedEnd >= startMs && parsedEnd <= nowMs + 120000) {
+        endMs = Math.min(parsedEnd, nowMs);
+      }
+    }
+    var effectiveEndMs = Math.max(startMs, endMs);
+    var endDateObj = new Date(effectiveEndMs);
+    var endDate = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var endTime = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var endIso = endDateObj.toISOString();
+    var totalMinutes = effectiveEndMs > startMs ? Math.round(((effectiveEndMs - startMs) / 60000) * 100) / 100 : 0;
+
+    updateRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, active._rowIndex, {
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY'
+    });
+
+    var updated = {
+      Duty_ID: active.Duty_ID,
+      Mechanic_ID: active.Mechanic_ID,
+      Mechanic_Name: active.Mechanic_Name,
+      Duty_Start_Date: active.Duty_Start_Date,
+      Duty_Start_Time: active.Duty_Start_Time,
+      Duty_Start_Timestamp: active.Duty_Start_Timestamp,
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY',
+      Created_At: active.Created_At
+    };
+
+    if (clientReqId) {
+      props.setProperty('DUTY_END_' + mechId + '_' + clientReqId, JSON.stringify(updated));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_END', 'Ended duty ' + active.Duty_ID + ' (' + totalMinutes + ' mins)');
+    return jsonOk_('Duty ended and saved successfully.', {
+      duty: updated,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleGetMechanicDutyState_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var myRecords = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      if (String(r.Mechanic_ID || '').trim().toUpperCase() === mechId) {
+        myRecords.push(normalizeDutyRowGas_(r));
+      }
+    }
+  }
+  myRecords.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var activeDuty = null;
+  for (var j = 0; j < myRecords.length; j++) {
+    if (myRecords[j].Duty_Status === 'ON DUTY') {
+      activeDuty = myRecords[j];
+      break;
+    }
+  }
+  var summary = summarizeMechanicDutyGas_(myRecords);
+  return jsonOk_('Mechanic duty records loaded.', {
+    activeDuty: activeDuty,
+    history: myRecords,
+    summary: summary.byMechanic[0] || null,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
+}
+
 function handleAdminGetAllMechanics_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
   var list = getAllRows_(FLEDX_SHEETS.MECHANICS).map(sanitizeMechanic_);
@@ -5947,6 +6440,30 @@ function handleAdminGetMechanicAttendance_(payload) {
     });
   }
   return jsonOk_('Attendance loaded.', logs);
+}
+
+function handleAdminGetMechanicDutyRecords_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var records = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      records.push(normalizeDutyRowGas_(rows[i]));
+    }
+  }
+  records.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var summary = summarizeMechanicDutyGas_(records);
+  return jsonOk_('Mechanic duty records loaded.', {
+    records: records,
+    summary: summary,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
 }
 
 function handleAdminGetMechanicOvertime_(payload) {
@@ -8480,6 +8997,7 @@ function getSoftDeleteModuleMeta_(moduleName) {
     Mechanics: { sheet: FLEDX_SHEETS.MECHANICS, idCol: 'MechanicID', labelCol: 'FullName' },
     Mechanic_Jobs: { sheet: FLEDX_SHEETS.MECHANIC_JOBS, idCol: 'JobID', labelCol: 'RegistrationNumber' },
     Mechanic_Attendance: { sheet: FLEDX_SHEETS.MECHANIC_ATTENDANCE, idCol: 'AttendanceID', labelCol: 'MechanicName' },
+    Mechanic_Duty: { sheet: FLEDX_SHEETS.MECHANIC_DUTY, idCol: 'Duty_ID', labelCol: 'Mechanic_Name' },
     Mechanic_Overtime: { sheet: FLEDX_SHEETS.MECHANIC_OVERTIME, idCol: 'OvertimeID', labelCol: 'MechanicName' },
     Oil_Change: { sheet: FLEDX_SHEETS.OIL_CHANGE, idCol: 'Request_ID', labelCol: 'Registration_Number' },
     Oil_Change_Invoices: { sheet: FLEDX_SHEETS.OIL_CHANGE_INVOICES, idCol: 'Invoice_ID', labelCol: 'Invoice_Number' },
@@ -8509,7 +9027,7 @@ function getAllSoftDeleteModuleNames_() {
   return [
     'Riders', 'Rider_Sessions', 'Admin_Users', 'Bikes', 'Handover', 'Receiving',
     'Live_Assigned_Bikes', 'Bike_Inspections', 'Maintenance_History', 'Mechanics',
-    'Mechanic_Jobs', 'Mechanic_Attendance', 'Mechanic_Overtime', 'Oil_Change',
+    'Mechanic_Jobs', 'Mechanic_Attendance', 'Mechanic_Duty', 'Mechanic_Overtime', 'Oil_Change',
     'Oil_Change_Invoices', 'Oil_Baseline_KM', 'Oil_Change_Parts', 'Rider_Part_Requests',
     'Repair_Requests', 'Other_Part_Requests', 'Penalty_Records', 'Fine_Records',
     'Fine_Unmatched', 'Documents', 'Requests', 'Team_Contacts', 'Emergency_Alerts',
@@ -12478,6 +12996,7 @@ function doPost(e) {
       case 'validateSession': return handleValidateSession_(payload);
       case 'logoutRider': return handleLogoutRider_(payload);
       case 'adminLogin': return handleAdminLogin_(payload);
+      case 'adminGoogleSignIn': return handleAdminGoogleSignIn_(payload);
       case 'validateAdminSession': return handleValidateAdminSession_(payload);
       case 'refreshAdminSession': return handleRefreshAdminSession_(payload);
       case 'adminLogout': return handleAdminLogout_(payload);
@@ -12593,6 +13112,9 @@ function doPost(e) {
       case 'mechanicRequestOvertime': return handleMechanicRequestOvertime_(payload);
       case 'getMechanicAttendance': return handleGetMechanicAttendance_(payload);
       case 'getMechanicOvertime': return handleGetMechanicOvertime_(payload);
+      case 'mechanicStartDuty': return handleMechanicStartDuty_(payload);
+      case 'mechanicEndDuty': return handleMechanicEndDuty_(payload);
+      case 'getMechanicDutyState': return handleGetMechanicDutyState_(payload);
       case 'adminGetAllMechanics': return handleAdminGetAllMechanics_(payload);
       case 'adminCreateMechanic': return handleAdminCreateMechanic_(payload);
       case 'adminToggleMechanicStatus': return handleAdminToggleMechanicStatus_(payload);
@@ -12602,6 +13124,7 @@ function doPost(e) {
       case 'getMechanicAssignments': return handleGetMechanicAssignments_(payload);
       case 'adminAssignMechanicJob': return handleAdminAssignMechanicJob_(payload);
       case 'adminGetMechanicAttendance': return handleAdminGetMechanicAttendance_(payload);
+      case 'adminGetMechanicDutyRecords': return handleAdminGetMechanicDutyRecords_(payload);
       case 'adminGetMechanicOvertime': return handleAdminGetMechanicOvertime_(payload);
       case 'adminReviewMechanicOvertime': return handleAdminReviewMechanicOvertime_(payload);
       case 'adminGetMechanicJobs': return handleAdminGetMechanicJobs_(payload);

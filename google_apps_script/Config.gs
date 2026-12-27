@@ -32,6 +32,7 @@ var FLEDX_SHEETS = {
   MECHANICS: 'Mechanics',
   MECHANIC_ASSIGNMENTS: 'Mechanic_Assignments',
   MECHANIC_ATTENDANCE: 'Mechanic_Attendance',
+  MECHANIC_DUTY: 'Mechanic_Duty',
   MECHANIC_JOBS: 'Mechanic_Jobs',
   MECHANIC_OVERTIME: 'Mechanic_Overtime',
   PROJECTS: 'Projects',
@@ -228,6 +229,11 @@ var FLEDX_HEADERS = {
   Mechanic_Attendance: [
     'AttendanceID', 'MechanicID', 'MechanicName', 'Date', 'CheckInTime',
     'CheckOutTime', 'BreakStartTime', 'BreakEndTime', 'DutyHours', 'Status', 'CreatedAt'
+  ],
+  Mechanic_Duty: [
+    'Duty_ID', 'Mechanic_ID', 'Mechanic_Name', 'Duty_Start_Date', 'Duty_Start_Time',
+    'Duty_Start_Timestamp', 'Duty_End_Date', 'Duty_End_Time', 'Duty_End_Timestamp',
+    'Total_Duty_Minutes', 'Duty_Status', 'Created_At'
   ],
   Mechanic_Jobs: [
     'JobID', 'MechanicID', 'MechanicName', 'BikeID', 'RegistrationNumber',

@@ -112,6 +112,13 @@ import { generateFineInvoicePdfBuffer } from './fineInvoicePdf.ts';
 import { isRiderAuthorizedForFine, matchFineToBikeAndRider } from '../utils/fineMatching.ts';
 import { buildFineInvoiceViewModel } from '../utils/fineInvoiceData.ts';
 import { normalizeFineDate, parseAedNumber } from '../utils/fineImportParser.ts';
+import {
+  computeTotalDutyMinutes,
+  formatDubaiDateAndTime,
+  isDutyActive,
+  parseServerDutyTimestampMs,
+  summarizeMechanicDutyRecords,
+} from '../utils/mechanicDuty.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'fledx_db.json');
@@ -181,6 +188,7 @@ export interface FledxDatabase {
   Mechanics: Array<Record<string, unknown>>;
   Mechanic_Assignments: Array<Record<string, unknown>>;
   Mechanic_Attendance: Array<Record<string, unknown>>;
+  Mechanic_Duty?: Array<Record<string, unknown>>;
   Mechanic_Jobs: Array<Record<string, unknown>>;
   Mechanic_Overtime: Array<Record<string, unknown>>;
   Oil_Change_Parts: Array<Record<string, unknown>>;
@@ -547,6 +555,7 @@ function seedDatabase(): FledxDatabase {
     ],
     Mechanic_Assignments: [],
     Mechanic_Attendance: [],
+    Mechanic_Duty: [],
     Mechanic_Jobs: [],
     Mechanic_Overtime: [],
     Team_Contacts: [
@@ -1202,6 +1211,10 @@ function loadDb(): FledxDatabase {
     ];
     dirty = true;
   }
+  if (!Array.isArray(db.Mechanic_Duty)) {
+    db.Mechanic_Duty = [];
+    dirty = true;
+  }
   if (!Array.isArray(db.Mechanic_Jobs)) {
     db.Mechanic_Jobs = [
       {
@@ -1790,6 +1803,7 @@ export function mergeSheetApprovalsIntoDb(snapshot: Record<string, Array<Array<u
     Mechanics: 'MechanicID',
     Mechanic_Jobs: 'JobID',
     Mechanic_Attendance: 'AttendanceID',
+    Mechanic_Duty: 'Duty_ID',
     Mechanic_Overtime: 'OvertimeID',
     Chat_Messages: 'MessageID',
     Notifications: 'NotificationID',
@@ -7887,13 +7901,16 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const db = loadDb();
         ensureAdminSessionCollections(db);
         const idToken = String(payload.idToken || '').trim();
-        const verified = await verifyGoogleIdTokenServer(idToken);
+        const firebaseIdToken = String(payload.firebaseIdToken || '').trim();
+        const verified = await verifyGoogleIdTokenServer(idToken, firebaseIdToken);
         if (!verified.ok || !verified.identity) {
           return err(verified.error || 'Google authentication failed.');
         }
         const email = verified.identity.email;
         const admin = db.Admin_Users.find(
-          (a) => normalizeGmail(a.AdminEmail) === email
+          (a) =>
+            String(a.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+            normalizeGmail(a.AdminEmail) === email
         );
         if (!admin) {
           recordAdminLoginHistory(db, {
@@ -8425,11 +8442,16 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const mechId = String(mechanic.MechanicID).trim().toUpperCase();
         if (!Array.isArray(db.Mechanic_Jobs)) db.Mechanic_Jobs = [];
         if (!Array.isArray(db.Mechanic_Attendance)) db.Mechanic_Attendance = [];
+        if (!Array.isArray(db.Mechanic_Duty)) db.Mechanic_Duty = [];
         if (!Array.isArray(db.Mechanic_Overtime)) db.Mechanic_Overtime = [];
 
         const myJobs = db.Mechanic_Jobs.filter((j) => String(j.MechanicID).toUpperCase() === mechId);
         const today = todayDubai();
         const todayAtt = db.Mechanic_Attendance.find((a) => String(a.MechanicID).toUpperCase() === mechId && a.Date === today);
+        const activeDuty =
+          db.Mechanic_Duty.find(
+            (d) => String(d.Mechanic_ID || '').trim().toUpperCase() === mechId && isDutyActive(d)
+          ) || null;
         const myOvertimes = db.Mechanic_Overtime.filter((o) => String(o.MechanicID).toUpperCase() === mechId);
 
         const mechUnreadRows = (db.Notifications || []).filter(
@@ -8442,6 +8464,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           inProgress: myJobs.filter((j) => j.Status === 'IN_PROGRESS').length,
           completed: myJobs.filter((j) => j.Status === 'COMPLETED').length,
           todayAttendance: todayAtt || null,
+          activeDuty,
+          serverTimestampMs: Date.now(),
           totalOvertimeHours: myOvertimes.filter((o) => o.ApprovalStatus === 'APPROVED').reduce((sum, o) => sum + Number(o.TotalHours || 0), 0),
           pendingOvertimeHours: myOvertimes.filter((o) => o.ApprovalStatus === 'PENDING').reduce((sum, o) => sum + Number(o.TotalHours || 0), 0),
           unreadNotifications: mechUnreadRows.length,
@@ -9131,6 +9155,182 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         return ok('Overtime records loaded.', ot);
       }
 
+      case 'mechanicStartDuty': {
+        return await withLock(() => {
+          const db = loadDb();
+          const { mechanic } = requireOilJobMechanic(db, payload.token);
+          const mechId = String(mechanic.MechanicID).trim().toUpperCase();
+          const mechName = String(mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+          const clientReqId = String(payload.ClientRequestId || '').trim();
+          if (!Array.isArray(db.Mechanic_Duty)) db.Mechanic_Duty = [];
+
+          if (clientReqId) {
+            const idempotentMatch = db.Mechanic_Duty.find(
+              (d) =>
+                isNotDeleted(d) &&
+                String(d.Mechanic_ID || '').trim().toUpperCase() === mechId &&
+                String(d.Client_Request_Id || '').trim() === clientReqId
+            );
+            if (idempotentMatch) {
+              return ok('Duty session already recorded.', {
+                duty: idempotentMatch,
+                serverTimestampMs: Date.now(),
+                idempotent: true,
+              });
+            }
+          }
+
+          const existingActive = db.Mechanic_Duty.find(
+            (d) => String(d.Mechanic_ID || '').trim().toUpperCase() === mechId && isDutyActive(d)
+          );
+          if (existingActive) {
+            return err('You already have an active ON DUTY session. End your current duty before starting a new one.');
+          }
+
+          const nowMs = Date.now();
+          let startMs = nowMs;
+          if (payload.OfflineStartTimestamp) {
+            const parsedOffline = parseServerDutyTimestampMs(payload.OfflineStartTimestamp);
+            if (parsedOffline > 0 && parsedOffline <= nowMs + 120_000 && parsedOffline >= nowMs - 7 * 24 * 3600 * 1000) {
+              startMs = Math.min(parsedOffline, nowMs);
+            }
+          }
+          const startFmt = formatDubaiDateAndTime(startMs);
+          const record: Record<string, unknown> = {
+            Duty_ID: generateId('DUTY'),
+            Mechanic_ID: mechId,
+            Mechanic_Name: mechName,
+            Duty_Start_Date: startFmt.date,
+            Duty_Start_Time: startFmt.time,
+            Duty_Start_Timestamp: startFmt.iso,
+            Duty_End_Date: '',
+            Duty_End_Time: '',
+            Duty_End_Timestamp: '',
+            Total_Duty_Minutes: 0,
+            Duty_Status: 'ON DUTY',
+            Created_At: nowDubai(),
+            ...(clientReqId ? { Client_Request_Id: clientReqId } : {}),
+          };
+          db.Mechanic_Duty.push(record);
+          saveDb(db);
+          logActivity(
+            db,
+            'MECHANIC',
+            mechId,
+            'DUTY_START',
+            `Started duty ${record.Duty_ID} at ${record.Duty_Start_Date} ${record.Duty_Start_Time}`
+          );
+          return ok('Duty started successfully.', {
+            duty: record,
+            serverTimestampMs: Date.now(),
+          });
+        });
+      }
+
+      case 'mechanicEndDuty': {
+        return await withLock(() => {
+          const db = loadDb();
+          const { mechanic } = requireOilJobMechanic(db, payload.token);
+          const mechId = String(mechanic.MechanicID).trim().toUpperCase();
+          const reqDutyId = String(payload.Duty_ID || '').trim().toUpperCase();
+          const clientReqId = String(payload.ClientRequestId || '').trim();
+          if (!Array.isArray(db.Mechanic_Duty)) db.Mechanic_Duty = [];
+
+          if (clientReqId) {
+            const idempotentEnd = db.Mechanic_Duty.find(
+              (d) =>
+                isNotDeleted(d) &&
+                String(d.Mechanic_ID || '').trim().toUpperCase() === mechId &&
+                String(d.End_Client_Request_Id || '').trim() === clientReqId
+            );
+            if (idempotentEnd) {
+              return ok('Duty end already saved.', {
+                duty: idempotentEnd,
+                serverTimestampMs: Date.now(),
+                idempotent: true,
+              });
+            }
+          }
+
+          const activeRow = db.Mechanic_Duty.find((d) => {
+            if (!isDutyActive(d)) return false;
+            if (String(d.Mechanic_ID || '').trim().toUpperCase() !== mechId) return false;
+            if (reqDutyId && String(d.Duty_ID || '').trim().toUpperCase() !== reqDutyId) return false;
+            return true;
+          });
+
+          if (!activeRow) {
+            return err('Cannot end duty: no active ON DUTY session found.');
+          }
+
+          const nowMs = Date.now();
+          const startMs =
+            parseServerDutyTimestampMs(
+              activeRow.Duty_Start_Timestamp,
+              activeRow.Duty_Start_Date,
+              activeRow.Duty_Start_Time
+            ) || nowMs;
+
+          let endMs = nowMs;
+          if (payload.OfflineEndTimestamp) {
+            const parsedEnd = parseServerDutyTimestampMs(payload.OfflineEndTimestamp);
+            if (parsedEnd >= startMs && parsedEnd <= nowMs + 120_000) {
+              endMs = Math.min(parsedEnd, nowMs);
+            }
+          }
+          const effectiveEndMs = Math.max(startMs, endMs);
+          const endFmt = formatDubaiDateAndTime(effectiveEndMs);
+          const totalMinutes = computeTotalDutyMinutes(startMs, effectiveEndMs);
+
+          activeRow.Duty_End_Date = endFmt.date;
+          activeRow.Duty_End_Time = endFmt.time;
+          activeRow.Duty_End_Timestamp = endFmt.iso;
+          activeRow.Total_Duty_Minutes = totalMinutes;
+          activeRow.Duty_Status = 'OFF DUTY';
+          if (clientReqId) activeRow.End_Client_Request_Id = clientReqId;
+
+          saveDb(db);
+          logActivity(
+            db,
+            'MECHANIC',
+            mechId,
+            'DUTY_END',
+            `Ended duty ${activeRow.Duty_ID} (${totalMinutes} mins)`
+          );
+          return ok('Duty ended and saved successfully.', {
+            duty: activeRow,
+            serverTimestampMs: Date.now(),
+          });
+        });
+      }
+
+      case 'getMechanicDutyState': {
+        const db = loadDb();
+        const { mechanic } = requireOilJobMechanic(db, payload.token);
+        const mechId = String(mechanic.MechanicID).trim().toUpperCase();
+        if (!Array.isArray(db.Mechanic_Duty)) db.Mechanic_Duty = [];
+
+        const myRecords = db.Mechanic_Duty
+          .filter((d) => isNotDeleted(d) && String(d.Mechanic_ID || '').trim().toUpperCase() === mechId)
+          .slice()
+          .sort((a, b) => {
+            const aMs = parseServerDutyTimestampMs(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time);
+            const bMs = parseServerDutyTimestampMs(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time);
+            return bMs - aMs;
+          });
+
+        const activeDuty = myRecords.find((d) => isDutyActive(d)) || null;
+        const summary = summarizeMechanicDutyRecords(myRecords);
+
+        return ok('Mechanic duty records loaded.', {
+          activeDuty,
+          history: myRecords,
+          summary: summary.byMechanic[0] || null,
+          serverTimestampMs: Date.now(),
+          timezone: 'Asia/Dubai',
+        });
+      }
+
       // Admin Mechanic Management
       case 'adminGetAllMechanics': {
         const db = loadDb();
@@ -9335,6 +9535,27 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         requireAdmin(db, payload.token);
         if (!Array.isArray(db.Mechanic_Attendance)) db.Mechanic_Attendance = [];
         return ok('Mechanic attendance loaded.', db.Mechanic_Attendance);
+      }
+
+      case 'adminGetMechanicDutyRecords': {
+        const db = loadDb();
+        requireAdmin(db, payload.token);
+        if (!Array.isArray(db.Mechanic_Duty)) db.Mechanic_Duty = [];
+        const records = db.Mechanic_Duty
+          .filter(isNotDeleted)
+          .slice()
+          .sort((a, b) => {
+            const aMs = parseServerDutyTimestampMs(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time);
+            const bMs = parseServerDutyTimestampMs(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time);
+            return bMs - aMs;
+          });
+        const summary = summarizeMechanicDutyRecords(records);
+        return ok('Mechanic duty records loaded.', {
+          records,
+          summary,
+          serverTimestampMs: Date.now(),
+          timezone: 'Asia/Dubai',
+        });
       }
 
       case 'adminGetMechanicOvertime': {
@@ -10717,6 +10938,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             Emergency_Alerts: 'AlertID',
             Mechanic_Jobs: 'JobID',
             Mechanic_Attendance: 'AttendanceID',
+            Mechanic_Duty: 'Duty_ID',
             Mechanic_Overtime: 'OvertimeID',
             Chat_Messages: 'MessageID',
             Notifications: 'NotificationID',
@@ -10822,6 +11044,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           { module: 'Emergency_Alerts', idField: 'AlertID', labelField: 'RiderName' },
           { module: 'Mechanic_Jobs', idField: 'JobID', labelField: 'RegistrationNumber' },
           { module: 'Mechanic_Attendance', idField: 'AttendanceID', labelField: 'MechanicName' },
+          { module: 'Mechanic_Duty', idField: 'Duty_ID', labelField: 'Mechanic_Name' },
           { module: 'Mechanic_Overtime', idField: 'OvertimeID', labelField: 'MechanicName' },
           { module: 'Chat_Messages', idField: 'MessageID', labelField: 'Message' },
           { module: 'Notifications', idField: 'NotificationID', labelField: 'Title' },
@@ -10885,6 +11108,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             Emergency_Alerts: 'AlertID',
             Mechanic_Jobs: 'JobID',
             Mechanic_Attendance: 'AttendanceID',
+            Mechanic_Duty: 'Duty_ID',
             Mechanic_Overtime: 'OvertimeID',
             Chat_Messages: 'MessageID',
             Notifications: 'NotificationID',
@@ -10962,6 +11186,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             Emergency_Alerts: 'AlertID',
             Mechanic_Jobs: 'JobID',
             Mechanic_Attendance: 'AttendanceID',
+            Mechanic_Duty: 'Duty_ID',
             Mechanic_Overtime: 'OvertimeID',
             Chat_Messages: 'MessageID',
             Notifications: 'NotificationID',
@@ -11084,6 +11309,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             Emergency_Alerts: 'AlertID',
             Mechanic_Jobs: 'JobID',
             Mechanic_Attendance: 'AttendanceID',
+            Mechanic_Duty: 'Duty_ID',
             Mechanic_Overtime: 'OvertimeID',
             Chat_Messages: 'MessageID',
             Notifications: 'NotificationID',

@@ -2064,6 +2064,7 @@ function getSoftDeleteModuleMeta_(moduleName) {
     Mechanics: { sheet: FLEDX_SHEETS.MECHANICS, idCol: 'MechanicID', labelCol: 'FullName' },
     Mechanic_Jobs: { sheet: FLEDX_SHEETS.MECHANIC_JOBS, idCol: 'JobID', labelCol: 'RegistrationNumber' },
     Mechanic_Attendance: { sheet: FLEDX_SHEETS.MECHANIC_ATTENDANCE, idCol: 'AttendanceID', labelCol: 'MechanicName' },
+    Mechanic_Duty: { sheet: FLEDX_SHEETS.MECHANIC_DUTY, idCol: 'Duty_ID', labelCol: 'Mechanic_Name' },
     Mechanic_Overtime: { sheet: FLEDX_SHEETS.MECHANIC_OVERTIME, idCol: 'OvertimeID', labelCol: 'MechanicName' },
     Oil_Change: { sheet: FLEDX_SHEETS.OIL_CHANGE, idCol: 'Request_ID', labelCol: 'Registration_Number' },
     Oil_Change_Invoices: { sheet: FLEDX_SHEETS.OIL_CHANGE_INVOICES, idCol: 'Invoice_ID', labelCol: 'Invoice_Number' },
@@ -2093,7 +2094,7 @@ function getAllSoftDeleteModuleNames_() {
   return [
     'Riders', 'Rider_Sessions', 'Admin_Users', 'Bikes', 'Handover', 'Receiving',
     'Live_Assigned_Bikes', 'Bike_Inspections', 'Maintenance_History', 'Mechanics',
-    'Mechanic_Jobs', 'Mechanic_Attendance', 'Mechanic_Overtime', 'Oil_Change',
+    'Mechanic_Jobs', 'Mechanic_Attendance', 'Mechanic_Duty', 'Mechanic_Overtime', 'Oil_Change',
     'Oil_Change_Invoices', 'Oil_Baseline_KM', 'Oil_Change_Parts', 'Rider_Part_Requests',
     'Repair_Requests', 'Other_Part_Requests', 'Penalty_Records', 'Fine_Records',
     'Fine_Unmatched', 'Documents', 'Requests', 'Team_Contacts', 'Emergency_Alerts',

@@ -63,6 +63,39 @@ import {
   MECHANIC_TRANSLATIONS,
   type MechanicLang,
 } from '../utils/mechanicTranslations.ts';
+import { MechanicDutyCard, MechanicDutyHistory } from './MechanicDutySection.tsx';
+import {
+  computeTotalDutyMinutes,
+  formatDubaiDateAndTime,
+  generateDutyClientRequestId,
+  isDutyActive,
+  parseServerDutyTimestampMs,
+  readCachedActiveDuty,
+  readCachedDutyHistory,
+  readPendingDutyAction,
+  summarizeMechanicDutyRecords,
+  writeCachedActiveDuty,
+  writeCachedDutyHistory,
+  writePendingDutyAction,
+  type MechanicDutyRecord,
+  type MechanicDutySummaryRow,
+  type PendingDutyAction,
+} from '../utils/mechanicDuty.ts';
+
+function isDutyNetworkErrorMessage(msg?: string): boolean {
+  const m = String(msg || '').toLowerCase();
+  return (
+    !m ||
+    m.includes('failed to fetch') ||
+    m.includes('network') ||
+    m.includes('timeout') ||
+    m.includes('timed out') ||
+    m.includes('offline') ||
+    m.includes('unavailable') ||
+    m.includes('http 5') ||
+    m.includes('econn')
+  );
+}
 
 type MechTab = 'dashboard' | 'oil' | 'jobs' | 'parts' | 'attendance' | 'notifications' | 'profile';
 
@@ -134,6 +167,29 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     message: string;
     type: string;
   } | null>(null);
+
+  // Live Duty Timer state (restored immediately across refresh/close/offline)
+  const initialSavedMechId = String(mechanic?.MechanicID || '').trim().toUpperCase();
+  const [activeDuty, setActiveDuty] = useState<MechanicDutyRecord | null>(() =>
+    initialSavedMechId ? readCachedActiveDuty(initialSavedMechId) : null
+  );
+  const [dutyHistory, setDutyHistory] = useState<MechanicDutyRecord[]>(() =>
+    initialSavedMechId ? readCachedDutyHistory(initialSavedMechId) : []
+  );
+  const [dutySummary, setDutySummary] = useState<MechanicDutySummaryRow | null>(() => {
+    const cached = initialSavedMechId ? readCachedDutyHistory(initialSavedMechId) : [];
+    return summarizeMechanicDutyRecords(cached as unknown as Array<Record<string, unknown>>).byMechanic[0] || null;
+  });
+  const [pendingDutyAction, setPendingDutyAction] = useState<PendingDutyAction | null>(() =>
+    initialSavedMechId ? readPendingDutyAction(initialSavedMechId) : null
+  );
+  const [dutyClockOffsetMs, setDutyClockOffsetMs] = useState<number>(0);
+  const [dutySubmitting, setDutySubmitting] = useState<'START' | 'END' | null>(null);
+  const [syncingPendingDuty, setSyncingPendingDuty] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const pendingDutyFlushInFlightRef = useRef(false);
 
   const pollInitRef = useRef(false);
   const prevUnreadRef = useRef(0);
@@ -222,8 +278,8 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
 
   const loadAllMechanicData = async () => {
     if (!mechanic || !mechToken) return;
-    const currentId = String(mechanic.MechanicID || '');
-    const [dashRes, jobsRes, oilRes, attRes, otRes, ntfRes, partsRes] = await Promise.all([
+    const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const [dashRes, jobsRes, oilRes, attRes, otRes, ntfRes, partsRes, dutyStateRes] = await Promise.all([
       callFledxApi<Record<string, unknown>>('getMechanicDashboard', { MechanicID: currentId }, 'mechanic'),
       callFledxApi<Array<Record<string, unknown>>>('getMechanicJobs', { MechanicID: currentId }, 'mechanic'),
       callFledxApi<Array<Record<string, unknown>>>('getMechanicOilRequests', {}, 'mechanic'),
@@ -231,9 +287,40 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
       callFledxApi<Array<Record<string, unknown>>>('getMechanicOvertime', { MechanicID: currentId }, 'mechanic'),
       callFledxApi<Array<Record<string, unknown>>>('getMechanicNotifications', { MechanicID: currentId }, 'mechanic'),
       callFledxApi<{ parts?: Array<Record<string, unknown>> }>('getPartsCatalogue', {}, 'mechanic'),
+      callFledxApi<{
+        activeDuty?: MechanicDutyRecord | null;
+        history?: MechanicDutyRecord[];
+        summary?: MechanicDutySummaryRow | null;
+        serverTimestampMs?: number;
+      }>('getMechanicDutyState', { MechanicID: currentId }, 'mechanic'),
     ]);
     if (partsRes.success && Array.isArray(partsRes.data?.parts)) {
       setPartsCatalogue(partsRes.data.parts);
+    }
+
+    if (dutyStateRes.success && dutyStateRes.data) {
+      if (typeof dutyStateRes.data.serverTimestampMs === 'number' && Number.isFinite(dutyStateRes.data.serverTimestampMs)) {
+        const diff = dutyStateRes.data.serverTimestampMs - Date.now();
+        if (Math.abs(diff) < 86400000) {
+          setDutyClockOffsetMs(diff);
+        }
+      }
+      const queued = readPendingDutyAction(currentId);
+      if (!queued) {
+        const srvActive = (dutyStateRes.data.activeDuty as MechanicDutyRecord | null) || null;
+        const srvHistory = Array.isArray(dutyStateRes.data.history)
+          ? (dutyStateRes.data.history as MechanicDutyRecord[])
+          : [];
+        setActiveDuty(srvActive);
+        writeCachedActiveDuty(currentId, srvActive);
+        setDutyHistory(srvHistory);
+        writeCachedDutyHistory(currentId, srvHistory);
+        setDutySummary(
+          dutyStateRes.data.summary ||
+            summarizeMechanicDutyRecords(srvHistory as unknown as Array<Record<string, unknown>>).byMechanic[0] ||
+            null
+        );
+      }
     }
 
     if (!dashRes.success) {
@@ -348,11 +435,20 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     });
     setLoading(false);
     if (res.success && res.data?.mechanic && res.data?.token) {
+      const nextMechId = String(res.data.mechanic.MechanicID || '').trim().toUpperCase();
       setMechanic(res.data.mechanic);
       const token = res.data.token;
       setMechToken(token);
       setMechanicToken(token);
       localStorage.setItem('fledx_mech_profile', JSON.stringify(res.data.mechanic));
+      const cachedActive = nextMechId ? readCachedActiveDuty(nextMechId) : null;
+      const cachedHistory = nextMechId ? readCachedDutyHistory(nextMechId) : [];
+      setActiveDuty(cachedActive);
+      setDutyHistory(cachedHistory);
+      setDutySummary(
+        summarizeMechanicDutyRecords(cachedHistory as unknown as Array<Record<string, unknown>>).byMechanic[0] || null
+      );
+      setPendingDutyAction(nextMechId ? readPendingDutyAction(nextMechId) : null);
       showToast(true, t.loginSuccess);
     } else {
       setErrorMsg(res.message || t.loginError);
@@ -378,7 +474,339 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     setMechanic(null);
     setMechToken('');
     setMechanicToken('');
+    setActiveDuty(null);
+    setDutyHistory([]);
+    setDutySummary(null);
+    setPendingDutyAction(null);
     localStorage.removeItem('fledx_mech_profile');
+  };
+
+  const flushPendingDutyAction = async () => {
+    if (!mechanic || !mechToken || pendingDutyFlushInFlightRef.current) return;
+    const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const pending = readPendingDutyAction(currentId);
+    if (!pending) {
+      setPendingDutyAction(null);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    pendingDutyFlushInFlightRef.current = true;
+    setSyncingPendingDuty(true);
+    try {
+      if (pending.kind === 'START') {
+        const res = await callFledxApi<{ duty?: MechanicDutyRecord; serverTimestampMs?: number }>(
+          'mechanicStartDuty',
+          {
+            MechanicID: currentId,
+            MechanicName: pending.mechanicName,
+            ClientRequestId: pending.clientRequestId,
+            OfflineStartTimestamp: pending.capturedTimestampIso,
+          },
+          'mechanic'
+        );
+        if (res.success && res.data?.duty) {
+          const savedDuty = res.data.duty;
+          writePendingDutyAction(currentId, null);
+          setPendingDutyAction(null);
+
+          // Check if mechanic also ended the offline shift before internet returned
+          const queuedEndKey = `fledx_mech_queued_end_${currentId}`;
+          let queuedEnd: PendingDutyAction | null = null;
+          try {
+            const rawEnd = localStorage.getItem(queuedEndKey);
+            queuedEnd = rawEnd ? (JSON.parse(rawEnd) as PendingDutyAction) : null;
+          } catch {
+            queuedEnd = null;
+          }
+          if (queuedEnd && queuedEnd.kind === 'END') {
+            const endRes = await callFledxApi<{ duty?: MechanicDutyRecord }>(
+              'mechanicEndDuty',
+              {
+                MechanicID: currentId,
+                Duty_ID: savedDuty.Duty_ID,
+                ClientRequestId: queuedEnd.clientRequestId,
+                OfflineEndTimestamp: queuedEnd.capturedTimestampIso,
+              },
+              'mechanic'
+            );
+            if (endRes.success) {
+              try {
+                localStorage.removeItem(queuedEndKey);
+              } catch {
+                // ignore
+              }
+              setActiveDuty(null);
+              writeCachedActiveDuty(currentId, null);
+              showToast(true, t.dutyEndSuccess);
+              await loadAllMechanicData();
+              return;
+            }
+          }
+
+          setActiveDuty(savedDuty);
+          writeCachedActiveDuty(currentId, savedDuty);
+          showToast(true, t.dutyStartSuccess);
+          await loadAllMechanicData();
+        } else if (!isDutyNetworkErrorMessage(res.message)) {
+          writePendingDutyAction(currentId, null);
+          setPendingDutyAction(null);
+          await loadAllMechanicData();
+        }
+      } else if (pending.kind === 'END') {
+        const res = await callFledxApi<{ duty?: MechanicDutyRecord }>(
+          'mechanicEndDuty',
+          {
+            MechanicID: currentId,
+            Duty_ID: pending.dutyId,
+            ClientRequestId: pending.clientRequestId,
+            OfflineEndTimestamp: pending.capturedTimestampIso,
+          },
+          'mechanic'
+        );
+        if (res.success) {
+          writePendingDutyAction(currentId, null);
+          setPendingDutyAction(null);
+          setActiveDuty(null);
+          writeCachedActiveDuty(currentId, null);
+          showToast(true, t.dutyEndSuccess);
+          await loadAllMechanicData();
+        } else if (!isDutyNetworkErrorMessage(res.message)) {
+          writePendingDutyAction(currentId, null);
+          setPendingDutyAction(null);
+          await loadAllMechanicData();
+        }
+      }
+    } finally {
+      pendingDutyFlushInFlightRef.current = false;
+      setSyncingPendingDuty(false);
+    }
+  };
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      flushPendingDutyAction();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [mechanic, mechToken]);
+
+  useEffect(() => {
+    if (!mechanic || !mechToken || !pendingDutyAction) return;
+    if (isOnline) {
+      flushPendingDutyAction();
+    }
+    const timer = window.setInterval(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        flushPendingDutyAction();
+      }
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [mechanic, mechToken, pendingDutyAction, isOnline]);
+
+  const handleStartDuty = async () => {
+    if (!mechanic || dutySubmitting || isDutyActive(activeDuty)) return;
+    const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const mechName = String(mechanic.FullName || currentId).trim();
+    const clientRequestId = generateDutyClientRequestId('START', currentId);
+    const nowMs = Date.now() + dutyClockOffsetMs;
+    const dubai = formatDubaiDateAndTime(nowMs);
+
+    const queueOfflineStart = () => {
+      const pending: PendingDutyAction = {
+        kind: 'START',
+        mechanicId: currentId,
+        mechanicName: mechName,
+        clientRequestId,
+        capturedTimestampIso: dubai.iso,
+        capturedDate: dubai.date,
+        capturedTime: dubai.time,
+        createdAtMs: Date.now(),
+        attempts: 1,
+      };
+      const optimisticDuty: MechanicDutyRecord = {
+        Duty_ID: `OFFLINE-${clientRequestId}`,
+        Mechanic_ID: currentId,
+        Mechanic_Name: mechName,
+        Duty_Start_Date: dubai.date,
+        Duty_Start_Time: dubai.time,
+        Duty_Start_Timestamp: dubai.iso,
+        Duty_End_Date: '',
+        Duty_End_Time: '',
+        Duty_End_Timestamp: '',
+        Total_Duty_Minutes: 0,
+        Duty_Status: 'ON DUTY',
+        Created_At: dubai.dateTime,
+        Client_Request_Id: clientRequestId,
+      };
+      writePendingDutyAction(currentId, pending);
+      setPendingDutyAction(pending);
+      setActiveDuty(optimisticDuty);
+      writeCachedActiveDuty(currentId, optimisticDuty);
+      const nextHistory = [optimisticDuty, ...dutyHistory.filter((r) => r.Duty_ID !== optimisticDuty.Duty_ID)];
+      setDutyHistory(nextHistory);
+      writeCachedDutyHistory(currentId, nextHistory);
+      showToast(true, t.dutyOfflineQueuedBanner);
+    };
+
+    setDutySubmitting('START');
+    try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueOfflineStart();
+        return;
+      }
+      const res = await callFledxApi<{ duty?: MechanicDutyRecord; serverTimestampMs?: number }>(
+        'mechanicStartDuty',
+        {
+          MechanicID: currentId,
+          MechanicName: mechName,
+          ClientRequestId: clientRequestId,
+        },
+        'mechanic'
+      );
+      if (res.success && res.data?.duty) {
+        const started = res.data.duty;
+        if (typeof res.data.serverTimestampMs === 'number' && Number.isFinite(res.data.serverTimestampMs)) {
+          const diff = res.data.serverTimestampMs - Date.now();
+          if (Math.abs(diff) < 86400000) setDutyClockOffsetMs(diff);
+        }
+        setActiveDuty(started);
+        writeCachedActiveDuty(currentId, started);
+        const nextHistory = [started, ...dutyHistory.filter((r) => r.Duty_ID !== started.Duty_ID)];
+        setDutyHistory(nextHistory);
+        writeCachedDutyHistory(currentId, nextHistory);
+        showToast(true, t.dutyStartSuccess);
+        await loadAllMechanicData();
+      } else if (isDutyNetworkErrorMessage(res.message) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        queueOfflineStart();
+      } else {
+        showToast(false, res.message || 'Unable to start duty.');
+        await loadAllMechanicData();
+      }
+    } catch {
+      queueOfflineStart();
+    } finally {
+      setDutySubmitting(null);
+    }
+  };
+
+  const handleEndDuty = async () => {
+    if (!mechanic || dutySubmitting || !isDutyActive(activeDuty) || !activeDuty) return;
+    const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const mechName = String(mechanic.FullName || currentId).trim();
+    const clientRequestId = generateDutyClientRequestId('END', currentId);
+    const nowMs = Date.now() + dutyClockOffsetMs;
+    const dubai = formatDubaiDateAndTime(nowMs);
+    const startMs =
+      parseServerDutyTimestampMs(
+        activeDuty.Duty_Start_Timestamp,
+        activeDuty.Duty_Start_Date,
+        activeDuty.Duty_Start_Time
+      ) || nowMs;
+    const totalMinutes = computeTotalDutyMinutes(startMs, Math.max(startMs, nowMs));
+
+    const queueOfflineEnd = () => {
+      const pendingEnd: PendingDutyAction = {
+        kind: 'END',
+        mechanicId: currentId,
+        mechanicName: mechName,
+        dutyId: activeDuty.Duty_ID,
+        clientRequestId,
+        capturedTimestampIso: dubai.iso,
+        capturedDate: dubai.date,
+        capturedTime: dubai.time,
+        startTimestampIso: activeDuty.Duty_Start_Timestamp,
+        createdAtMs: Date.now(),
+        attempts: 1,
+      };
+      const existingPending = readPendingDutyAction(currentId);
+      if (existingPending && existingPending.kind === 'START') {
+        try {
+          localStorage.setItem(`fledx_mech_queued_end_${currentId}`, JSON.stringify(pendingEnd));
+        } catch {
+          // ignore
+        }
+      } else {
+        writePendingDutyAction(currentId, pendingEnd);
+        setPendingDutyAction(pendingEnd);
+      }
+
+      const endedLocal: MechanicDutyRecord = {
+        ...activeDuty,
+        Duty_End_Date: dubai.date,
+        Duty_End_Time: dubai.time,
+        Duty_End_Timestamp: dubai.iso,
+        Total_Duty_Minutes: totalMinutes,
+        Duty_Status: 'OFF DUTY',
+      };
+      setActiveDuty(null);
+      writeCachedActiveDuty(currentId, null);
+      const nextHistory = dutyHistory.some((r) => r.Duty_ID === activeDuty.Duty_ID)
+        ? dutyHistory.map((r) => (r.Duty_ID === activeDuty.Duty_ID ? endedLocal : r))
+        : [endedLocal, ...dutyHistory];
+      setDutyHistory(nextHistory);
+      writeCachedDutyHistory(currentId, nextHistory);
+      setDutySummary(
+        summarizeMechanicDutyRecords(nextHistory as unknown as Array<Record<string, unknown>>).byMechanic[0] || null
+      );
+      showToast(true, t.dutyOfflineQueuedBanner);
+    };
+
+    setDutySubmitting('END');
+    try {
+      if ((typeof navigator !== 'undefined' && !navigator.onLine) || String(activeDuty.Duty_ID).startsWith('OFFLINE-')) {
+        queueOfflineEnd();
+        return;
+      }
+      const res = await callFledxApi<{ duty?: MechanicDutyRecord; serverTimestampMs?: number }>(
+        'mechanicEndDuty',
+        {
+          MechanicID: currentId,
+          Duty_ID: activeDuty.Duty_ID,
+          ClientRequestId: clientRequestId,
+        },
+        'mechanic'
+      );
+      if (res.success) {
+        const updatedRecord: MechanicDutyRecord = res.data?.duty || {
+          ...activeDuty,
+          Duty_End_Date: dubai.date,
+          Duty_End_Time: dubai.time,
+          Duty_End_Timestamp: dubai.iso,
+          Total_Duty_Minutes: totalMinutes,
+          Duty_Status: 'OFF DUTY',
+        };
+        setActiveDuty(null);
+        writeCachedActiveDuty(currentId, null);
+        const nextHistory = dutyHistory.some((r) => r.Duty_ID === updatedRecord.Duty_ID)
+          ? dutyHistory.map((r) => (r.Duty_ID === updatedRecord.Duty_ID ? updatedRecord : r))
+          : [updatedRecord, ...dutyHistory];
+        setDutyHistory(nextHistory);
+        writeCachedDutyHistory(currentId, nextHistory);
+        setDutySummary(
+          summarizeMechanicDutyRecords(nextHistory as unknown as Array<Record<string, unknown>>).byMechanic[0] || null
+        );
+        showToast(true, t.dutyEndSuccess);
+        await loadAllMechanicData();
+      } else if (isDutyNetworkErrorMessage(res.message) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        queueOfflineEnd();
+      } else {
+        showToast(false, res.message || 'Unable to end duty.');
+        await loadAllMechanicData();
+      }
+    } catch {
+      queueOfflineEnd();
+    } finally {
+      setDutySubmitting(null);
+    }
   };
 
   const handleCheckIn = async () => {
@@ -947,6 +1375,20 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
         {/* TAB 1: DASHBOARD */}
         {tab === 'dashboard' && (
           <div className="space-y-5 sm:space-y-6">
+            {/* Live Duty Timer & Working Hours Hero */}
+            <MechanicDutyCard
+              activeDuty={activeDuty}
+              pendingAction={pendingDutyAction}
+              clockOffsetMs={dutyClockOffsetMs}
+              isOnline={isOnline}
+              submitting={dutySubmitting}
+              syncingPending={syncingPendingDuty}
+              t={t}
+              onStartDuty={handleStartDuty}
+              onEndDuty={handleEndDuty}
+              onRetryPending={flushPendingDutyAction}
+            />
+
             {/* Quick Shift Bar */}
             <div className="bg-gradient-to-r from-[#102139] to-[#1d3557] rounded-3xl p-4 sm:p-6 text-white shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="min-w-0">
@@ -1013,6 +1455,14 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                 </div>
               ))}
             </div>
+
+            {/* Personal Live Duty History on Dashboard */}
+            <MechanicDutyHistory
+              records={dutyHistory}
+              summary={dutySummary}
+              clockOffsetMs={dutyClockOffsetMs}
+              t={t}
+            />
 
             {/* Approved Oil Change Queue Summary */}
             <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-3">
@@ -1530,6 +1980,13 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
         {/* TAB 3: ATTENDANCE & OVERTIME */}
         {tab === 'attendance' && (
           <div className="space-y-6">
+            <MechanicDutyHistory
+              records={dutyHistory}
+              summary={dutySummary}
+              clockOffsetMs={dutyClockOffsetMs}
+              t={t}
+            />
+
             <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>

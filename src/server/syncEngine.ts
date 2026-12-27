@@ -238,6 +238,14 @@ export const SYNC_ENTITY_CONFIG: SyncEntityConfig[] = [
     sheetEditableFields: ['Status'],
   },
   {
+    tableKey: 'Mechanic_Duty',
+    sheetTab: 'Mechanic_Duty',
+    idField: 'Duty_ID',
+    deletionPolicy: 'ARCHIVABLE',
+    protectedFields: ['Duty_ID', 'Mechanic_ID', 'Duty_Start_Timestamp'],
+    sheetEditableFields: ['Duty_Status'],
+  },
+  {
     tableKey: 'Mechanic_Jobs',
     sheetTab: 'Mechanic_Jobs',
     idField: 'JobID',

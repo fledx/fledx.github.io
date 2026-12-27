@@ -145,7 +145,7 @@ function handleGetOilMechanicDashboard_(payload) {
 function handleGetMechanicDashboard_(payload) {
   var ctx = requireMechanicSession_(payload);
   var ss = getSpreadsheet_();
-  var mechId = ctx.mechanic.MechanicID;
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
   var jobsSheet = ss.getSheetByName('Mechanic_Jobs');
 
   var jobs = jobsSheet ? jobsSheet.getDataRange().getValues() : [];
@@ -156,11 +156,15 @@ function handleGetMechanicDashboard_(payload) {
     }
   }
 
+  var activeDuty = findActiveMechanicDutyGas_(mechId);
+
   return jsonOk_('Dashboard loaded.', {
     totalJobs: myJobs.length,
     assigned: myJobs.filter(function(j) { return j.Status === 'ASSIGNED'; }).length,
     inProgress: myJobs.filter(function(j) { return j.Status === 'IN_PROGRESS'; }).length,
-    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length
+    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length,
+    activeDuty: activeDuty,
+    serverTimestampMs: Date.now()
   });
 }
 
@@ -329,6 +333,30 @@ function handleGetMechanicAttendance_(payload) {
   return jsonOk_('Attendance loaded.', logs);
 }
 
+function handleAdminGetMechanicDutyRecords_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var records = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      records.push(normalizeDutyRowGas_(rows[i]));
+    }
+  }
+  records.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var summary = summarizeMechanicDutyGas_(records);
+  return jsonOk_('Mechanic duty records loaded.', {
+    records: records,
+    summary: summary,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
+}
+
 function handleGetMechanicOvertime_(payload) {
   var ctx = requireMechanicSession_(payload);
   var ss = getSpreadsheet_();
@@ -353,6 +381,327 @@ function handleGetMechanicOvertime_(payload) {
     }
   }
   return jsonOk_('Overtime loaded.', logs);
+}
+
+function parseDutyTimestampMsGas_(val, fallbackDate, fallbackTime) {
+  if (typeof val === 'number' && isFinite(val) && val > 0) return val;
+  if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
+  var raw = String(val || '').trim();
+  if (raw) {
+    if (/^\d{10,13}$/.test(raw)) {
+      var n = Number(raw);
+      return raw.length === 10 ? n * 1000 : n;
+    }
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+      var p = Date.parse(raw);
+      if (!isNaN(p)) return p;
+    }
+    var dm = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dm) {
+      return Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]) - 4, Number(dm[5]), Number(dm[6] || 0));
+    }
+    var fb = Date.parse(raw);
+    if (!isNaN(fb)) return fb;
+  }
+  var fd = String(fallbackDate || '').trim();
+  var ft = String(fallbackTime || '').trim();
+  if (fd) {
+    var dMatch = fd.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    var tMatch = ft.match(/^(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dMatch) {
+      return Date.UTC(
+        Number(dMatch[1]),
+        Number(dMatch[2]) - 1,
+        Number(dMatch[3]),
+        Number(tMatch ? tMatch[1] : 0) - 4,
+        Number(tMatch ? tMatch[2] : 0),
+        Number(tMatch && tMatch[3] ? tMatch[3] : 0)
+      );
+    }
+  }
+  return 0;
+}
+
+function normalizeDutyRowGas_(r) {
+  return {
+    Duty_ID: String(r.Duty_ID || ''),
+    Mechanic_ID: String(r.Mechanic_ID || '').trim().toUpperCase(),
+    Mechanic_Name: String(r.Mechanic_Name || ''),
+    Duty_Start_Date: String(r.Duty_Start_Date || ''),
+    Duty_Start_Time: String(r.Duty_Start_Time || ''),
+    Duty_Start_Timestamp: String(r.Duty_Start_Timestamp || ''),
+    Duty_End_Date: String(r.Duty_End_Date || ''),
+    Duty_End_Time: String(r.Duty_End_Time || ''),
+    Duty_End_Timestamp: String(r.Duty_End_Timestamp || ''),
+    Total_Duty_Minutes: Number(r.Total_Duty_Minutes || 0) || 0,
+    Duty_Status: String(r.Duty_Status || '').trim().toUpperCase() === 'ON DUTY' ? 'ON DUTY' : 'OFF DUTY',
+    Created_At: String(r.Created_At || ''),
+    _rowIndex: r._rowIndex
+  };
+}
+
+function findActiveMechanicDutyGas_(mechId) {
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  if (!sheet) return null;
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+  var target = String(mechId || '').trim().toUpperCase();
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (String(row.Mechanic_ID || '').trim().toUpperCase() === target &&
+        String(row.Duty_Status || '').trim().toUpperCase() === 'ON DUTY') {
+      return normalizeDutyRowGas_(row);
+    }
+  }
+  return null;
+}
+
+function summarizeMechanicDutyGas_(records) {
+  var byMechMap = {};
+  var totalSessions = 0;
+  var activeNowCount = 0;
+  var totalCompletedMinutes = 0;
+  for (var i = 0; i < records.length; i++) {
+    var r = records[i];
+    var mechId = String(r.Mechanic_ID || '').trim().toUpperCase();
+    if (!mechId) continue;
+    totalSessions++;
+    var active = String(r.Duty_Status || '').toUpperCase() === 'ON DUTY';
+    var mins = Math.max(0, Number(r.Total_Duty_Minutes || 0) || 0);
+    if (active) activeNowCount++;
+    else totalCompletedMinutes += mins;
+
+    if (!byMechMap[mechId]) {
+      byMechMap[mechId] = {
+        mechanicId: mechId,
+        mechanicName: String(r.Mechanic_Name || mechId),
+        totalMinutes: 0,
+        totalHoursDecimal: 0,
+        totalHoursFormatted: '0h 00m',
+        completedSessions: 0,
+        activeSessions: 0,
+        isCurrentlyOnDuty: false,
+        activeSinceTimestamp: '',
+        lastDutyDate: ''
+      };
+    }
+    var item = byMechMap[mechId];
+    if (active) {
+      item.activeSessions++;
+      item.isCurrentlyOnDuty = true;
+      item.activeSinceTimestamp = r.Duty_Start_Timestamp || item.activeSinceTimestamp;
+    } else {
+      item.completedSessions++;
+      item.totalMinutes = Math.round((item.totalMinutes + mins) * 100) / 100;
+    }
+    if (r.Duty_Start_Date && (!item.lastDutyDate || r.Duty_Start_Date > item.lastDutyDate)) {
+      item.lastDutyDate = r.Duty_Start_Date;
+    }
+  }
+
+  var byMechanic = Object.keys(byMechMap).map(function (k) {
+    var it = byMechMap[k];
+    var totalSec = Math.round(it.totalMinutes * 60);
+    var hrs = Math.floor(totalSec / 3600);
+    var remMins = Math.floor((totalSec % 3600) / 60);
+    it.totalHoursDecimal = Math.round((it.totalMinutes / 60) * 100) / 100;
+    it.totalHoursFormatted = hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm';
+    return it;
+  });
+  byMechanic.sort(function (a, b) {
+    if (a.isCurrentlyOnDuty !== b.isCurrentlyOnDuty) return a.isCurrentlyOnDuty ? -1 : 1;
+    return b.totalMinutes - a.totalMinutes;
+  });
+  return {
+    totalSessions: totalSessions,
+    activeNowCount: activeNowCount,
+    totalCompletedMinutes: Math.round(totalCompletedMinutes * 100) / 100,
+    totalCompletedHoursDecimal: Math.round((totalCompletedMinutes / 60) * 100) / 100,
+    byMechanic: byMechanic
+  };
+}
+
+function handleMechanicStartDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedRaw = props.getProperty('DUTY_START_' + mechId + '_' + clientReqId);
+      if (cachedRaw) {
+        try {
+          var cachedObj = JSON.parse(cachedRaw);
+          var existingMatch = findRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, 'Duty_ID', cachedObj.Duty_ID);
+          return jsonOk_('Duty session already recorded.', {
+            duty: existingMatch ? normalizeDutyRowGas_(existingMatch) : cachedObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (active) {
+      return jsonErr_('You already have an active ON DUTY session. End your current duty before starting a new one.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = nowMs;
+    if (payload.OfflineStartTimestamp) {
+      var parsedOffline = parseDutyTimestampMsGas_(payload.OfflineStartTimestamp);
+      if (parsedOffline > 0 && parsedOffline <= nowMs + 120000 && parsedOffline >= nowMs - 7 * 24 * 3600 * 1000) {
+        startMs = Math.min(parsedOffline, nowMs);
+      }
+    }
+    var startDateObj = new Date(startMs);
+    var startDate = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var startTime = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var startIso = startDateObj.toISOString();
+    var dutyId = generateId_('DUTY');
+    var record = {
+      Duty_ID: dutyId,
+      Mechanic_ID: mechId,
+      Mechanic_Name: mechName,
+      Duty_Start_Date: startDate,
+      Duty_Start_Time: startTime,
+      Duty_Start_Timestamp: startIso,
+      Duty_End_Date: '',
+      Duty_End_Time: '',
+      Duty_End_Timestamp: '',
+      Total_Duty_Minutes: 0,
+      Duty_Status: 'ON DUTY',
+      Created_At: nowDubai_()
+    };
+
+    appendRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, record);
+    if (clientReqId) {
+      props.setProperty('DUTY_START_' + mechId + '_' + clientReqId, JSON.stringify(record));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_START', 'Started duty ' + dutyId + ' at ' + startDate + ' ' + startTime);
+    return jsonOk_('Duty started successfully.', {
+      duty: record,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleMechanicEndDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var reqDutyId = String(payload.Duty_ID || '').trim().toUpperCase();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedEndRaw = props.getProperty('DUTY_END_' + mechId + '_' + clientReqId);
+      if (cachedEndRaw) {
+        try {
+          var cachedEndObj = JSON.parse(cachedEndRaw);
+          return jsonOk_('Duty end already saved.', {
+            duty: cachedEndObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (!active || (reqDutyId && String(active.Duty_ID || '').toUpperCase() !== reqDutyId)) {
+      return jsonErr_('Cannot end duty: no active ON DUTY session found.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = parseDutyTimestampMsGas_(active.Duty_Start_Timestamp, active.Duty_Start_Date, active.Duty_Start_Time) || nowMs;
+    var endMs = nowMs;
+    if (payload.OfflineEndTimestamp) {
+      var parsedEnd = parseDutyTimestampMsGas_(payload.OfflineEndTimestamp);
+      if (parsedEnd >= startMs && parsedEnd <= nowMs + 120000) {
+        endMs = Math.min(parsedEnd, nowMs);
+      }
+    }
+    var effectiveEndMs = Math.max(startMs, endMs);
+    var endDateObj = new Date(effectiveEndMs);
+    var endDate = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var endTime = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var endIso = endDateObj.toISOString();
+    var totalMinutes = effectiveEndMs > startMs ? Math.round(((effectiveEndMs - startMs) / 60000) * 100) / 100 : 0;
+
+    updateRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, active._rowIndex, {
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY'
+    });
+
+    var updated = {
+      Duty_ID: active.Duty_ID,
+      Mechanic_ID: active.Mechanic_ID,
+      Mechanic_Name: active.Mechanic_Name,
+      Duty_Start_Date: active.Duty_Start_Date,
+      Duty_Start_Time: active.Duty_Start_Time,
+      Duty_Start_Timestamp: active.Duty_Start_Timestamp,
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY',
+      Created_At: active.Created_At
+    };
+
+    if (clientReqId) {
+      props.setProperty('DUTY_END_' + mechId + '_' + clientReqId, JSON.stringify(updated));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_END', 'Ended duty ' + active.Duty_ID + ' (' + totalMinutes + ' mins)');
+    return jsonOk_('Duty ended and saved successfully.', {
+      duty: updated,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleGetMechanicDutyState_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var myRecords = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      if (String(r.Mechanic_ID || '').trim().toUpperCase() === mechId) {
+        myRecords.push(normalizeDutyRowGas_(r));
+      }
+    }
+  }
+  myRecords.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var activeDuty = null;
+  for (var j = 0; j < myRecords.length; j++) {
+    if (myRecords[j].Duty_Status === 'ON DUTY') {
+      activeDuty = myRecords[j];
+      break;
+    }
+  }
+  var summary = summarizeMechanicDutyGas_(myRecords);
+  return jsonOk_('Mechanic duty records loaded.', {
+    activeDuty: activeDuty,
+    history: myRecords,
+    summary: summary.byMechanic[0] || null,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
 }
 
 function handleAdminGetAllMechanics_(payload) {

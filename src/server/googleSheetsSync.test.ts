@@ -28,6 +28,7 @@ function createEmptyDb(): FledxDatabase {
     Mechanics: [],
     Mechanic_Assignments: [],
     Mechanic_Attendance: [],
+    Mechanic_Duty: [],
     Mechanic_Jobs: [],
     Mechanic_Overtime: [],
     Oil_Change_Parts: [],
@@ -68,6 +69,13 @@ test('SHEET_HEADERS includes all 19 Emergency_Alerts columns and Apps Script mat
     'UpdatedCount', 'SkippedCount', 'FailedCount', 'ImportedBy', 'CreatedAt',
   ]);
   assert.equal(SHEET_HEADERS.Bulk_Import_History.length, 11);
+
+  assert.deepEqual(SHEET_HEADERS.Mechanic_Duty, [
+    'Duty_ID', 'Mechanic_ID', 'Mechanic_Name', 'Duty_Start_Date', 'Duty_Start_Time',
+    'Duty_Start_Timestamp', 'Duty_End_Date', 'Duty_End_Time', 'Duty_End_Timestamp',
+    'Total_Duty_Minutes', 'Duty_Status', 'Created_At',
+  ]);
+  assert.equal(SHEET_HEADERS.Mechanic_Duty.length, 12);
 });
 
 test('buildSheetSnapshotPayload serializes Emergency_Alerts location fields and maps Bulk_Import_History ModuleName/UploadedBy', () => {

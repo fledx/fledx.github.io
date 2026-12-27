@@ -267,7 +267,168 @@ function handleAdminLogin_(payload) {
       AdminID: admin.AdminID,
       AdminName: admin.AdminName,
       AdminEmail: admin.AdminEmail,
-      Role: admin.Role
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
+    }
+  });
+}
+
+function verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken) {
+  var oauthTok = String(idToken || '').trim();
+  var fbTok = String(firebaseIdToken || '').trim();
+  var expectedSenderPrefix = '524978838755-';
+  var expectedClientId = String(
+    PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID') || ''
+  ).trim();
+
+  if (oauthTok && oauthTok.split('.').length === 3) {
+    try {
+      var res = UrlFetchApp.fetch(
+        'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(oauthTok),
+        { muteHttpExceptions: true }
+      );
+      if (res.getResponseCode() === 200) {
+        var data = JSON.parse(res.getContentText() || '{}');
+        var iss = String(data.iss || '');
+        var expSec = Number(data.exp || 0);
+        var email = String(data.email || '').trim().toLowerCase();
+        var emailVerified = String(data.email_verified || '').toLowerCase() === 'true';
+        var aud = String(data.aud || '').trim();
+        var audOk = expectedClientId
+          ? aud === expectedClientId
+          : (!aud || aud.indexOf(expectedSenderPrefix) === 0);
+        if (
+          (iss === 'https://accounts.google.com' || iss === 'accounts.google.com') &&
+          expSec * 1000 > Date.now() &&
+          email &&
+          emailVerified &&
+          audOk
+        ) {
+          return {
+            ok: true,
+            email: email,
+            name: String(data.name || email.split('@')[0]),
+            uid: String(data.sub || '')
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  var fbApiKey = String(
+    PropertiesService.getScriptProperties().getProperty('FIREBASE_WEB_API_KEY') || ''
+  ).trim();
+  if (fbTok && fbApiKey) {
+    try {
+      var fbRes = UrlFetchApp.fetch(
+        'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(fbApiKey),
+        {
+          method: 'post',
+          contentType: 'application/json',
+          payload: JSON.stringify({ idToken: fbTok }),
+          muteHttpExceptions: true
+        }
+      );
+      if (fbRes.getResponseCode() === 200) {
+        var fbData = JSON.parse(fbRes.getContentText() || '{}');
+        var user = fbData.users && fbData.users[0];
+        if (user && !user.disabled && user.emailVerified && user.email) {
+          return {
+            ok: true,
+            email: String(user.email).trim().toLowerCase(),
+            name: String(user.displayName || String(user.email).split('@')[0]),
+            uid: String(user.localId || '')
+          };
+        }
+      }
+    } catch (e2) {}
+  }
+
+  return {
+    ok: false,
+    error: 'Google authentication token could not be verified. Please sign in with Google again.'
+  };
+}
+
+function handleAdminGoogleSignIn_(payload) {
+  var idToken = String((payload && payload.idToken) || '').trim();
+  var firebaseIdToken = String((payload && payload.firebaseIdToken) || '').trim();
+  var deviceInfo = String((payload && payload.DeviceInfo) || 'Admin Web Browser').trim();
+
+  var verified = verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken);
+  if (!verified.ok || !verified.email) {
+    return jsonErr_(verified.error || 'Google authentication failed.');
+  }
+
+  var email = verified.email;
+  var rows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
+  var admin = null;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+    if (String(row.AdminEmail || '').trim().toLowerCase() === email) {
+      admin = row;
+      break;
+    }
+  }
+
+  if (!admin) {
+    recordAdminLoginHistory_(
+      { AdminID: '', AdminName: verified.name || email, AdminEmail: email },
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Gmail not registered in Admin_Users'
+    );
+    return jsonErr_(
+      'Gmail account "' + email + '" is not authorized in FLEDX Admin_Users. Ask Super Admin to add and approve your account.'
+    );
+  }
+
+  var accStatus = String(admin.Account_Status || '').trim().toUpperCase();
+  var isActive = String(admin.IsActive || '').trim().toUpperCase();
+  if ((accStatus && accStatus !== 'APPROVED' && accStatus !== 'ACTIVE') || isActive !== 'TRUE') {
+    recordAdminLoginHistory_(
+      admin,
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Account status is ' + (accStatus || 'INACTIVE')
+    );
+    return jsonErr_(
+      'Your Admin account is currently ' + (accStatus || 'inactive').toLowerCase() + '. Contact Super Admin.'
+    );
+  }
+
+  var now = nowDubai_();
+  try {
+    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, admin._rowIndex, {
+      Last_Login: now,
+      Last_Activity: now,
+      Google_UID: verified.uid || admin.Google_UID || '',
+      Updated_At: now
+    });
+  } catch (updErr) {}
+
+  var session = createSession_('ADMIN', admin.AdminID, {
+    role: admin.Role,
+    email: admin.AdminEmail,
+    adminName: admin.AdminName,
+    deviceInfo: deviceInfo
+  });
+  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', 'GOOGLE_OAUTH', deviceInfo, 'Session ' + session.sessionId + ' created');
+  logActivity_('ADMIN', admin.AdminID, 'LOGIN_GOOGLE', 'Signed in with verified Gmail ' + email);
+
+  return jsonOk_('Signed in as ' + admin.AdminName + ' (' + email + ').', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    sessionId: session.sessionId,
+    admin: {
+      AdminID: admin.AdminID,
+      AdminName: admin.AdminName,
+      AdminEmail: admin.AdminEmail,
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
     }
   });
 }

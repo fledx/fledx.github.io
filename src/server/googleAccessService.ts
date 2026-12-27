@@ -1,3 +1,4 @@
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   CENTRAL_DRIVE_ROOT_NAME,
   CENTRAL_DRIVE_SUBFOLDERS,
@@ -16,14 +17,110 @@ export interface VerifiedGoogleIdentity {
   aud: string;
 }
 
-export async function verifyGoogleIdTokenServer(idToken: string): Promise<{ ok: boolean; identity?: VerifiedGoogleIdentity; error?: string }> {
-  const token = String(idToken || '').trim();
-  if (!token) {
-    return { ok: false, error: 'Missing Google ID token.' };
+function decodeJwtClaimsUnsafe(token: string): Record<string, any> | null {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return null;
+    const payload = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const parsed = JSON.parse(payload);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFirebaseIdTokenServer(
+  firebaseIdToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ ok: boolean; identity?: VerifiedGoogleIdentity; error?: string }> {
+  const token = String(firebaseIdToken || '').trim();
+  const projectId = String(firebaseConfig.projectId || '').trim();
+  const apiKey = String(firebaseConfig.apiKey || '').trim();
+  if (!token || !projectId || !apiKey) {
+    return { ok: false, error: 'Missing Firebase ID token or Firebase project configuration.' };
+  }
+
+  const claims = decodeJwtClaimsUnsafe(token);
+  const expectedIssuer = `https://securetoken.google.com/${projectId}`;
+  if (claims) {
+    if (String(claims.iss || '') !== expectedIssuer || String(claims.aud || '') !== projectId) {
+      return { ok: false, error: 'Firebase token does not belong to this FLEDX project.' };
+    }
+    const expSec = Number(claims.exp || 0);
+    if (expSec && expSec * 1000 <= Date.now()) {
+      return { ok: false, error: 'Firebase sign-in token has expired. Please sign in again.' };
+    }
   }
 
   try {
-    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`);
+    const res = await fetchFn(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, error: 'Firebase rejected the authentication token. Please sign in again.' };
+    }
+    const data = (await res.json()) as Record<string, any>;
+    const user = Array.isArray(data.users) ? data.users[0] : null;
+    if (!user || user.disabled) {
+      return { ok: false, error: 'Google account is disabled or unavailable.' };
+    }
+    const email = normalizeGmail(user.email);
+    const emailVerified = Boolean(user.emailVerified);
+    if (!email || !emailVerified) {
+      return { ok: false, error: 'A verified Google Gmail account is required.' };
+    }
+    return {
+      ok: true,
+      identity: {
+        email,
+        emailVerified,
+        name: String(user.displayName || email.split('@')[0]),
+        picture: String(user.photoUrl || ''),
+        uid: String(user.localId || ''),
+        aud: projectId,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Firebase token verification service.',
+    };
+  }
+}
+
+export async function verifyGoogleIdTokenServer(
+  idToken: string,
+  firebaseIdToken = '',
+  fetchFn: typeof fetch = fetch
+): Promise<{ ok: boolean; identity?: VerifiedGoogleIdentity; error?: string }> {
+  const oauthOrPrimaryToken = String(idToken || '').trim();
+  const fbToken = String(firebaseIdToken || '').trim();
+  if (!oauthOrPrimaryToken && !fbToken) {
+    return { ok: false, error: 'Missing Google ID token.' };
+  }
+
+  const projectId = String(firebaseConfig.projectId || '').trim();
+  const primaryClaims = oauthOrPrimaryToken ? decodeJwtClaimsUnsafe(oauthOrPrimaryToken) : null;
+  const primaryIsFirebaseJwt = Boolean(
+    primaryClaims && String(primaryClaims.iss || '') === `https://securetoken.google.com/${projectId}`
+  );
+
+  // If primary token is a Firebase ID token or fbToken is supplied, verify via Firebase accounts:lookup
+  const candidateFbToken = fbToken || (primaryIsFirebaseJwt ? oauthOrPrimaryToken : '');
+  if (candidateFbToken) {
+    const fbRes = await verifyFirebaseIdTokenServer(candidateFbToken, fetchFn);
+    if (fbRes.ok || primaryIsFirebaseJwt || !oauthOrPrimaryToken) {
+      return fbRes;
+    }
+  }
+
+  try {
+    const res = await fetchFn(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(oauthOrPrimaryToken)}`);
     if (!res.ok) {
       return { ok: false, error: 'Google rejected the authentication token. Please sign in again.' };
     }
@@ -42,9 +139,19 @@ export async function verifyGoogleIdTokenServer(idToken: string): Promise<{ ok: 
       return { ok: false, error: 'A verified Google Gmail account is required.' };
     }
     const expectedClientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+    const projectSenderPrefix = String(firebaseConfig.messagingSenderId || '').trim();
     const aud = String(data.aud || '').trim();
     if (expectedClientId && aud !== expectedClientId) {
       return { ok: false, error: 'Google token audience does not match this FLEDX application.' };
+    }
+    if (
+      !expectedClientId &&
+      projectSenderPrefix &&
+      aud &&
+      aud !== String(firebaseConfig.oAuthClientId || '').trim() &&
+      !aud.startsWith(`${projectSenderPrefix}-`)
+    ) {
+      return { ok: false, error: 'Google token audience does not belong to this FLEDX Firebase project.' };
     }
     return {
       ok: true,

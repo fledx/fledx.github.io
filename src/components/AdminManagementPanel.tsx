@@ -130,7 +130,10 @@ export const AdminManagementPanel: React.FC<AdminManagementPanelProps> = ({
   const connectGoogle = async () => {
     setConnectingGoogle(true);
     try {
-      const res = await googleSignInForAdmin();
+      const res = await googleSignInForAdmin({
+        includeWorkspaceScopes: true,
+        requireWorkspaceAccessToken: true,
+      });
       setGoogleEmail(res.user.email || '');
       notify(true, `Connected Google account ${res.user.email || ''} for Drive & Sheets sharing.`);
     } catch (err) {
@@ -150,7 +153,10 @@ export const AdminManagementPanel: React.FC<AdminManagementPanelProps> = ({
     if (!gToken) {
       try {
         setConnectingGoogle(true);
-        const signed = await googleSignInForAdmin();
+        const signed = await googleSignInForAdmin({
+          includeWorkspaceScopes: true,
+          requireWorkspaceAccessToken: true,
+        });
         gToken = signed.accessToken;
         setGoogleEmail(signed.user.email || '');
       } catch (err) {
