@@ -100,6 +100,14 @@ import { downloadCsvRows, downloadExcelWorkbook } from '../utils/excelExport.ts'
 import { findConversationByRiderId, normalizeRiderId } from '../utils/chatHelpers.ts';
 import { formatCanonicalBikeBrand, getPartBikeBrand, normalizeBikeBrandKey } from '../utils/bikeBrandParts.ts';
 import { isRiderProfileLocked } from '../utils/profileLock.ts';
+import {
+  BOX_BRANDING_OPTIONS,
+  HELMET_BRANDING_OPTIONS,
+  SIM_COMPANY_OPTIONS,
+  buildRiderEquipmentFormState,
+  formatRiderBrandingLabel,
+  normalizeAndValidateRiderEquipment,
+} from '../utils/riderBranding.ts';
 import { isStaticOrExternalGasBackend, withBasePath } from '../utils/appRouting.ts';
 
 type AdminTab =
@@ -613,6 +621,26 @@ export default function AdminPanel() {
   const [riderLocationFilter, setRiderLocationFilter] = useState('ALL');
   const [selectedRiderDetail, setSelectedRiderDetail] = useState<Record<string, unknown> | null>(null);
   const [editingRiderForm, setEditingRiderForm] = useState<Record<string, string> | null>(null);
+  const [showAddRider, setShowAddRider] = useState(false);
+  const [addingRider, setAddingRider] = useState(false);
+  const [newRiderForm, setNewRiderForm] = useState({
+    RiderID: '',
+    FullName: '',
+    Mobile: '',
+    Email: '',
+    Project: '',
+    BikeBrand: '',
+    BikeOwner: '',
+    WorkLocation: '',
+    Helmet_Branding: '',
+    Helmet_Branding_Other: '',
+    Box_Branding: '',
+    Box_Branding_Other: '',
+    SIM_Company: '',
+    SIM_Company_Other: '',
+    PIN: '1234',
+    Status: 'APPROVED',
+  });
 
   const [bikeSearch, setBikeSearch] = useState('');
   const [bikeStatusFilter, setBikeStatusFilter] = useState('ALL');
@@ -2554,17 +2582,322 @@ export default function AdminPanel() {
                   <span>CSV</span>
                 </button>
                 {!isReadOnly && (
-                  <button
-                    type="button"
-                    onClick={() => setBulkImportModule({ name: 'Riders', label: 'Riders' })}
-                    className="px-4 h-10 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-2 hover:bg-slate-50 shadow-xs"
-                  >
-                    <Upload className="w-4 h-4 text-[#16C5AC]" />
-                    <span>Bulk Import Excel / CSV</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setBulkImportModule({ name: 'Riders', label: 'Riders' })}
+                      className="px-4 h-10 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-2 hover:bg-slate-50 shadow-xs"
+                    >
+                      <Upload className="w-4 h-4 text-[#16C5AC]" />
+                      <span>Bulk Import Excel / CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddRider(!showAddRider)}
+                      className="px-4 h-10 rounded-xl bg-[#102139] text-white text-xs font-bold flex items-center gap-1.5 hover:bg-[#193256] shadow-xs"
+                    >
+                      <Plus className="w-4 h-4 text-[#16C5AC]" />
+                      <span>{showAddRider ? 'Close Add Rider' : 'Add Rider'}</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
+            {showAddRider && !isReadOnly && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const equipCheck = normalizeAndValidateRiderEquipment(newRiderForm, null);
+                  if (!equipCheck.ok) {
+                    notify(false, equipCheck.error || 'Please check Branding & SIM fields.');
+                    return;
+                  }
+                  setAddingRider(true);
+                  try {
+                    const res = await callFledxApi<Record<string, unknown>>(
+                      'adminAddRider',
+                      { ...newRiderForm, ...equipCheck.fields },
+                      'admin'
+                    );
+                    notify(res.success, res.message);
+                    if (res.success) {
+                      setShowAddRider(false);
+                      setNewRiderForm({
+                        RiderID: '',
+                        FullName: '',
+                        Mobile: '',
+                        Email: '',
+                        Project: '',
+                        BikeBrand: '',
+                        BikeOwner: '',
+                        WorkLocation: '',
+                        Helmet_Branding: '',
+                        Helmet_Branding_Other: '',
+                        Box_Branding: '',
+                        Box_Branding_Other: '',
+                        SIM_Company: '',
+                        SIM_Company_Other: '',
+                        PIN: '1234',
+                        Status: 'APPROVED',
+                      });
+                      if (res.data) setSelectedRiderDetail(res.data);
+                      await loadAllAdminData();
+                    }
+                  } finally {
+                    setAddingRider(false);
+                  }
+                }}
+                className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4"
+              >
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <div>
+                    <h2 className="font-display font-bold text-base text-[#102139]">Add New Rider</h2>
+                    <p className="text-xs text-slate-500">Creates the rider directly in Google Sheets and syncs with the Rider App.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddRider(false)}
+                    className="p-1.5 text-slate-400 hover:text-[#102139]"
+                    aria-label="Close Add Rider"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Rider ID *</label>
+                    <input
+                      required
+                      placeholder="e.g. FLD-1099"
+                      value={newRiderForm.RiderID}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, RiderID: e.target.value.toUpperCase() })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Full Name *</label>
+                    <input
+                      required
+                      placeholder="e.g. Tariq Mahmood"
+                      value={newRiderForm.FullName}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, FullName: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Mobile Number *</label>
+                    <input
+                      required
+                      placeholder="+97150..."
+                      value={newRiderForm.Mobile}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, Mobile: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Email (Optional)</label>
+                    <input
+                      type="email"
+                      placeholder="rider@fledx.ae"
+                      value={newRiderForm.Email}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, Email: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Project</label>
+                    <select
+                      value={newRiderForm.Project}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, Project: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="">Select Project</option>
+                      {dropdowns.projects.map((p) => (
+                        <option key={p} value={p}>{p}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Work Location</label>
+                    <select
+                      value={newRiderForm.WorkLocation}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, WorkLocation: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="">Select Work Location</option>
+                      {dropdowns.workLocations.map((l) => (
+                        <option key={l} value={l}>{l}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Bike Brand</label>
+                    <select
+                      value={newRiderForm.BikeBrand}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, BikeBrand: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="">Select Bike Brand</option>
+                      {dropdowns.bikeBrands.map((b) => (
+                        <option key={b} value={b}>{b}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[#102139] mb-1">Bike Owner</label>
+                    <select
+                      value={newRiderForm.BikeOwner}
+                      onChange={(e) => setNewRiderForm({ ...newRiderForm, BikeOwner: e.target.value })}
+                      className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                    >
+                      <option value="">Select Bike Owner</option>
+                      {dropdowns.bikeOwners.map((o) => (
+                        <option key={o} value={o}>{o}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block font-semibold text-[#102139] mb-1">Login PIN *</label>
+                      <input
+                        required
+                        minLength={4}
+                        placeholder="1234"
+                        value={newRiderForm.PIN}
+                        onChange={(e) => setNewRiderForm({ ...newRiderForm, PIN: e.target.value })}
+                        className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#102139] mb-1">Status</label>
+                      <select
+                        value={newRiderForm.Status}
+                        onChange={(e) => setNewRiderForm({ ...newRiderForm, Status: e.target.value })}
+                        className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                      >
+                        <option value="APPROVED">APPROVED</option>
+                        <option value="PENDING">PENDING</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="text-xs font-bold uppercase tracking-wider text-[#102139]">
+                    Branding &amp; SIM Information
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-[#102139] mb-1">Helmet Branding</label>
+                      <select
+                        value={newRiderForm.Helmet_Branding}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setNewRiderForm({
+                            ...newRiderForm,
+                            Helmet_Branding: nextVal,
+                            Helmet_Branding_Other: nextVal === 'OTHER' ? newRiderForm.Helmet_Branding_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                      >
+                        <option value="">Select Helmet Branding</option>
+                        {HELMET_BRANDING_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {newRiderForm.Helmet_Branding === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom Helmet Branding"
+                          value={newRiderForm.Helmet_Branding_Other}
+                          onChange={(e) => setNewRiderForm({ ...newRiderForm, Helmet_Branding_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-lg border border-[#16C5AC] bg-white text-sm"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#102139] mb-1">Delivery Box Branding</label>
+                      <select
+                        value={newRiderForm.Box_Branding}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setNewRiderForm({
+                            ...newRiderForm,
+                            Box_Branding: nextVal,
+                            Box_Branding_Other: nextVal === 'OTHER' ? newRiderForm.Box_Branding_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                      >
+                        <option value="">Select Delivery Box Branding</option>
+                        {BOX_BRANDING_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {newRiderForm.Box_Branding === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom Delivery Box Branding"
+                          value={newRiderForm.Box_Branding_Other}
+                          onChange={(e) => setNewRiderForm({ ...newRiderForm, Box_Branding_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-lg border border-[#16C5AC] bg-white text-sm"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#102139] mb-1">SIM Company / Type</label>
+                      <select
+                        value={newRiderForm.SIM_Company}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setNewRiderForm({
+                            ...newRiderForm,
+                            SIM_Company: nextVal,
+                            SIM_Company_Other: nextVal === 'OTHER' ? newRiderForm.SIM_Company_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm"
+                      >
+                        <option value="">Select SIM Company / Type</option>
+                        {SIM_COMPANY_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {newRiderForm.SIM_Company === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom SIM Company / Type"
+                          value={newRiderForm.SIM_Company_Other}
+                          onChange={(e) => setNewRiderForm({ ...newRiderForm, SIM_Company_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-lg border border-[#16C5AC] bg-white text-sm"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddRider(false)}
+                    className="px-4 h-10 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={addingRider}
+                    className="px-5 h-10 rounded-lg bg-[#16C5AC] text-[#102139] text-xs font-bold hover:bg-[#13b099] disabled:opacity-50"
+                  >
+                    {addingRider ? 'Saving Rider...' : 'Save New Rider'}
+                  </button>
+                </div>
+              </form>
+            )}
             {riders.filter((x) => String(x.Status || '').toUpperCase() === 'PENDING').length > 0 && (
               <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 text-amber-900 font-semibold">
@@ -2685,6 +3018,7 @@ export default function AdminPanel() {
                     <th className="py-3 px-4">Mobile</th>
                     <th className="py-3 px-4">Project</th>
                     <th className="py-3 px-4">Location</th>
+                    <th className="py-3 px-4">Branding / SIM</th>
                     <th className="py-3 px-4">Registered</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Actions</th>
@@ -2708,6 +3042,26 @@ export default function AdminPanel() {
                       <td className="py-3 px-4 font-mono-num text-xs">{String(r.Mobile)}</td>
                       <td className="py-3 px-4">{String(r.Project)}</td>
                       <td className="py-3 px-4">{String(r.WorkLocation)}</td>
+                      <td className="py-3 px-4 text-[11px] text-slate-600 leading-snug">
+                        <div>
+                          <span className="text-slate-400">H:</span>{' '}
+                          <span className="font-semibold text-[#102139]">
+                            {formatRiderBrandingLabel(r.Helmet_Branding, r.Helmet_Branding_Other, '—')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">B:</span>{' '}
+                          <span className="font-semibold text-[#102139]">
+                            {formatRiderBrandingLabel(r.Box_Branding, r.Box_Branding_Other, '—')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">SIM:</span>{' '}
+                          <span className="font-semibold text-[#102139]">
+                            {formatRiderBrandingLabel(r.SIM_Company, r.SIM_Company_Other, '—')}
+                          </span>
+                        </div>
+                      </td>
                       <td className="py-3 px-4 font-mono-num text-xs text-slate-500">
                         {String(r.RegistrationDate || r.CreatedAt || '-').slice(0, 16)}
                       </td>
@@ -3085,6 +3439,7 @@ export default function AdminPanel() {
                                     BikeBrand: String(selectedRiderDetail.BikeBrand || ''),
                                     BikeOwner: String(selectedRiderDetail.BikeOwner || ''),
                                     WorkLocation: String(selectedRiderDetail.WorkLocation || ''),
+                                    ...buildRiderEquipmentFormState(selectedRiderDetail),
                                   }
                             )
                           }
@@ -3120,9 +3475,14 @@ export default function AdminPanel() {
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
+                        const equipCheck = normalizeAndValidateRiderEquipment(editingRiderForm, selectedRiderDetail);
+                        if (!equipCheck.ok) {
+                          notify(false, equipCheck.error || 'Please check Branding & SIM fields.');
+                          return;
+                        }
                         const res = await callFledxApi<Record<string, unknown>>(
                           'adminUpdateRider',
-                          { RiderID: rid, ...editingRiderForm },
+                          { RiderID: rid, ...editingRiderForm, ...equipCheck.fields },
                           'admin'
                         );
                         notify(res.success, res.message);
@@ -3132,51 +3492,237 @@ export default function AdminPanel() {
                           loadAllAdminData();
                         }
                       }}
-                      className="p-4 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 md:grid-cols-3 gap-3"
+                      className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3"
                     >
-                      <input
-                        placeholder="Full Name"
-                        value={editingRiderForm.FullName}
-                        onChange={(e) => setEditingRiderForm({ ...editingRiderForm, FullName: e.target.value })}
-                        className="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
-                      />
-                      <input
-                        placeholder="Mobile"
-                        value={editingRiderForm.Mobile}
-                        onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Mobile: e.target.value })}
-                        className="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
-                      />
-                      <input
-                        placeholder="Email"
-                        value={editingRiderForm.Email}
-                        onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Email: e.target.value })}
-                        className="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
-                      />
-                      <select
-                        value={editingRiderForm.Project}
-                        onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Project: e.target.value })}
-                        className="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
-                      >
-                        <option value="">Select Project</option>
-                        {dropdowns.projects.map((p) => (
-                          <option key={p} value={p}>{p}</option>
-                        ))}
-                      </select>
-                      <select
-                        value={editingRiderForm.WorkLocation}
-                        onChange={(e) => setEditingRiderForm({ ...editingRiderForm, WorkLocation: e.target.value })}
-                        className="h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
-                      >
-                        <option value="">Select Location</option>
-                        {dropdowns.workLocations.map((l) => (
-                          <option key={l} value={l}>{l}</option>
-                        ))}
-                      </select>
-                      <button type="submit" className="h-9 rounded-lg bg-[#16C5AC] text-[#102139] font-bold text-xs">
-                        Save Rider Updates
-                      </button>
+                      <div className="text-xs font-bold uppercase tracking-wider text-[#102139]">Edit Rider Information</div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Full Name</label>
+                          <input
+                            placeholder="Full Name"
+                            value={editingRiderForm.FullName}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, FullName: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Mobile</label>
+                          <input
+                            placeholder="Mobile"
+                            value={editingRiderForm.Mobile}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Mobile: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Email</label>
+                          <input
+                            placeholder="Email"
+                            value={editingRiderForm.Email}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Email: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Project</label>
+                          <select
+                            value={editingRiderForm.Project}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, Project: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Project</option>
+                            {dropdowns.projects.map((p) => (
+                              <option key={p} value={p}>{p}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Work Location</label>
+                          <select
+                            value={editingRiderForm.WorkLocation}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, WorkLocation: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Location</option>
+                            {dropdowns.workLocations.map((l) => (
+                              <option key={l} value={l}>{l}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Bike Brand</label>
+                          <select
+                            value={editingRiderForm.BikeBrand}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, BikeBrand: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Bike Brand</option>
+                            {dropdowns.bikeBrands.map((b) => (
+                              <option key={b} value={b}>{b}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Bike Owner</label>
+                          <select
+                            value={editingRiderForm.BikeOwner}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, BikeOwner: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Bike Owner</option>
+                            {dropdowns.bikeOwners.map((o) => (
+                              <option key={o} value={o}>{o}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Helmet Branding</label>
+                          <select
+                            value={editingRiderForm.Helmet_Branding || ''}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setEditingRiderForm({
+                                ...editingRiderForm,
+                                Helmet_Branding: nextVal,
+                                Helmet_Branding_Other: nextVal === 'OTHER' ? (editingRiderForm.Helmet_Branding_Other || '') : '',
+                              });
+                            }}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Helmet Branding</option>
+                            {HELMET_BRANDING_OPTIONS.map((o) => (
+                              <option key={o} value={o}>{o}</option>
+                            ))}
+                          </select>
+                          {editingRiderForm.Helmet_Branding === 'OTHER' && (
+                            <input
+                              type="text"
+                              required
+                              placeholder="Enter custom Helmet Branding"
+                              value={editingRiderForm.Helmet_Branding_Other || ''}
+                              onChange={(e) =>
+                                setEditingRiderForm({ ...editingRiderForm, Helmet_Branding_Other: e.target.value })
+                              }
+                              className="mt-1.5 w-full h-9 px-3 rounded-lg border border-[#16C5AC] bg-white text-xs"
+                            />
+                          )}
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Delivery Box Branding</label>
+                          <select
+                            value={editingRiderForm.Box_Branding || ''}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setEditingRiderForm({
+                                ...editingRiderForm,
+                                Box_Branding: nextVal,
+                                Box_Branding_Other: nextVal === 'OTHER' ? (editingRiderForm.Box_Branding_Other || '') : '',
+                              });
+                            }}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select Delivery Box Branding</option>
+                            {BOX_BRANDING_OPTIONS.map((o) => (
+                              <option key={o} value={o}>{o}</option>
+                            ))}
+                          </select>
+                          {editingRiderForm.Box_Branding === 'OTHER' && (
+                            <input
+                              type="text"
+                              required
+                              placeholder="Enter custom Delivery Box Branding"
+                              value={editingRiderForm.Box_Branding_Other || ''}
+                              onChange={(e) =>
+                                setEditingRiderForm({ ...editingRiderForm, Box_Branding_Other: e.target.value })
+                              }
+                              className="mt-1.5 w-full h-9 px-3 rounded-lg border border-[#16C5AC] bg-white text-xs"
+                            />
+                          )}
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">SIM Company / Type</label>
+                          <select
+                            value={editingRiderForm.SIM_Company || ''}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setEditingRiderForm({
+                                ...editingRiderForm,
+                                SIM_Company: nextVal,
+                                SIM_Company_Other: nextVal === 'OTHER' ? (editingRiderForm.SIM_Company_Other || '') : '',
+                              });
+                            }}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          >
+                            <option value="">Select SIM Company / Type</option>
+                            {SIM_COMPANY_OPTIONS.map((o) => (
+                              <option key={o} value={o}>{o}</option>
+                            ))}
+                          </select>
+                          {editingRiderForm.SIM_Company === 'OTHER' && (
+                            <input
+                              type="text"
+                              required
+                              placeholder="Enter custom SIM Company / Type"
+                              value={editingRiderForm.SIM_Company_Other || ''}
+                              onChange={(e) =>
+                                setEditingRiderForm({ ...editingRiderForm, SIM_Company_Other: e.target.value })
+                              }
+                              className="mt-1.5 w-full h-9 px-3 rounded-lg border border-[#16C5AC] bg-white text-xs"
+                            />
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex justify-end">
+                        <button type="submit" className="px-5 h-9 rounded-lg bg-[#16C5AC] text-[#102139] font-bold text-xs">
+                          Save Rider Updates
+                        </button>
+                      </div>
                     </form>
                   )}
+
+                  {/* Branding & SIM Information Card */}
+                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                    <div className="font-display font-bold text-sm text-[#102139]">
+                      Branding &amp; SIM Information
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
+                      <div>
+                        <span className="text-slate-500 block">Helmet Branding</span>
+                        <b className="text-[#102139]">
+                          {formatRiderBrandingLabel(
+                            selectedRiderDetail.Helmet_Branding,
+                            selectedRiderDetail.Helmet_Branding_Other
+                          )}
+                        </b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Delivery Box Branding</span>
+                        <b className="text-[#102139]">
+                          {formatRiderBrandingLabel(
+                            selectedRiderDetail.Box_Branding,
+                            selectedRiderDetail.Box_Branding_Other
+                          )}
+                        </b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">SIM Company / Type</span>
+                        <b className="text-[#102139]">
+                          {formatRiderBrandingLabel(
+                            selectedRiderDetail.SIM_Company,
+                            selectedRiderDetail.SIM_Company_Other
+                          )}
+                        </b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Bike Brand</span>
+                        <b className="text-[#102139]">{String(selectedRiderDetail.BikeBrand || 'Not Set')}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Bike Owner</span>
+                        <b className="text-[#102139]">{String(selectedRiderDetail.BikeOwner || 'Not Set')}</b>
+                      </div>
+                    </div>
+                  </div>
 
                   {/* Assigned Bike + Profile Info */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">

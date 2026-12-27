@@ -44,6 +44,14 @@ import { getCurrentGpsLocation, type LocationData } from '../utils/location.ts';
 import { doesPartMatchBikeBrand, getPartBikeBrand } from '../utils/bikeBrandParts.ts';
 import { isRiderProfileLocked } from '../utils/profileLock.ts';
 import {
+  BOX_BRANDING_OPTIONS,
+  HELMET_BRANDING_OPTIONS,
+  SIM_COMPANY_OPTIONS,
+  buildRiderEquipmentFormState,
+  formatRiderBrandingLabel,
+  normalizeAndValidateRiderEquipment,
+} from '../utils/riderBranding.ts';
+import {
   callFledxApi,
   fileToBase64,
   getRiderToken,
@@ -212,6 +220,12 @@ export default function RiderMobileApp() {
     BikeBrand: '',
     BikeOwner: '',
     WorkLocation: '',
+    Helmet_Branding: '',
+    Helmet_Branding_Other: '',
+    Box_Branding: '',
+    Box_Branding_Other: '',
+    SIM_Company: '',
+    SIM_Company_Other: '',
     BikeNumber: '',
     PIN: '',
     ConfirmPIN: '',
@@ -229,6 +243,12 @@ export default function RiderMobileApp() {
     BikeBrand: '',
     BikeOwner: '',
     WorkLocation: '',
+    Helmet_Branding: '',
+    Helmet_Branding_Other: '',
+    Box_Branding: '',
+    Box_Branding_Other: '',
+    SIM_Company: '',
+    SIM_Company_Other: '',
   });
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -620,6 +640,7 @@ export default function RiderMobileApp() {
         BikeBrand: String(res.data.rider.BikeBrand || ''),
         BikeOwner: String(res.data.rider.BikeOwner || ''),
         WorkLocation: String(res.data.rider.WorkLocation || ''),
+        ...buildRiderEquipmentFormState(res.data.rider),
       });
     }
     if (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) {
@@ -824,9 +845,18 @@ export default function RiderMobileApp() {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegMsg(null);
+    const equipCheck = normalizeAndValidateRiderEquipment(regForm, null);
+    if (!equipCheck.ok) {
+      setRegMsg({ ok: false, text: equipCheck.error || 'Please check Branding & SIM fields.' });
+      requestAnimationFrame(() => {
+        regFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      return;
+    }
     setAuthLoading(true);
     const basePayload: Record<string, unknown> = {
       ...regForm,
+      ...equipCheck.fields,
       FullName: regForm.FullName.trim(),
       RiderID: regForm.RiderID.trim().toUpperCase(),
       Mobile: regForm.Mobile.trim(),
@@ -869,6 +899,12 @@ export default function RiderMobileApp() {
         BikeBrand: '',
         BikeOwner: '',
         WorkLocation: '',
+        Helmet_Branding: '',
+        Helmet_Branding_Other: '',
+        Box_Branding: '',
+        Box_Branding_Other: '',
+        SIM_Company: '',
+        SIM_Company_Other: '',
         BikeNumber: '',
         PIN: '',
         ConfirmPIN: '',
@@ -893,7 +929,16 @@ export default function RiderMobileApp() {
       showToast(false, t.profileLockedDesc);
       return;
     }
-    const res = await callFledxApi<Record<string, unknown>>('updateRiderProfile', profileForm, 'rider');
+    const equipCheck = normalizeAndValidateRiderEquipment(profileForm, rider);
+    if (!equipCheck.ok) {
+      showToast(false, equipCheck.error || 'Please check Branding & SIM fields.');
+      return;
+    }
+    const res = await callFledxApi<Record<string, unknown>>(
+      'updateRiderProfile',
+      { ...profileForm, ...equipCheck.fields },
+      'rider'
+    );
     showToast(res.success, res.message);
     if (res.success && res.data) {
       setRider(res.data);
@@ -905,6 +950,7 @@ export default function RiderMobileApp() {
         BikeBrand: String(res.data.BikeBrand || ''),
         BikeOwner: String(res.data.BikeOwner || ''),
         WorkLocation: String(res.data.WorkLocation || ''),
+        ...buildRiderEquipmentFormState(res.data),
       });
     }
   };
@@ -1664,6 +1710,101 @@ export default function RiderMobileApp() {
                       </select>
                     </div>
                   ))}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-3">
+                    <div className="text-xs font-bold uppercase tracking-wider text-[#102139]">
+                      Branding &amp; SIM Information
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">Helmet Branding</label>
+                      <select
+                        value={regForm.Helmet_Branding}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setRegForm({
+                            ...regForm,
+                            Helmet_Branding: nextVal,
+                            Helmet_Branding_Other: nextVal === 'OTHER' ? regForm.Helmet_Branding_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm"
+                      >
+                        <option value="">Select Helmet Branding</option>
+                        {HELMET_BRANDING_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {regForm.Helmet_Branding === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom Helmet Branding"
+                          value={regForm.Helmet_Branding_Other}
+                          onChange={(e) => setRegForm({ ...regForm, Helmet_Branding_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-xl bg-slate-50 border border-[#16C5AC] text-sm"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">Delivery Box Branding</label>
+                      <select
+                        value={regForm.Box_Branding}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setRegForm({
+                            ...regForm,
+                            Box_Branding: nextVal,
+                            Box_Branding_Other: nextVal === 'OTHER' ? regForm.Box_Branding_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm"
+                      >
+                        <option value="">Select Delivery Box Branding</option>
+                        {BOX_BRANDING_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {regForm.Box_Branding === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom Delivery Box Branding"
+                          value={regForm.Box_Branding_Other}
+                          onChange={(e) => setRegForm({ ...regForm, Box_Branding_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-xl bg-slate-50 border border-[#16C5AC] text-sm"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">SIM Company / Type</label>
+                      <select
+                        value={regForm.SIM_Company}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setRegForm({
+                            ...regForm,
+                            SIM_Company: nextVal,
+                            SIM_Company_Other: nextVal === 'OTHER' ? regForm.SIM_Company_Other : '',
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm"
+                      >
+                        <option value="">Select SIM Company / Type</option>
+                        {SIM_COMPANY_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o}</option>
+                        ))}
+                      </select>
+                      {regForm.SIM_Company === 'OTHER' && (
+                        <input
+                          type="text"
+                          required
+                          placeholder="Enter custom SIM Company / Type"
+                          value={regForm.SIM_Company_Other}
+                          onChange={(e) => setRegForm({ ...regForm, SIM_Company_Other: e.target.value })}
+                          className="mt-2 w-full h-10 px-3 rounded-xl bg-slate-50 border border-[#16C5AC] text-sm"
+                        />
+                      )}
+                    </div>
+                  </div>
                   <div>
                     <label className="block text-xs font-semibold text-[#102139] mb-1">PIN (min 4 digits)</label>
                     <input
@@ -3742,6 +3883,42 @@ export default function RiderMobileApp() {
                         </button>
                       )}
 
+                      {/* Branding & SIM Summary Card */}
+                      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-display font-bold text-sm text-[#102139]">
+                            {lang === 'ar' ? 'العلامة التجارية وشريحة الاتصال' : 'Branding & SIM Details'}
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setTab('profile')}
+                            className="text-xs font-semibold text-[#0F766E] hover:underline"
+                          >
+                            {lang === 'ar' ? 'عرض الملف' : 'View Profile'}
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                          <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/80">
+                            <span className="text-[11px] text-slate-500 block">Helmet Branding</span>
+                            <span className="font-semibold text-[#102139]">
+                              {formatRiderBrandingLabel(rider?.Helmet_Branding, rider?.Helmet_Branding_Other)}
+                            </span>
+                          </div>
+                          <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/80">
+                            <span className="text-[11px] text-slate-500 block">Delivery Box</span>
+                            <span className="font-semibold text-[#102139]">
+                              {formatRiderBrandingLabel(rider?.Box_Branding, rider?.Box_Branding_Other)}
+                            </span>
+                          </div>
+                          <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/80">
+                            <span className="text-[11px] text-slate-500 block">SIM Company</span>
+                            <span className="font-semibold text-[#102139]">
+                              {formatRiderBrandingLabel(rider?.SIM_Company, rider?.SIM_Company_Other)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
                       {/* Quick Action Cards */}
                       <div className="grid grid-cols-2 gap-3">
                         {[
@@ -4226,6 +4403,122 @@ export default function RiderMobileApp() {
                             </select>
                           </div>
                         ))}
+                        <div className="pt-2 border-t border-slate-100 space-y-3">
+                          <div className="text-xs font-bold uppercase tracking-wider text-[#102139]">
+                            Branding &amp; SIM Information
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#102139] mb-1">Helmet Branding</label>
+                            <select
+                              disabled={isProfileLocked}
+                              value={profileForm.Helmet_Branding}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setProfileForm({
+                                  ...profileForm,
+                                  Helmet_Branding: nextVal,
+                                  Helmet_Branding_Other: nextVal === 'OTHER' ? profileForm.Helmet_Branding_Other : '',
+                                });
+                              }}
+                              className={`w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                              }`}
+                            >
+                              <option value="">Select Helmet Branding</option>
+                              {HELMET_BRANDING_OPTIONS.map((o) => (
+                                <option key={o} value={o}>{o}</option>
+                              ))}
+                            </select>
+                            {profileForm.Helmet_Branding === 'OTHER' && (
+                              <input
+                                type="text"
+                                required
+                                disabled={isProfileLocked}
+                                readOnly={isProfileLocked}
+                                placeholder="Enter custom Helmet Branding"
+                                value={profileForm.Helmet_Branding_Other}
+                                onChange={(e) => setProfileForm({ ...profileForm, Helmet_Branding_Other: e.target.value })}
+                                className={`mt-2 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                  isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                                }`}
+                              />
+                            )}
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#102139] mb-1">Delivery Box Branding</label>
+                            <select
+                              disabled={isProfileLocked}
+                              value={profileForm.Box_Branding}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setProfileForm({
+                                  ...profileForm,
+                                  Box_Branding: nextVal,
+                                  Box_Branding_Other: nextVal === 'OTHER' ? profileForm.Box_Branding_Other : '',
+                                });
+                              }}
+                              className={`w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                              }`}
+                            >
+                              <option value="">Select Delivery Box Branding</option>
+                              {BOX_BRANDING_OPTIONS.map((o) => (
+                                <option key={o} value={o}>{o}</option>
+                              ))}
+                            </select>
+                            {profileForm.Box_Branding === 'OTHER' && (
+                              <input
+                                type="text"
+                                required
+                                disabled={isProfileLocked}
+                                readOnly={isProfileLocked}
+                                placeholder="Enter custom Delivery Box Branding"
+                                value={profileForm.Box_Branding_Other}
+                                onChange={(e) => setProfileForm({ ...profileForm, Box_Branding_Other: e.target.value })}
+                                className={`mt-2 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                  isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                                }`}
+                              />
+                            )}
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#102139] mb-1">SIM Company / Type</label>
+                            <select
+                              disabled={isProfileLocked}
+                              value={profileForm.SIM_Company}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setProfileForm({
+                                  ...profileForm,
+                                  SIM_Company: nextVal,
+                                  SIM_Company_Other: nextVal === 'OTHER' ? profileForm.SIM_Company_Other : '',
+                                });
+                              }}
+                              className={`w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                              }`}
+                            >
+                              <option value="">Select SIM Company / Type</option>
+                              {SIM_COMPANY_OPTIONS.map((o) => (
+                                <option key={o} value={o}>{o}</option>
+                              ))}
+                            </select>
+                            {profileForm.SIM_Company === 'OTHER' && (
+                              <input
+                                type="text"
+                                required
+                                disabled={isProfileLocked}
+                                readOnly={isProfileLocked}
+                                placeholder="Enter custom SIM Company / Type"
+                                value={profileForm.SIM_Company_Other}
+                                onChange={(e) => setProfileForm({ ...profileForm, SIM_Company_Other: e.target.value })}
+                                className={`mt-2 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm ${
+                                  isProfileLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white text-[#102139]'
+                                }`}
+                              />
+                            )}
+                          </div>
+                        </div>
                         <button
                           type="submit"
                           disabled={isProfileLocked}

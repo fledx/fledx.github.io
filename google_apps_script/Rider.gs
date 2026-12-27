@@ -226,6 +226,10 @@ function handleUpdateRiderProfile_(payload) {
   if (String(rider.ProfileLocked || '').trim().toUpperCase() === 'TRUE') {
     return jsonErr_('Your profile is locked after your one-time update. Please contact Admin for any further changes.');
   }
+  var equip = normalizeRiderEquipmentGas_(payload, rider);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
+  }
   var now = nowDubai_();
   // RiderID and Status cannot be edited by the rider
   var updates = {
@@ -236,6 +240,12 @@ function handleUpdateRiderProfile_(payload) {
     BikeBrand: payload.BikeBrand !== undefined ? String(payload.BikeBrand).trim() : rider.BikeBrand,
     BikeOwner: payload.BikeOwner !== undefined ? String(payload.BikeOwner).trim() : rider.BikeOwner,
     WorkLocation: payload.WorkLocation !== undefined ? String(payload.WorkLocation).trim() : rider.WorkLocation,
+    Helmet_Branding: equip.fields.Helmet_Branding,
+    Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+    Box_Branding: equip.fields.Box_Branding,
+    Box_Branding_Other: equip.fields.Box_Branding_Other,
+    SIM_Company: equip.fields.SIM_Company,
+    SIM_Company_Other: equip.fields.SIM_Company_Other,
     ProfileLocked: 'TRUE',
     ProfileUpdatedOnceAt: now,
     UpdatedAt: now

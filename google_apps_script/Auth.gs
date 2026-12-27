@@ -2,6 +2,67 @@
  * FLEDX DELIVERY SERVICE — Authentication Actions (Rider & Admin)
  */
 
+var RIDER_HELMET_BRANDING_OPTS_ = ['NOON', 'KEETA', 'CAREEM', 'LULU', 'BLACK', 'OTHER'];
+var RIDER_BOX_BRANDING_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU WHITE', 'OTHER'];
+var RIDER_SIM_COMPANY_OPTS_ = ['PERSONAL', 'NOON FOOD', 'OTHER'];
+
+function normalizeBrandingChoiceGas_(rawVal, allowed) {
+  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
+  if (!trimmed) return '';
+  var upper = trimmed.toUpperCase();
+  for (var i = 0; i < allowed.length; i++) {
+    if (allowed[i].toUpperCase() === upper) return allowed[i];
+  }
+  return trimmed;
+}
+
+function normalizeRiderEquipmentGas_(payload, existing) {
+  var specs = [
+    { key: 'Helmet_Branding', otherKey: 'Helmet_Branding_Other', label: 'Helmet Branding', allowed: RIDER_HELMET_BRANDING_OPTS_ },
+    { key: 'Box_Branding', otherKey: 'Box_Branding_Other', label: 'Delivery Box Branding', allowed: RIDER_BOX_BRANDING_OPTS_ },
+    { key: 'SIM_Company', otherKey: 'SIM_Company_Other', label: 'SIM Company / Type', allowed: RIDER_SIM_COMPANY_OPTS_ }
+  ];
+  var fields = {
+    Helmet_Branding: '',
+    Helmet_Branding_Other: '',
+    Box_Branding: '',
+    Box_Branding_Other: '',
+    SIM_Company: '',
+    SIM_Company_Other: ''
+  };
+  for (var i = 0; i < specs.length; i++) {
+    var spec = specs[i];
+    var rawPrimary = payload[spec.key] !== undefined ? payload[spec.key] : (existing ? existing[spec.key] : '');
+    var normalizedPrimary = normalizeBrandingChoiceGas_(rawPrimary, spec.allowed);
+    if (normalizedPrimary) {
+      var foundAllowed = false;
+      for (var j = 0; j < spec.allowed.length; j++) {
+        if (spec.allowed[j].toUpperCase() === normalizedPrimary.toUpperCase()) {
+          foundAllowed = true;
+          break;
+        }
+      }
+      if (!foundAllowed) {
+        return { ok: false, error: 'Invalid ' + spec.label + ' selection "' + normalizedPrimary + '".' };
+      }
+    }
+    fields[spec.key] = normalizedPrimary;
+    if (normalizedPrimary === 'OTHER') {
+      var rawOther = payload[spec.otherKey] !== undefined
+        ? payload[spec.otherKey]
+        : (payload[spec.key] === undefined && existing ? existing[spec.otherKey] : '');
+      var otherTrimmed = String(rawOther === undefined || rawOther === null ? '' : rawOther).trim();
+      if (!otherTrimmed) {
+        return { ok: false, error: 'Please enter a custom name for ' + spec.label + ' when OTHER is selected.' };
+      }
+      fields[spec.otherKey] = otherTrimmed;
+    } else {
+      fields[spec.otherKey] = '';
+    }
+  }
+  return { ok: true, fields: fields };
+}
+
 function handleRegisterRider_(payload) {
   var fullName = String(payload.FullName || '').trim();
   var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
@@ -22,6 +83,10 @@ function handleRegisterRider_(payload) {
   }
   if (pin !== confirmPin) {
     return jsonErr_('PIN and Confirm PIN do not match.');
+  }
+  var equip = normalizeRiderEquipmentGas_(payload, null);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
   }
 
   return withLock_(function () {
@@ -62,6 +127,12 @@ function handleRegisterRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      Helmet_Branding: equip.fields.Helmet_Branding,
+      Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+      Box_Branding: equip.fields.Box_Branding,
+      Box_Branding_Other: equip.fields.Box_Branding_Other,
+      SIM_Company: equip.fields.SIM_Company,
+      SIM_Company_Other: equip.fields.SIM_Company_Other,
       ProfilePhotoFileID: profilePhotoFileId,
       PINHash: hashSecret_(pin),
       Status: 'PENDING',

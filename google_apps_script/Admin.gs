@@ -229,12 +229,91 @@ function handleSuspendRider_(payload) {
   return jsonOk_('Rider status updated to ' + nextStatus + '.', null);
 }
 
+function handleAdminAddRider_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var fullName = String(payload.FullName || '').trim();
+  var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
+  var mobile = String(payload.Mobile || '').trim();
+  var email = String(payload.Email || '').trim();
+  var project = String(payload.Project || '').trim();
+  var bikeBrand = String(payload.BikeBrand || '').trim();
+  var bikeOwner = String(payload.BikeOwner || '').trim();
+  var workLocation = String(payload.WorkLocation || '').trim();
+  var pin = String(payload.PIN !== undefined && payload.PIN !== '' ? payload.PIN : '1234').trim();
+  var status = String(payload.Status || 'APPROVED').trim().toUpperCase();
+  if (['APPROVED', 'PENDING'].indexOf(status) === -1) status = 'APPROVED';
+
+  if (!fullName || !riderId || !mobile) {
+    return jsonErr_('Full Name, Rider ID, and Mobile Number are required.');
+  }
+  if (pin.length < 4 || !/^\d+$/.test(pin)) {
+    return jsonErr_('PIN must be at least 4 numeric digits.');
+  }
+  var equip = normalizeRiderEquipmentGas_(payload, null);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
+  }
+
+  return withLock_(function () {
+    var existing = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (existing) {
+      return jsonErr_('Rider ID "' + riderId + '" already exists.');
+    }
+    var now = nowDubai_();
+    appendRowObj_(FLEDX_SHEETS.RIDERS, {
+      RiderID: riderId,
+      FullName: fullName,
+      Mobile: mobile,
+      Email: email,
+      Project: project,
+      BikeBrand: bikeBrand,
+      BikeOwner: bikeOwner,
+      WorkLocation: workLocation,
+      Helmet_Branding: equip.fields.Helmet_Branding,
+      Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+      Box_Branding: equip.fields.Box_Branding,
+      Box_Branding_Other: equip.fields.Box_Branding_Other,
+      SIM_Company: equip.fields.SIM_Company,
+      SIM_Company_Other: equip.fields.SIM_Company_Other,
+      ProfilePhotoFileID: '',
+      PINHash: hashSecret_(pin),
+      Status: status,
+      RegistrationDate: now,
+      ApprovedBy: status === 'APPROVED' ? String(ctx.admin.AdminEmail || ctx.admin.AdminID) : '',
+      ApprovalDate: status === 'APPROVED' ? now : '',
+      RejectionReason: '',
+      LastLogin: '',
+      CreatedAt: now,
+      UpdatedAt: now,
+      ProfileLocked: 'FALSE',
+      ProfileUpdatedOnceAt: ''
+    });
+    logActivity_('ADMIN', ctx.admin.AdminID, 'ADD_RIDER', 'Added rider ' + riderId + ' (' + fullName + ').');
+    return jsonOk_(
+      'Rider "' + fullName + '" (' + riderId + ') added successfully.',
+      sanitizeRider_(findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId))
+    );
+  });
+}
+
 function handleAdminUpdateRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
   var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', payload.RiderID);
   if (!rider) return jsonErr_('Rider not found.');
+  var equip = normalizeRiderEquipmentGas_(payload, rider);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
+  }
   var ts = nowDubai_();
-  var updates = { UpdatedAt: ts };
+  var updates = {
+    UpdatedAt: ts,
+    Helmet_Branding: equip.fields.Helmet_Branding,
+    Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+    Box_Branding: equip.fields.Box_Branding,
+    Box_Branding_Other: equip.fields.Box_Branding_Other,
+    SIM_Company: equip.fields.SIM_Company,
+    SIM_Company_Other: equip.fields.SIM_Company_Other
+  };
   var cols = ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation'];
   for (var i = 0; i < cols.length; i++) {
     var k = cols[i];
@@ -2336,6 +2415,12 @@ function handleBulkImportData_(payload) {
               Mobile: r.Mobile || existingR.Mobile,
               Project: r.Project || existingR.Project,
               WorkLocation: r.WorkLocation || existingR.WorkLocation,
+              Helmet_Branding: r.Helmet_Branding !== undefined ? String(r.Helmet_Branding || '').trim() : (existingR.Helmet_Branding || ''),
+              Helmet_Branding_Other: r.Helmet_Branding_Other !== undefined ? String(r.Helmet_Branding_Other || '').trim() : (existingR.Helmet_Branding_Other || ''),
+              Box_Branding: r.Box_Branding !== undefined ? String(r.Box_Branding || '').trim() : (existingR.Box_Branding || ''),
+              Box_Branding_Other: r.Box_Branding_Other !== undefined ? String(r.Box_Branding_Other || '').trim() : (existingR.Box_Branding_Other || ''),
+              SIM_Company: r.SIM_Company !== undefined ? String(r.SIM_Company || '').trim() : (existingR.SIM_Company || ''),
+              SIM_Company_Other: r.SIM_Company_Other !== undefined ? String(r.SIM_Company_Other || '').trim() : (existingR.SIM_Company_Other || ''),
               Is_Deleted: allowRestoreTombstone ? 'FALSE' : (existingR.Is_Deleted || 'FALSE'),
               UpdatedAt: now
             });
@@ -2357,6 +2442,12 @@ function handleBulkImportData_(payload) {
           BikeBrand: String(r.BikeBrand || 'Honda 150'),
           BikeOwner: String(r.BikeOwner || 'FLEDX Delivery Service'),
           WorkLocation: String(r.WorkLocation || 'ABU DHABI'),
+          Helmet_Branding: String(r.Helmet_Branding || '').trim(),
+          Helmet_Branding_Other: String(r.Helmet_Branding_Other || '').trim(),
+          Box_Branding: String(r.Box_Branding || '').trim(),
+          Box_Branding_Other: String(r.Box_Branding_Other || '').trim(),
+          SIM_Company: String(r.SIM_Company || '').trim(),
+          SIM_Company_Other: String(r.SIM_Company_Other || '').trim(),
           ProfilePhotoFileID: '',
           PINHash: hashSecret_(String(r.PIN || '1234')),
           Status: String(r.Status || 'APPROVED').toUpperCase(),

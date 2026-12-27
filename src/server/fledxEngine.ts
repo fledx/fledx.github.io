@@ -41,6 +41,7 @@ import {
   type SyncMutationContext,
 } from './syncEngine.ts';
 import { computeMulkiyaExpiryInfo } from '../utils/statusConfig.ts';
+import { normalizeAndValidateRiderEquipment } from '../utils/riderBranding.ts';
 import {
   buildRiderLowKmErrorMessage,
   computeNextOilChangeKm,
@@ -4296,6 +4297,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           }
           if (pin.length < 4 || !/^\d+$/.test(pin)) return err('PIN must be at least 4 numeric digits.');
           if (pin !== confirmPin) return err('PIN and Confirm PIN do not match.');
+          const equip = normalizeAndValidateRiderEquipment(payload, null);
+          if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
           if (db.Riders.some((r) => String(r.RiderID).trim().toUpperCase() === riderId)) {
             return err(`Rider ID "${riderId}" is already registered.`);
           }
@@ -4391,6 +4394,12 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             BikeBrand: bikeBrand,
             BikeOwner: bikeOwner,
             WorkLocation: workLocation,
+            Helmet_Branding: equip.fields.Helmet_Branding,
+            Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+            Box_Branding: equip.fields.Box_Branding,
+            Box_Branding_Other: equip.fields.Box_Branding_Other,
+            SIM_Company: equip.fields.SIM_Company,
+            SIM_Company_Other: equip.fields.SIM_Company_Other,
             ProfilePhotoFileID: profilePhotoFileId,
             PINHash: hashSecret(pin),
             Status: 'PENDING',
@@ -4732,6 +4741,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (isRiderProfileLocked(rider)) {
           return err(getProfileLockBlockMessage('profile'));
         }
+        const equip = normalizeAndValidateRiderEquipment(payload, rider);
+        if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
         if (payload.FullName !== undefined) rider.FullName = String(payload.FullName).trim();
         if (payload.Mobile !== undefined) rider.Mobile = String(payload.Mobile).trim();
         if (payload.Email !== undefined) rider.Email = String(payload.Email).trim();
@@ -4739,6 +4750,12 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (payload.BikeBrand !== undefined) rider.BikeBrand = String(payload.BikeBrand).trim();
         if (payload.BikeOwner !== undefined) rider.BikeOwner = String(payload.BikeOwner).trim();
         if (payload.WorkLocation !== undefined) rider.WorkLocation = String(payload.WorkLocation).trim();
+        rider.Helmet_Branding = equip.fields.Helmet_Branding;
+        rider.Helmet_Branding_Other = equip.fields.Helmet_Branding_Other;
+        rider.Box_Branding = equip.fields.Box_Branding;
+        rider.Box_Branding_Other = equip.fields.Box_Branding_Other;
+        rider.SIM_Company = equip.fields.SIM_Company;
+        rider.SIM_Company_Other = equip.fields.SIM_Company_Other;
         const ts = nowDubai();
         rider.ProfileLocked = 'TRUE';
         rider.ProfileUpdatedOnceAt = ts;
@@ -5524,14 +5541,85 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         return ok(`Rider status updated to ${nextStatus}.`, sanitizeRider(rider));
       }
 
+      case 'adminAddRider': {
+        return await withLock(() => {
+          const db = loadDb();
+          const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
+          const fullName = String(payload.FullName || '').trim();
+          const riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
+          const mobile = String(payload.Mobile || '').trim();
+          const email = String(payload.Email || '').trim();
+          const project = String(payload.Project || '').trim();
+          const bikeBrand = String(payload.BikeBrand || '').trim();
+          const bikeOwner = String(payload.BikeOwner || '').trim();
+          const workLocation = String(payload.WorkLocation || '').trim();
+          const pin = String(payload.PIN !== undefined && payload.PIN !== '' ? payload.PIN : '1234').trim();
+          const rawStatus = String(payload.Status || 'APPROVED').trim().toUpperCase();
+          const status = ['APPROVED', 'PENDING'].includes(rawStatus) ? rawStatus : 'APPROVED';
+
+          if (!fullName || !riderId || !mobile) {
+            return err('Full Name, Rider ID, and Mobile Number are required.');
+          }
+          if (pin.length < 4 || !/^\d+$/.test(pin)) {
+            return err('PIN must be at least 4 numeric digits.');
+          }
+          const equip = normalizeAndValidateRiderEquipment(payload, null);
+          if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
+          if (db.Riders.some((r) => String(r.RiderID).trim().toUpperCase() === riderId)) {
+            return err(`Rider ID "${riderId}" already exists.`);
+          }
+          const ts = nowDubai();
+          const newRider: Record<string, unknown> = {
+            RiderID: riderId,
+            FullName: fullName,
+            Mobile: mobile,
+            Email: email,
+            Project: project,
+            BikeBrand: bikeBrand,
+            BikeOwner: bikeOwner,
+            WorkLocation: workLocation,
+            Helmet_Branding: equip.fields.Helmet_Branding,
+            Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+            Box_Branding: equip.fields.Box_Branding,
+            Box_Branding_Other: equip.fields.Box_Branding_Other,
+            SIM_Company: equip.fields.SIM_Company,
+            SIM_Company_Other: equip.fields.SIM_Company_Other,
+            ProfilePhotoFileID: '',
+            PINHash: hashSecret(pin),
+            Status: status,
+            RegistrationDate: ts,
+            ApprovedBy: status === 'APPROVED' ? String(admin.AdminEmail || admin.AdminID) : '',
+            ApprovalDate: status === 'APPROVED' ? ts : '',
+            RejectionReason: '',
+            LastLogin: '',
+            CreatedAt: ts,
+            UpdatedAt: ts,
+            ProfileLocked: 'FALSE',
+            ProfileUpdatedOnceAt: '',
+          };
+          db.Riders.push(newRider);
+          logActivity(db, 'ADMIN', String(admin.AdminID), 'ADD_RIDER', `Admin added rider ${riderId} (${fullName}).`);
+          saveDb(db);
+          return ok(`Rider "${fullName}" (${riderId}) added successfully.`, sanitizeRider(newRider));
+        });
+      }
+
       case 'adminUpdateRider': {
         const db = loadDb();
         const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
         const rider = db.Riders.find((r) => r.RiderID === payload.RiderID);
         if (!rider) return err('Rider not found.');
+        const equip = normalizeAndValidateRiderEquipment(payload, rider);
+        if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
         for (const k of ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation']) {
           if (payload[k] !== undefined) rider[k] = String(payload[k]).trim();
         }
+        rider.Helmet_Branding = equip.fields.Helmet_Branding;
+        rider.Helmet_Branding_Other = equip.fields.Helmet_Branding_Other;
+        rider.Box_Branding = equip.fields.Box_Branding;
+        rider.Box_Branding_Other = equip.fields.Box_Branding_Other;
+        rider.SIM_Company = equip.fields.SIM_Company;
+        rider.SIM_Company_Other = equip.fields.SIM_Company_Other;
         const ts = nowDubai();
         let lockNote = '';
         if (payload.ProfileLocked !== undefined) {
@@ -11270,6 +11358,12 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
                   if (r.BikeBrand || isReplaceMode) existing.BikeBrand = String(r.BikeBrand || (isReplaceMode ? 'Honda 150' : existing.BikeBrand || '')).trim();
                   if (r.BikeOwner || isReplaceMode) existing.BikeOwner = String(r.BikeOwner || (isReplaceMode ? 'FLEDX Delivery Service' : existing.BikeOwner || '')).trim();
                   if (r.WorkLocation || isReplaceMode) existing.WorkLocation = String(r.WorkLocation || (isReplaceMode ? 'Abu Dhabi' : existing.WorkLocation || '')).trim();
+                  if (r.Helmet_Branding !== undefined || isReplaceMode) existing.Helmet_Branding = String(r.Helmet_Branding || '').trim();
+                  if (r.Helmet_Branding_Other !== undefined || isReplaceMode) existing.Helmet_Branding_Other = String(r.Helmet_Branding_Other || '').trim();
+                  if (r.Box_Branding !== undefined || isReplaceMode) existing.Box_Branding = String(r.Box_Branding || '').trim();
+                  if (r.Box_Branding_Other !== undefined || isReplaceMode) existing.Box_Branding_Other = String(r.Box_Branding_Other || '').trim();
+                  if (r.SIM_Company !== undefined || isReplaceMode) existing.SIM_Company = String(r.SIM_Company || '').trim();
+                  if (r.SIM_Company_Other !== undefined || isReplaceMode) existing.SIM_Company_Other = String(r.SIM_Company_Other || '').trim();
                   if (r.Status) existing.Status = String(r.Status).trim().toUpperCase();
                   if (isReplaceMode && String(r.PIN || '').trim()) existing.PINHash = hashSecret(String(r.PIN).trim());
                   existing.Is_Deleted = 'FALSE';
@@ -11293,6 +11387,12 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
                 BikeBrand: String(r.BikeBrand || 'Honda 150').trim(),
                 BikeOwner: String(r.BikeOwner || 'FLEDX Delivery Service').trim(),
                 WorkLocation: String(r.WorkLocation || 'Abu Dhabi').trim(),
+                Helmet_Branding: String(r.Helmet_Branding || '').trim(),
+                Helmet_Branding_Other: String(r.Helmet_Branding_Other || '').trim(),
+                Box_Branding: String(r.Box_Branding || '').trim(),
+                Box_Branding_Other: String(r.Box_Branding_Other || '').trim(),
+                SIM_Company: String(r.SIM_Company || '').trim(),
+                SIM_Company_Other: String(r.SIM_Company_Other || '').trim(),
                 ProfilePhotoFileID: '',
                 PINHash: hashSecret(pinPlain),
                 Status: st,

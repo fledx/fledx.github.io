@@ -71,6 +71,7 @@ function doPost(e) {
       case 'approveRider': return handleApproveRider_(payload);
       case 'rejectRider': return handleRejectRider_(payload);
       case 'suspendRider': return handleSuspendRider_(payload);
+      case 'adminAddRider': return handleAdminAddRider_(payload);
       case 'adminUpdateRider': return handleAdminUpdateRider_(payload);
       case 'getAllBikes': return handleGetAllBikes_(payload);
       case 'addBike': return handleAddBike_(payload);
