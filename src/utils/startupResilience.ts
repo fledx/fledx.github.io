@@ -94,6 +94,22 @@ const SAFE_READ_ACTIONS = new Set<string>([
   'searchRiders',
   'getAvailableBikes',
   'searchBikes',
+  'getBikeMulkiya',
+  'getChatCounterparty',
+  'getMyConversation',
+  'getMyDocuments',
+  'getMyNotifications',
+  'getMyOilChangeRequests',
+  'getMyPartsAndRepairRequests',
+  'getMyPenalties',
+  'getMyRequests',
+  'getOilChangeStatus',
+  'getAdminReports',
+  'adminGetRiderAccounts',
+  'adminGetSyncControlStatus',
+  'getCentralResources',
+  'getCompleteBikeInventory',
+  'getPushConfig',
 ]);
 
 export function isSafeReadAction(action: string): boolean {

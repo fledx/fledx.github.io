@@ -900,8 +900,8 @@ function verifyAppsScriptAdmin_(payload) {
   if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
     throw new Error('Invalid Apps Script Admin email or password.');
   }
-  if (['SUPER_ADMIN', 'ADMIN'].indexOf(String(admin.Role || '').toUpperCase()) === -1) {
-    throw new Error('Insufficient role permissions for private Drive access.');
+  if (String(admin.Role || '').toUpperCase() !== 'SUPER_ADMIN') {
+    throw new Error('Only Super Admin may access raw private Google Drive files.');
   }
   return admin;
 }

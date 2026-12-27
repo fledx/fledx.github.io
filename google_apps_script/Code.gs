@@ -62,6 +62,7 @@ function doPost(e) {
       case 'getMyConversation': return handleGetMyConversation_(payload);
       case 'sendChatMessage': return handleSendChatMessage_(payload);
       case 'getUnreadMessageCount': return handleGetUnreadMessageCount_(payload);
+      case 'getChatCounterparty': return handleGetChatCounterparty_(payload);
 
       // Admin & Forms Operations
       case 'getAdminDashboard': return handleGetAdminDashboard_(payload);
@@ -75,6 +76,9 @@ function doPost(e) {
       case 'adminAddRider': return handleAdminAddRider_(payload);
       case 'adminUpdateRider': return handleAdminUpdateRider_(payload);
       case 'getAllBikes': return handleGetAllBikes_(payload);
+      case 'getCompleteBikeInventory': return handleGetCompleteBikeInventory_(payload);
+      case 'submitParkingTransfer': return handleSubmitParkingTransfer_(payload);
+      case 'submitBikeDamageReport': return handleSubmitBikeDamageReport_(payload);
       case 'addBike': return handleAddBike_(payload);
       case 'updateBike': return handleUpdateBike_(payload);
       case 'createHandover': return handleCreateHandover_(payload);
@@ -204,6 +208,21 @@ function doPost(e) {
       case 'getSyncVersion': return handleGetSyncVersion_();
       case 'ensureCentralDriveFolders': return handleEnsureCentralDriveFolders_(payload);
       case 'shareAdminAccessGas': return handleShareAdminAccessGas_(payload);
+      case 'getCentralResources': {
+        requireAdminSession_(payload);
+        var props = PropertiesService.getScriptProperties();
+        var subMap = {};
+        try { subMap = JSON.parse(props.getProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON') || '{}'); } catch (e) {}
+        var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+        return jsonOk_('Central resources loaded.', {
+          spreadsheetId: getSpreadsheet_().getId(),
+          spreadsheetUrl: getSpreadsheet_().getUrl(),
+          rootFolderId: rootId,
+          rootFolderUrl: rootId ? ('https://drive.google.com/drive/folders/' + rootId) : '',
+          subfolders: subMap
+        });
+      }
+      case 'getPushConfig': return jsonOk_('Push configuration loaded.', { enabled: false, mode: 'GAS_IN_APP_POLLING' });
 
       // Fine Management, Matching, Invoices, Payments, Black Points & Disputes
       case 'adminPreviewFineImport': return handleAdminPreviewFineImport_(payload);

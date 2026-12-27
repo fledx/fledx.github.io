@@ -3,10 +3,14 @@
  */
 
 function getActiveBikeForRider_(riderId) {
+  var targetRid = String(riderId || '').trim().toUpperCase();
   var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
   var active = null;
   for (var i = 0; i < assignments.length; i++) {
-    if (assignments[i].RiderID === riderId && assignments[i].AssignmentStatus === 'ACTIVE') {
+    if (
+      String(assignments[i].RiderID || '').trim().toUpperCase() === targetRid &&
+      String(assignments[i].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
+    ) {
       active = assignments[i];
       break;
     }
@@ -81,5 +85,285 @@ function handleGetBikeHistory_(payload) {
   return jsonOk_('Bike history loaded.', {
     handovers: handovers.reverse(),
     receivings: receivings.reverse()
+  });
+}
+
+function handleGetCompleteBikeInventory_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var tombMap = getActiveTombstoneMapGas_();
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
+    return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE');
+  });
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var riderById = {};
+  for (var r = 0; r < riders.length; r++) {
+    riderById[String(riders[r].RiderID || '').trim().toUpperCase()] = riders[r];
+  }
+  var activeByBike = {};
+  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  for (var a = 0; a < assignments.length; a++) {
+    if (String(assignments[a].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE') {
+      activeByBike[String(assignments[a].BikeID || '').trim().toUpperCase()] = assignments[a];
+    }
+  }
+  var damages = [];
+  try {
+    damages = getAllRows_(FLEDX_SHEETS.BIKE_DAMAGE).filter(function (d) {
+      return String(d.Is_Deleted || '').trim().toUpperCase() !== 'TRUE';
+    });
+  } catch (e) {}
+  var oilRows = [];
+  try { oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE); } catch (e) {}
+  var maintRows = [];
+  try { maintRows = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY); } catch (e) {}
+  var historyRows = [];
+  try { historyRows = getAllRows_(FLEDX_SHEETS.BIKE_HISTORY); } catch (e) {}
+  var transferRows = [];
+  try { transferRows = getAllRows_(FLEDX_SHEETS.PARKING_TRANSFERS); } catch (e) {}
+
+  var allItems = [];
+  for (var i = 0; i < bikes.length; i++) {
+    var b = bikes[i];
+    var bid = String(b.BikeID || '').trim().toUpperCase();
+    var active = activeByBike[bid] || null;
+    var rId = active ? String(active.RiderID || '').trim().toUpperCase() : '';
+    var rider = rId ? (riderById[rId] || null) : null;
+    var bikeDamages = damages.filter(function (d) {
+      return String(d.BikeID || '').trim().toUpperCase() === bid;
+    });
+    var openDamages = bikeDamages.filter(function (d) {
+      return String(d.Status || 'OPEN').trim().toUpperCase() !== 'RESOLVED';
+    });
+    var damageStatus = openDamages.length > 0 ? 'OPEN_DAMAGE' : (bikeDamages.length > 0 ? 'RESOLVED' : 'NONE');
+    var latestMaint = null;
+    for (var m = maintRows.length - 1; m >= 0; m--) {
+      if (String(maintRows[m].BikeID || '').trim().toUpperCase() === bid) {
+        latestMaint = maintRows[m];
+        break;
+      }
+    }
+    var latestOil = null;
+    for (var o = oilRows.length - 1; o >= 0; o--) {
+      if (String(oilRows[o].BikeID || '').trim().toUpperCase() === bid) {
+        latestOil = oilRows[o];
+        break;
+      }
+    }
+    var bHist = historyRows.filter(function (h) {
+      return String(h.BikeID || '').trim().toUpperCase() === bid;
+    }).reverse();
+    var bTrans = transferRows.filter(function (t) {
+      return String(t.BikeID || '').trim().toUpperCase() === bid;
+    }).reverse();
+
+    allItems.push({
+      BikeID: String(b.BikeID || ''),
+      RegistrationNumber: String(b.RegistrationNumber || ''),
+      BikeBrand: String(b.BikeBrand || ''),
+      BikeModel: String(b.BikeModel || ''),
+      BikeOwner: String(b.BikeOwner || ''),
+      WorkLocation: String(b.WorkLocation || ''),
+      ParkingLocation: String(b.ParkingLocation || ''),
+      BikeStatus: String(b.BikeStatus || 'AVAILABLE').toUpperCase(),
+      CurrentKM: Number(b.CurrentKM || 0),
+      CurrentRiderID: rId,
+      CurrentRiderName: String((active && active.RiderName) || (rider && rider.FullName) || ''),
+      CurrentRiderMobile: String((rider && rider.Mobile) || ''),
+      Project: String((rider && rider.Project) || ''),
+      DamageStatus: damageStatus,
+      DamageCount: openDamages.length,
+      CurrentMechanicName: String((latestMaint && (latestMaint.MechanicName || latestMaint.Mechanic_Name)) || ''),
+      CurrentRepairWork: String((latestMaint && (latestMaint.WorkDone || latestMaint.IssueDescription)) || ''),
+      LastServiceDate: String((latestOil && (latestOil.ServiceDate || latestOil.RequestDate)) || (latestMaint && latestMaint.ServiceDate) || ''),
+      LastServiceKM: (latestOil && latestOil.OdometerKM !== '') ? Number(latestOil.OdometerKM) : null,
+      MulkiyaExpiry: String(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date || ''),
+      Damages: bikeDamages,
+      Transfers: bTrans,
+      History: bHist
+    });
+  }
+
+  var filters = (payload && payload.filters) || {};
+  var q = String(filters.search || '').trim().toLowerCase();
+  var filtered = allItems.filter(function (item) {
+    if (filters.location && filters.location !== 'all' && String(item.WorkLocation).toUpperCase() !== String(filters.location).toUpperCase()) return false;
+    if (filters.parking && filters.parking !== 'all' && String(item.ParkingLocation).toUpperCase() !== String(filters.parking).toUpperCase()) return false;
+    if (filters.project && filters.project !== 'all' && String(item.Project).toUpperCase() !== String(filters.project).toUpperCase()) return false;
+    if (filters.brand && filters.brand !== 'all' && String(item.BikeBrand).toUpperCase() !== String(filters.brand).toUpperCase()) return false;
+    if (filters.owner && filters.owner !== 'all' && String(item.BikeOwner).toUpperCase() !== String(filters.owner).toUpperCase()) return false;
+    if (filters.bikeStatus && filters.bikeStatus !== 'all' && String(item.BikeStatus).toUpperCase() !== String(filters.bikeStatus).toUpperCase()) return false;
+    if (filters.damageStatus && filters.damageStatus !== 'all' && String(item.DamageStatus).toUpperCase() !== String(filters.damageStatus).toUpperCase()) return false;
+    if (filters.mechanic && String(item.CurrentMechanicName).toLowerCase().indexOf(String(filters.mechanic).toLowerCase()) === -1) return false;
+    if (q) {
+      var hay = [item.BikeID, item.RegistrationNumber, item.BikeBrand, item.BikeOwner, item.WorkLocation, item.ParkingLocation, item.CurrentRiderID, item.CurrentRiderName, item.Project, item.CurrentMechanicName].join(' ').toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
+    return true;
+  });
+
+  var uniq = function (arr) {
+    var seen = {};
+    var out = [];
+    for (var k = 0; k < arr.length; k++) {
+      var v = String(arr[k] || '').trim();
+      if (v && !seen[v]) { seen[v] = true; out.push(v); }
+    }
+    return out.sort();
+  };
+
+  return jsonOk_('Complete bike inventory loaded.', {
+    items: filtered,
+    totalCount: allItems.length,
+    filteredCount: filtered.length,
+    facets: {
+      locations: uniq(allItems.map(function (i) { return i.WorkLocation; })),
+      parkings: uniq(allItems.map(function (i) { return i.ParkingLocation; })),
+      projects: uniq(allItems.map(function (i) { return i.Project; })),
+      brands: uniq(allItems.map(function (i) { return i.BikeBrand; })),
+      owners: uniq(allItems.map(function (i) { return i.BikeOwner; })),
+      statuses: uniq(allItems.map(function (i) { return i.BikeStatus; })),
+      mechanics: uniq(allItems.map(function (i) { return i.CurrentMechanicName; }))
+    }
+  });
+}
+
+function handleSubmitParkingTransfer_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
+    var toParking = String(payload.ToParking || '').trim().toUpperCase();
+    var toLocation = String(payload.ToLocation || toParking).trim().toUpperCase();
+    if (!bikeId) return jsonErr_('Please select a bike.');
+    if (!toParking) return jsonErr_('Destination parking location is required.');
+    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
+    if (!bike) return jsonErr_('Bike not found.');
+
+    var fromParking = String(bike.ParkingLocation || '').trim();
+    var fromLocation = String(bike.WorkLocation || '').trim();
+    var fromStatus = String(bike.BikeStatus || '');
+    var transferId = generateId_('PTR');
+    var now = nowDubai_();
+    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var rec = {
+      Transfer_ID: transferId,
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      From_Parking: fromParking,
+      To_Parking: toParking,
+      From_Location: fromLocation,
+      To_Location: toLocation,
+      Transfer_Date: String(payload.TransferDate || todayDubai_()),
+      Transfer_Time: String(payload.TransferTime || now.slice(11, 16)),
+      Reason: String(payload.Reason || '').trim(),
+      Condition_Notes: String(payload.ConditionNotes || '').trim(),
+      PhotoFileIDs: '',
+      Transferred_By: actor,
+      created_at: now,
+      updated_at: now,
+      updated_by: actor
+    };
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PARKING_TRANSFERS);
+    appendRowObj_(FLEDX_SHEETS.PARKING_TRANSFERS, rec);
+
+    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
+    })[0];
+    var nextStatus = fromStatus;
+    if (!activeAsn && fromStatus.toUpperCase() !== 'MAINTENANCE' && fromStatus.toUpperCase() !== 'DAMAGED') {
+      nextStatus = 'PARKING';
+    }
+    updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, {
+      ParkingLocation: toParking,
+      WorkLocation: toLocation,
+      BikeStatus: nextStatus,
+      UpdatedAt: now
+    });
+    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_HISTORY);
+    appendRowObj_(FLEDX_SHEETS.BIKE_HISTORY, {
+      History_ID: generateId_('BHIS'),
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      Event_Type: 'PARKING_TRANSFER',
+      Event_Date: rec.Transfer_Date,
+      Reference_ID: transferId,
+      RiderID: '',
+      RiderName: '',
+      Mechanic_ID: '',
+      Mechanic_Name: '',
+      From_Location: fromParking || fromLocation,
+      To_Location: toParking,
+      From_Status: fromStatus,
+      To_Status: nextStatus,
+      Odometer_KM: bike.CurrentKM || '',
+      Summary: 'Parking transfer: ' + (fromParking || fromLocation || '—') + ' -> ' + toParking,
+      Details: [rec.Reason, rec.Condition_Notes].filter(Boolean).join(' · '),
+      PhotoFileIDs: '',
+      created_at: now,
+      updated_at: now,
+      updated_by: actor
+    });
+    logActivity_('ADMIN', actor, 'PARKING_TRANSFER', bike.BikeID + ': ' + (fromParking || '—') + ' -> ' + toParking);
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('bikes', 'PARKING_TRANSFER', transferId, actor);
+    }
+    return jsonOk_('Bike ' + bike.RegistrationNumber + ' transferred to ' + toParking + '.', rec);
+  });
+}
+
+function handleSubmitBikeDamageReport_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
+    if (!bikeId) return jsonErr_('Please select a bike.');
+    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
+    if (!bike) return jsonErr_('Bike not found.');
+
+    var areas = Array.isArray(payload.DamageAreas) ? payload.DamageAreas.join(', ') : String(payload.DamageAreas || '').trim();
+    var description = String(payload.Description || '').trim();
+    if (!areas && !description) return jsonErr_('Please select damage areas or describe the damage.');
+
+    var damageId = generateId_('DMG');
+    var now = nowDubai_();
+    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
+    })[0];
+    var nextRaw = String(payload.NextBikeStatus || '').trim().toUpperCase();
+    var nextStatus = ['DAMAGED', 'MAINTENANCE', 'PARKING', 'AVAILABLE'].indexOf(nextRaw) !== -1 ? nextRaw : '';
+    var prevStatus = String(bike.BikeStatus || '');
+
+    var rec = {
+      Damage_ID: damageId,
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      RiderID: String(payload.RiderID || (activeAsn && activeAsn.RiderID) || ''),
+      RiderName: String(payload.RiderName || (activeAsn && activeAsn.RiderName) || ''),
+      Damage_Date: String(payload.DamageDate || todayDubai_()),
+      Severity: String(payload.Severity || 'Minor').trim(),
+      Damage_Areas: areas,
+      Description: description,
+      Action_Required: String(payload.ActionRequired || 'Workshop Review').trim(),
+      NextBikeStatus: nextStatus || prevStatus,
+      PhotoFileIDs: '',
+      Status: 'OPEN',
+      Reported_By: actor,
+      Resolved_By: '',
+      Resolved_At: '',
+      created_at: now,
+      updated_at: now,
+      updated_by: actor,
+      Is_Deleted: 'FALSE'
+    };
+    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_DAMAGE);
+    appendRowObj_(FLEDX_SHEETS.BIKE_DAMAGE, rec);
+    if (nextStatus) {
+      updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, { BikeStatus: nextStatus, UpdatedAt: now });
+    }
+    logActivity_('ADMIN', actor, 'BIKE_DAMAGE', bike.BikeID + ' (' + rec.Severity + '): ' + areas);
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('bikes', 'BIKE_DAMAGE', damageId, actor);
+    }
+    return jsonOk_('Damage report ' + damageId + ' recorded for ' + bike.RegistrationNumber + '.', rec);
   });
 }

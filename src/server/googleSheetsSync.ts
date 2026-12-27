@@ -2600,7 +2600,7 @@ export async function pullApprovalsFromGoogleSheet(
   }
 
   const nowMs = Date.now();
-  if (!force && (nowMs - lastPullAt < 15000 || nowMs - lastLocalMutationAt < 12000)) {
+  if (!force && (nowMs - lastPullAt < 4000 || nowMs - lastLocalMutationAt < 3000)) {
     return { pulled: false, updatedCount: 0, changes: [] };
   }
 

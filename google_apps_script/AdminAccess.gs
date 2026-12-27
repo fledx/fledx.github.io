@@ -115,9 +115,9 @@ function ensureCentralFledxDriveFolders_() {
   });
 }
 
-function shareCentralAccessForAdmin_(targetEmail, role) {
+function shareCentralAccessForAdmin_(targetEmail, role, allowDirectDriveShare) {
   var email = String(targetEmail || '').trim().toLowerCase();
-  var isViewer = String(role || '').toUpperCase() === 'VIEWER';
+  var roleUp = String(role || '').toUpperCase();
   var result = {
     driveStatus: 'NOT_SHARED',
     driveError: '',
@@ -133,7 +133,20 @@ function shareCentralAccessForAdmin_(targetEmail, role) {
     return result;
   }
 
-  // Share Central Drive Folder
+  // SECURITY SAFEGUARD: Never automatically share the owner's central Google Drive folder
+  // or Master Spreadsheet with regular workers, ADMIN, or VIEWER Gmail accounts.
+  // Workers access only authorized records through the FLEDX app backend proxy.
+  if (allowDirectDriveShare !== true || roleUp !== 'SUPER_ADMIN') {
+    result.driveStatus = 'NOT_SHARED';
+    result.driveError = 'Direct Google Drive sharing is locked to the owner/Super Admin account. Workers access authorized files securely inside FLEDX apps.';
+    result.sheetStatus = 'NOT_SHARED';
+    result.sheetError = 'Direct Google Sheet sharing is locked to the owner/Super Admin account.';
+    return result;
+  }
+
+  var isViewer = roleUp === 'VIEWER';
+
+  // Share Central Drive Folder (Super Admin only when explicitly enabled)
   try {
     var folders = ensureCentralFledxDriveFolders_();
     var folder = DriveApp.getFolderById(folders.rootFolderId);
@@ -215,7 +228,11 @@ function handleShareAdminAccessGas_(payload) {
   var email = String(payload.AdminEmail || '').trim().toLowerCase();
   var role = String(payload.Role || 'ADMIN').toUpperCase();
   var mode = String(payload.Mode || 'SHARE').toUpperCase();
-  var res = mode === 'REVOKE' ? revokeCentralAccessForAdmin_(email) : shareCentralAccessForAdmin_(email, role);
+  var allowDirect = payload.AllowDirectDriveShare === true;
+  if (mode !== 'REVOKE' && (!allowDirect || role !== 'SUPER_ADMIN')) {
+    return jsonErr_('Direct Google Drive & Sheet sharing is restricted to owner/Super Admin accounts only. Regular workers use the FLEDX app securely without Drive access.');
+  }
+  var res = mode === 'REVOKE' ? revokeCentralAccessForAdmin_(email) : shareCentralAccessForAdmin_(email, role, true);
   var adminRow = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
   if (adminRow) {
     updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, adminRow._rowIndex, {

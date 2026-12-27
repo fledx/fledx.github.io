@@ -314,19 +314,19 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
 
       {/* Searchable Table */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
-        <table className="w-full text-xs text-left min-w-[920px]">
+        <table className="w-full text-xs text-left">
           <thead className="bg-[#102139] text-white uppercase text-[10px]">
             <tr>
-              <th className="px-3 py-2.5">{t('forms.bikeNumber')}</th>
-              <th className="px-3 py-2.5">{t('forms.brand')} / {t('forms.owner')}</th>
-              <th className="px-3 py-2.5">{t('forms.location')} / {t('forms.parking')}</th>
-              <th className="px-3 py-2.5">{t('forms.currentRider')}</th>
-              <th className="px-3 py-2.5">{t('forms.project')}</th>
-              <th className="px-3 py-2.5">{t('common.status')}</th>
-              <th className="px-3 py-2.5">{t('forms.damageStatus')}</th>
-              <th className="px-3 py-2.5">{t('forms.mechanic')}</th>
-              <th className="px-3 py-2.5">{t('forms.lastService')}</th>
-              <th className="px-3 py-2.5 text-right">{t('common.actions')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.bikeNumber')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.brand')} / {t('forms.owner')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.location')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.currentRider')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.project')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('common.status')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.damageStatus')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.mechanic')}</th>
+              <th className="px-2 py-2.5 whitespace-nowrap">{t('forms.lastService')}</th>
+              <th className="px-2 py-2.5 text-right whitespace-nowrap sticky right-0 bg-[#102139]">{t('common.actions')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -339,21 +339,21 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
             ) : (
               items.map((item) => (
                 <tr key={item.BikeID} className="hover:bg-slate-50">
-                  <td className="px-3 py-2.5 font-mono font-bold text-[#102139]">
+                  <td className="px-2 py-2.5 font-mono font-bold text-[#102139]">
                     <div>{item.RegistrationNumber || item.BikeID}</div>
                     <div className="text-[10px] text-slate-400 font-normal">{item.BikeID}</div>
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">
                     <div className="font-semibold text-slate-800">{item.BikeBrand || '—'}</div>
                     <div className="text-[10px] text-slate-500">{item.BikeOwner || '—'}</div>
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">
                     <div>{item.WorkLocation || '—'}</div>
                     {item.ParkingLocation && (
                       <div className="text-[10px] text-amber-700 font-semibold">Parking: {item.ParkingLocation}</div>
                     )}
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">
                     {item.CurrentRiderID ? (
                       <>
                         <div className="font-semibold text-slate-800">{item.CurrentRiderName}</div>
@@ -363,8 +363,8 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
                       <span className="text-slate-400">Unassigned</span>
                     )}
                   </td>
-                  <td className="px-3 py-2.5">{item.Project || '—'}</td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">{item.Project || '—'}</td>
+                  <td className="px-2 py-2.5">
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                       item.BikeStatus === 'ASSIGNED' ? 'bg-blue-100 text-blue-800' :
                       item.BikeStatus === 'AVAILABLE' ? 'bg-emerald-100 text-emerald-800' :
@@ -375,7 +375,7 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
                       {item.BikeStatus}
                     </span>
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">
                     {item.DamageStatus === 'OPEN_DAMAGE' ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700">
                         {item.DamageCount} Open
@@ -386,7 +386,7 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
                       <span className="text-slate-400">None</span>
                     )}
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2 py-2.5">
                     {item.CurrentMechanicName ? (
                       <>
                         <div className="font-medium text-slate-800">{item.CurrentMechanicName}</div>
@@ -398,13 +398,13 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
                       <span className="text-slate-400">—</span>
                     )}
                   </td>
-                  <td className="px-3 py-2.5 font-mono text-[11px]">
+                  <td className="px-2 py-2.5 font-mono text-[11px] whitespace-nowrap">
                     {item.LastServiceDate || '—'}
                     {item.LastServiceKM !== null && (
                       <div className="text-[10px] text-slate-500">{item.LastServiceKM} KM</div>
                     )}
                   </td>
-                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                  <td className="px-2 py-2.5 text-right whitespace-nowrap sticky right-0 bg-white">
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"

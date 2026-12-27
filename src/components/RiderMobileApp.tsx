@@ -412,6 +412,8 @@ export default function RiderMobileApp() {
   const [chatSending, setChatSending] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const lastLoadedChatLenRef = useRef(0);
+  const chatLoadingRef = useRef(false);
+  const chatCounterpartyLoadedRef = useRef(false);
 
   // Team contacts state
   const [teamContacts, setTeamContacts] = useState<Array<Record<string, unknown>>>([]);
@@ -464,26 +466,48 @@ export default function RiderMobileApp() {
 
   const handleConfirmSendChatLocation = async () => {
     if (!chatPendingLocation) return;
-    setChatSending(true);
-    const res = await callFledxApi<{ message?: string }>(
+    const loc = chatPendingLocation;
+    const tempId = `temp-loc-${Date.now()}`;
+    const msgText = `📍 Shared Location: ${loc.address || `${loc.latitude}, ${loc.longitude}`}`;
+    const optimisticMsg: Record<string, unknown> = {
+      MessageID: tempId,
+      SenderType: 'RIDER',
+      MessageType: 'LOCATION',
+      MessageText: msgText,
+      Latitude: loc.latitude,
+      Longitude: loc.longitude,
+      Address: loc.address,
+      GoogleMapsUrl: loc.googleMapsUrl,
+      SentAt: 'Sending...',
+      _optimistic: true,
+    };
+    setChatLocationModalOpen(false);
+    setChatPendingLocation(null);
+    setChatMessages((prev) => [...prev, optimisticMsg]);
+    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+
+    const res = await callFledxApi<Record<string, unknown>>(
       'sendChatMessage',
       {
         MessageType: 'LOCATION',
-        MessageText: `📍 Shared Location: ${chatPendingLocation.address || `${chatPendingLocation.latitude}, ${chatPendingLocation.longitude}`}`,
-        Latitude: chatPendingLocation.latitude,
-        Longitude: chatPendingLocation.longitude,
-        Address: chatPendingLocation.address,
-        GoogleMapsUrl: chatPendingLocation.googleMapsUrl,
+        MessageText: msgText,
+        Latitude: loc.latitude,
+        Longitude: loc.longitude,
+        Address: loc.address,
+        GoogleMapsUrl: loc.googleMapsUrl,
       },
       'rider'
     );
-    setChatSending(false);
-    setChatLocationModalOpen(false);
-    setChatPendingLocation(null);
-    if (res.success) {
+    if (res.success && res.data && res.data.MessageID) {
+      setChatMessages((prev) =>
+        prev.map((m) => (String(m.MessageID) === tempId ? res.data : m))
+      );
+      showToast(true, 'Location sent to FLEDX support.');
+    } else if (res.success) {
       loadChat();
       showToast(true, 'Location sent to FLEDX support.');
     } else {
+      setChatMessages((prev) => prev.filter((m) => String(m.MessageID) !== tempId));
       showToast(false, res.message || 'Failed to send location.');
     }
   };
@@ -687,7 +711,16 @@ export default function RiderMobileApp() {
     await Promise.allSettled(tasks);
   }, authScreen === 'main');
   useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', isGasMode ? 10 : 4);
-  useRealtimeSync(async () => {
+  useRealtimeSync(async (evt) => {
+    const evtAction = String(evt?.action || '');
+    if (evtAction === 'sendChatMessage' || evtAction === 'sendAdminMessage') {
+      if (overlay === 'chat') {
+        await loadChat();
+      } else if (evtAction === 'sendAdminMessage') {
+        await refreshDashboard();
+      }
+      return;
+    }
     const tasks: Array<Promise<unknown>> = [refreshDashboard()];
     if (tab === 'oil') tasks.push(loadOilStatus());
     if (overlay === 'penalties') tasks.push(loadMyPenalties());
@@ -790,21 +823,41 @@ export default function RiderMobileApp() {
   };
 
   const loadChat = async () => {
-    const [res, cpRes] = await Promise.all([
-      callFledxApi<Array<Record<string, unknown>>>('getMyConversation', {}, 'rider'),
-      callFledxApi<{ name: string; designation: string; mobile: string; email?: string; profileInfo?: string }>('getChatCounterparty', {}, 'rider').catch(() => null),
-    ]);
-    if (cpRes?.success && cpRes.data) {
-      setChatCounterparty(cpRes.data);
-    }
-    if (res.success && Array.isArray(res.data)) {
-      setChatMessages(res.data);
-      setUnreadChat(0);
-      prevChatCountRef.current = 0;
-      if (res.data.length !== lastLoadedChatLenRef.current) {
-        lastLoadedChatLenRef.current = res.data.length;
-        setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
+    if (chatLoadingRef.current) return;
+    chatLoadingRef.current = true;
+    try {
+      const needsCounterparty = !chatCounterpartyLoadedRef.current;
+      const [res, cpRes] = await Promise.all([
+        callFledxApi<Array<Record<string, unknown>>>('getMyConversation', {}, 'rider', { bypassCache: true }),
+        needsCounterparty
+          ? callFledxApi<{ name: string; designation: string; mobile: string; email?: string; profileInfo?: string }>(
+              'getChatCounterparty',
+              {},
+              'rider'
+            ).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (cpRes?.success && cpRes.data) {
+        chatCounterpartyLoadedRef.current = true;
+        setChatCounterparty(cpRes.data);
       }
+      if (res.success && Array.isArray(res.data)) {
+        setChatMessages((prev) => {
+          const pendingOptimistic = prev.filter((m) => Boolean(m._optimistic));
+          if (pendingOptimistic.length === 0) return res.data;
+          const serverIds = new Set(res.data.map((m) => String(m.MessageID || '')));
+          const stillPending = pendingOptimistic.filter((m) => !serverIds.has(String(m.MessageID || '')));
+          return [...res.data, ...stillPending];
+        });
+        setUnreadChat(0);
+        prevChatCountRef.current = 0;
+        if (res.data.length !== lastLoadedChatLenRef.current) {
+          lastLoadedChatLenRef.current = res.data.length;
+          setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        }
+      }
+    } finally {
+      chatLoadingRef.current = false;
     }
   };
 
@@ -1453,28 +1506,58 @@ export default function RiderMobileApp() {
   };
 
   const handleSendChat = async (attachmentFile?: File) => {
-    if (chatSending) return;
-    if (!chatText.trim() && !attachmentFile) return;
-    setChatSending(true);
+    const trimmed = chatText.trim();
+    if (!trimmed && !attachmentFile) return;
+    if (attachmentFile && chatSending) return;
+
+    const isFileSend = Boolean(attachmentFile);
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: Record<string, unknown> = {
+      MessageID: tempId,
+      SenderType: 'RIDER',
+      MessageType: 'TEXT',
+      MessageText: trimmed || (attachmentFile ? `Uploading ${attachmentFile.name}...` : ''),
+      SentAt: 'Sending...',
+      _optimistic: true,
+    };
+
+    if (!isFileSend) {
+      setChatText('');
+    } else {
+      setChatSending(true);
+    }
+    setChatMessages((prev) => [...prev, optimisticMsg]);
+    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+
     try {
-      const payload: Record<string, unknown> = { MessageText: chatText.trim() };
+      const payload: Record<string, unknown> = { MessageText: trimmed };
       if (attachmentFile) {
         const enc = await fileToBase64(attachmentFile);
         payload.Base64Data = enc.base64;
         payload.MimeType = enc.mimeType;
         payload.FileName = enc.fileName;
       }
-      const res = await callFledxApi('sendChatMessage', payload, 'rider');
-      if (res.success) {
-        setChatText('');
+      const res = await callFledxApi<Record<string, unknown>>('sendChatMessage', payload, 'rider');
+      if (res.success && res.data && res.data.MessageID) {
+        setChatMessages((prev) =>
+          prev.map((m) => (String(m.MessageID) === tempId ? res.data : m))
+        );
+        if (isFileSend) setChatText('');
+        lastLoadedChatLenRef.current += 1;
+      } else if (res.success) {
+        if (isFileSend) setChatText('');
         await loadChat();
       } else {
+        setChatMessages((prev) => prev.filter((m) => String(m.MessageID) !== tempId));
+        if (!isFileSend && trimmed) setChatText(trimmed);
         showToast(false, res.message || 'Failed to send message.');
       }
     } catch (err) {
+      setChatMessages((prev) => prev.filter((m) => String(m.MessageID) !== tempId));
+      if (!isFileSend && trimmed) setChatText(trimmed);
       showToast(false, err instanceof Error ? err.message : 'Failed to send message.');
     } finally {
-      setChatSending(false);
+      if (isFileSend) setChatSending(false);
     }
   };
 
@@ -1483,7 +1566,7 @@ export default function RiderMobileApp() {
     <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-[100dvh] bg-[#F5F7FA] p-0 lg:py-4 lg:px-4 flex items-center justify-center">
       <OfflineIndicator />
       {authScreen === 'main' && (
-        <div className="fixed bottom-2 right-2 z-40 pointer-events-auto lg:bottom-4 lg:right-4">
+        <div className="hidden lg:block fixed bottom-4 right-4 z-40 pointer-events-auto">
           <FirestoreStatusPill compact />
         </div>
       )}
@@ -3481,7 +3564,9 @@ export default function RiderMobileApp() {
                                       {Boolean(m.MessageText) && <p>{String(m.MessageText)}</p>}
                                     </>
                                   )}
-                                  <div className="text-[10px] opacity-65 font-mono-num">{String(m.SentAt)}</div>
+                                  <div className="text-[10px] opacity-65 font-mono-num">
+                                    {m._optimistic ? 'Sending...' : String(m.SentAt)}
+                                  </div>
                                 </div>
                               </div>
                             );

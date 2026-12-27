@@ -52,6 +52,9 @@ function onEditTrigger_(e) {
     }
 
     var editedCol = String(headers[e.range.getColumn() - 1] || '');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_(sheetName.toLowerCase(), 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+    }
     var iKey = sheetName + ':' + recordId + ':SHEET_EDIT:' + Date.now();
     enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);
     appendSyncAuditGas_(sheetName, recordId, 'SHEET_ON_EDIT', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Column ' + editedCol + ' edited on row ' + row);
@@ -69,6 +72,9 @@ function onChangeTrigger_(e) {
   try {
     var changeType = e && e.changeType ? String(e.changeType) : 'OTHER';
     if (changeType === 'REMOVE_ROW' || changeType === 'INSERT_ROW' || changeType === 'EDIT') {
+      if (typeof getOrBumpSyncVersion_ === 'function') {
+        getOrBumpSyncVersion_('spreadsheet', 'SHEET_' + changeType, 'GLOBAL', Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+      }
       appendSyncAuditGas_('SPREADSHEET', 'GLOBAL', 'SHEET_ON_CHANGE_' + changeType, 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Detected changeType=' + changeType);
       notifyCloudSyncWebhook_({
         source: 'APPS_SCRIPT_ON_CHANGE',

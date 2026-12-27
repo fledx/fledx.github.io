@@ -265,6 +265,8 @@ async function executeFledxFetch<T = unknown>(
 
   const isPriorityGasAction =
     !isSafeReadAction(action) ||
+    action === 'getMyConversation' ||
+    action === 'getAllConversations' ||
     action === 'getAdminDashboard' ||
     action === 'getDropdownData' ||
     action === 'validateAdminSession' ||
@@ -456,11 +458,34 @@ export async function callFledxApi<T = unknown>(
         }
       }
       if (json.success && !isSafeRead) {
-        invalidateFledxReadCache(action === 'manageDropdowns' || action === 'updateSettings' || action === 'adminSavePart');
-        broadcastLocalSyncEvent({
-          action,
-          sourceApp: authScope,
-        });
+        const clearsLongRef =
+          action === 'manageDropdowns' ||
+          action === 'updateSettings' ||
+          action === 'adminSavePart' ||
+          action === 'adminTogglePartStatus';
+        const targetedActions =
+          action === 'sendChatMessage'
+            ? ['getMyConversation', 'getAllConversations']
+            : action === 'sendAdminMessage'
+            ? ['getAllConversations', 'getMyConversation', 'getRiderDashboard']
+            : action === 'markAdminConversationRead'
+            ? ['getAllConversations']
+            : action === 'markNotificationRead'
+            ? ['getMyNotifications', 'getRiderDashboard']
+            : action === 'markMechanicNotificationRead'
+            ? ['getMechanicNotifications', 'getMechanicDashboard']
+            : undefined;
+        invalidateFledxReadCache(clearsLongRef, targetedActions, !clearsLongRef && !targetedActions);
+        if (
+          action !== 'markNotificationRead' &&
+          action !== 'markAdminConversationRead' &&
+          action !== 'markMechanicNotificationRead'
+        ) {
+          broadcastLocalSyncEvent({
+            action,
+            sourceApp: authScope,
+          });
+        }
       } else if (json.success && isSafeRead && cacheTtlMs > 0 && cacheKey) {
         const now = Date.now();
         setInMemoryReadCache(cacheKey, json, cacheTtlMs, now);

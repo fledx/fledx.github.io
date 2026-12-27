@@ -11,11 +11,30 @@ function handleGetMyConversation_(payload) {
     return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
   });
 
-  // Mark admin messages as read when rider opens conversation
+  // Mark admin messages as read in one batched column write
+  var unreadIndices = [];
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i].SenderType || '').toUpperCase() === 'ADMIN' && String(rows[i].IsRead).toUpperCase() !== 'TRUE') {
-      updateRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, rows[i]._rowIndex, { IsRead: 'TRUE' });
+      unreadIndices.push(rows[i]._rowIndex);
       rows[i].IsRead = 'TRUE';
+    }
+  }
+  if (unreadIndices.length > 0) {
+    var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
+    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
+    var isReadCol = headers.indexOf('IsRead') + 1;
+    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
+      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+      var colVals = range.getValues();
+      var touched = false;
+      for (var k = 0; k < unreadIndices.length; k++) {
+        var rIdx = unreadIndices[k] - 2;
+        if (rIdx >= 0 && rIdx < colVals.length) {
+          colVals[rIdx][0] = 'TRUE';
+          touched = true;
+        }
+      }
+      if (touched) range.setValues(colVals);
     }
   }
   return jsonOk_('Conversation loaded.', rows);
@@ -68,6 +87,9 @@ function handleSendChatMessage_(payload) {
     GoogleMapsUrl: googleMapsUrl
   };
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
+  }
 
   return jsonOk_('Message sent.', msgRecord);
 }
@@ -81,4 +103,37 @@ function handleGetUnreadMessageCount_(payload) {
       String(m.IsRead).toUpperCase() !== 'TRUE';
   }).length;
   return jsonOk_('Unread count loaded.', { unreadCount: count });
+}
+
+function handleGetChatCounterparty_(payload) {
+  requireRiderSession_(payload);
+  var admins = getAllRows_(FLEDX_SHEETS.ADMIN_USERS).filter(function (a) {
+    return String(a.IsActive || 'TRUE').toUpperCase() === 'TRUE' && String(a.Is_Deleted || '').toUpperCase() !== 'TRUE';
+  });
+  var primaryAdmin = null;
+  for (var i = 0; i < admins.length; i++) {
+    if (String(admins[i].Role || '').toUpperCase() === 'SUPER_ADMIN') {
+      primaryAdmin = admins[i];
+      break;
+    }
+  }
+  if (!primaryAdmin && admins.length > 0) primaryAdmin = admins[0];
+
+  var contacts = [];
+  try {
+    contacts = getAllRows_(FLEDX_SHEETS.TEAM_CONTACTS).filter(function (c) {
+      return String(c.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+        String(c.Status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+    });
+  } catch (e) {
+    contacts = [];
+  }
+  var support = contacts.length > 0 ? contacts[0] : null;
+  return jsonOk_('Chat counterparty loaded.', {
+    name: String((support && support.Name) || (primaryAdmin && primaryAdmin.AdminName) || 'FLEDX Fleet Operations'),
+    designation: String((support && support.Designation) || (primaryAdmin && primaryAdmin.Role) || 'Fleet Support Desk'),
+    mobile: String((support && (support.Phone || support.Mobile)) || '+971 00 000 0000'),
+    email: String((primaryAdmin && primaryAdmin.AdminEmail) || 'admin@fledx.ae'),
+    profileInfo: String((support && support.Department) || 'Official FLEDX Operations & Support')
+  });
 }

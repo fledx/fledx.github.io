@@ -3,6 +3,7 @@ export const LONG_LIVED_READ_ACTIONS = new Set([
   'getPublicConfig',
   'getSettings',
   'getPartsCatalogue',
+  'getChatCounterparty',
 ]);
 
 export const LONG_LIVED_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -31,7 +32,32 @@ export function setInMemoryReadCache<T = unknown>(
   inMemoryReadCache.set(key, { value, expiresAt: now + ttlMs });
 }
 
-export function invalidateFledxReadCache(clearSessionRef = false): void {
+export function invalidateFledxReadCache(
+  clearSessionRef = false,
+  onlyActions?: string[],
+  preserveLongLived = false
+): void {
+  if (Array.isArray(onlyActions) && onlyActions.length > 0) {
+    const targets = onlyActions.map((a) => `::${a}::`);
+    for (const key of inMemoryReadCache.keys()) {
+      if (targets.some((t) => key.includes(t))) {
+        inMemoryReadCache.delete(key);
+      }
+    }
+    if (clearSessionRef) {
+      clearSessionRefCache();
+    }
+    return;
+  }
+  if (preserveLongLived) {
+    const longLivedMarkers = Array.from(LONG_LIVED_READ_ACTIONS).map((a) => `::${a}::`);
+    for (const key of inMemoryReadCache.keys()) {
+      if (!longLivedMarkers.some((m) => key.includes(m))) {
+        inMemoryReadCache.delete(key);
+      }
+    }
+    return;
+  }
   inMemoryReadCache.clear();
   if (clearSessionRef) {
     clearSessionRefCache();

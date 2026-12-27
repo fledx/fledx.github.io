@@ -212,6 +212,9 @@ function handleRegisterRider_(payload) {
       ProfileUpdatedOnceAt: ''
     });
     logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval).');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('riders', 'REGISTER_RIDER', riderId, riderId);
+    }
     return jsonOk_('Registration submitted! Please wait for Admin approval before logging in.', {
       RiderID: riderId,
       Status: 'PENDING',

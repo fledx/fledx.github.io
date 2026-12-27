@@ -787,6 +787,7 @@ export default function AdminPanel() {
   const [adminReplyText, setAdminReplyText] = useState('');
   const [chatSending, setChatSending] = useState(false);
   const adminChatEndRef = useRef<HTMLDivElement>(null);
+  const convLoadingRef = useRef(false);
   const prevAdminChatCountRef = useRef(0);
   const prevAdminChatRiderRef = useRef('');
 
@@ -1434,30 +1435,118 @@ export default function AdminPanel() {
     await syncGoogleBannerStatus();
   };
 
-  const pollActiveAdminTab = async () => {
+  const pollActiveAdminTab = async (evt?: { action?: string }) => {
     if (!admin || !getAdminToken()) return;
+    if (evt?.action === 'sendAdminMessage' && activeTabRef.current === 'chat') {
+      return;
+    }
     const reqSeq = loadSeqRef.current;
     const tab = activeTabRef.current;
     if (tab === 'dashboard') {
       await loadCoreAdminData(true, reqSeq, undefined, false);
+    } else if (tab === 'chat') {
+      await loadAdminConversations();
     } else {
       await loadTabModuleData(tab, true, reqSeq);
     }
   };
 
   const loadAdminConversations = async () => {
-    if (!admin || !getAdminToken()) return;
-    const convRes = await callFledxApi<Array<Record<string, unknown>>>('getAllConversations', {}, 'admin');
-    if (convRes.success && Array.isArray(convRes.data)) {
-      setConversations(convRes.data);
+    if (!admin || !getAdminToken() || convLoadingRef.current) return;
+    convLoadingRef.current = true;
+    try {
+      const convRes = await callFledxApi<Array<Record<string, unknown>>>(
+        'getAllConversations',
+        {},
+        'admin',
+        { bypassCache: true }
+      );
+      if (convRes.success && Array.isArray(convRes.data)) {
+        setConversations((prev) => {
+          const optimisticByRider = new Map<string, Array<Record<string, unknown>>>();
+          for (const conv of prev) {
+            const rid = normalizeRiderId(conv.RiderID);
+            const msgs = ((conv.messages || []) as Array<Record<string, unknown>>).filter((m) =>
+              Boolean(m._optimistic)
+            );
+            if (rid && msgs.length > 0) optimisticByRider.set(rid, msgs);
+          }
+          if (optimisticByRider.size === 0) return convRes.data;
+          return convRes.data.map((conv) => {
+            const rid = normalizeRiderId(conv.RiderID);
+            const pending = optimisticByRider.get(rid);
+            if (!pending) return conv;
+            const serverMsgs = (conv.messages || []) as Array<Record<string, unknown>>;
+            const serverIds = new Set(serverMsgs.map((m) => String(m.MessageID || '')));
+            const stillPending = pending.filter((m) => !serverIds.has(String(m.MessageID || '')));
+            if (stillPending.length === 0) return conv;
+            return { ...conv, messages: [...serverMsgs, ...stillPending] };
+          });
+        });
+      }
+    } finally {
+      convLoadingRef.current = false;
     }
   };
 
   const handleSendAdminReply = async (attachmentFile?: File) => {
-    if (!selectedConversation || chatSending || isReadOnly) return;
+    if (!selectedConversation || isReadOnly) return;
     const trimmed = adminReplyText.trim();
     if (!trimmed && !attachmentFile) return;
-    setChatSending(true);
+    const isFileSend = Boolean(attachmentFile);
+    if (isFileSend && chatSending) return;
+
+    const targetRid = normalizeRiderId(selectedConversation.RiderID);
+    const tempId = `temp-admin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: Record<string, unknown> = {
+      MessageID: tempId,
+      ConversationID: `CONV-${targetRid}`,
+      RiderID: targetRid,
+      SenderType: 'ADMIN',
+      MessageType: 'TEXT',
+      MessageText: trimmed || (attachmentFile ? `Uploading ${attachmentFile.name}...` : ''),
+      SentAt: 'Sending...',
+      IsRead: 'FALSE',
+      _optimistic: true,
+    };
+
+    const appendOrReplace = (replaceId: string | null, msg: Record<string, unknown> | null) => {
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (normalizeRiderId(c.RiderID) !== targetRid) return c;
+          const existing = (c.messages || []) as Array<Record<string, unknown>>;
+          let nextMsgs: Array<Record<string, unknown>>;
+          if (replaceId && msg) {
+            nextMsgs = existing.map((m) => (String(m.MessageID) === replaceId ? msg : m));
+          } else if (replaceId && !msg) {
+            nextMsgs = existing.filter((m) => String(m.MessageID) !== replaceId);
+          } else if (msg) {
+            nextMsgs = [...existing, msg];
+          } else {
+            nextMsgs = existing;
+          }
+          const last = nextMsgs[nextMsgs.length - 1];
+          return {
+            ...c,
+            messages: nextMsgs,
+            lastMessageText: last
+              ? String(last.MessageText || (last.AttachmentFileID ? '[Attachment]' : '')).trim()
+              : '',
+            lastSentAt: last && !last._optimistic ? String(last.SentAt || '') : c.lastSentAt,
+            lastSenderType: last ? String(last.SenderType || '').toUpperCase() : c.lastSenderType,
+          };
+        })
+      );
+    };
+
+    if (!isFileSend) {
+      setAdminReplyText('');
+    } else {
+      setChatSending(true);
+    }
+    appendOrReplace(null, optimisticMsg);
+    setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+
     try {
       const payload: Record<string, unknown> = {
         RiderID: selectedConversation.RiderID,
@@ -1469,17 +1558,24 @@ export default function AdminPanel() {
         payload.MimeType = enc.mimeType;
         payload.FileName = enc.fileName;
       }
-      const res = await callFledxApi('sendAdminMessage', payload, 'admin');
-      if (res.success) {
-        setAdminReplyText('');
+      const res = await callFledxApi<Record<string, unknown>>('sendAdminMessage', payload, 'admin');
+      if (res.success && res.data && res.data.MessageID) {
+        appendOrReplace(tempId, res.data);
+        if (isFileSend) setAdminReplyText('');
+      } else if (res.success) {
+        if (isFileSend) setAdminReplyText('');
         await loadAdminConversations();
       } else {
+        appendOrReplace(tempId, null);
+        if (!isFileSend && trimmed) setAdminReplyText(trimmed);
         notify(false, res.message || 'Failed to send reply.');
       }
     } catch (err) {
+      appendOrReplace(tempId, null);
+      if (!isFileSend && trimmed) setAdminReplyText(trimmed);
       notify(false, err instanceof Error ? err.message : 'Failed to send reply.');
     } finally {
-      setChatSending(false);
+      if (isFileSend) setChatSending(false);
     }
   };
 
@@ -3311,13 +3407,22 @@ export default function AdminPanel() {
                                 const res = await callFledxApi('approveRider', { RiderID: r.RiderID }, 'admin');
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  setRiders((prev) =>
+                                    prev.map((row) =>
+                                      String(row.RiderID) === String(r.RiderID)
+                                        ? { ...row, Status: 'APPROVED', RejectionReason: '' }
+                                        : row
+                                    )
+                                  );
                                   setSelectedRiderDetail((prev) =>
                                     prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'APPROVED' }
+                                      ? { ...prev, Status: 'APPROVED', RejectionReason: '' }
                                       : prev
                                   );
+                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                    if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
                                 }
-                                await loadAllAdminData();
                               } finally {
                                 setProcessingApprovalId(null);
                               }
@@ -3513,8 +3618,19 @@ export default function AdminPanel() {
                             try {
                               const res = await callFledxApi('approveRider', { RiderID: rid }, 'admin');
                               notify(res.success, res.message);
-                              if (res.success) setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED' });
-                              await loadAllAdminData();
+                              if (res.success) {
+                                setRiders((prev) =>
+                                  prev.map((row) =>
+                                    String(row.RiderID) === String(rid)
+                                      ? { ...row, Status: 'APPROVED', RejectionReason: '' }
+                                      : row
+                                  )
+                                );
+                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED', RejectionReason: '' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                });
+                              }
                             } finally {
                               setProcessingApprovalId(null);
                             }
@@ -7296,11 +7412,18 @@ export default function AdminPanel() {
                       <button
                         key={String(c.RiderID)}
                         type="button"
-                        onClick={async () => {
-                          setSelectedChatRiderId(String(c.RiderID));
+                        onClick={() => {
+                          const targetRid = String(c.RiderID);
+                          setSelectedChatRiderId(targetRid);
                           if (!isReadOnly && Number(c.unreadCount || 0) > 0) {
-                            await callFledxApi('markAdminConversationRead', { RiderID: c.RiderID }, 'admin');
-                            await loadAdminConversations();
+                            setConversations((prev) =>
+                              prev.map((item) =>
+                                normalizeRiderId(item.RiderID) === normalizeRiderId(targetRid)
+                                  ? { ...item, unreadCount: 0 }
+                                  : item
+                              )
+                            );
+                            void callFledxApi('markAdminConversationRead', { RiderID: targetRid }, 'admin');
                           }
                         }}
                         className={`w-full p-3.5 sm:p-4 text-left hover:bg-slate-50 flex items-center justify-between gap-2 ${
@@ -7441,7 +7564,9 @@ export default function AdminPanel() {
                                 </div>
                               )}
                               {Boolean(m.MessageText) && <p className="whitespace-pre-wrap">{String(m.MessageText)}</p>}
-                              <div className="text-[10px] opacity-65 font-mono-num">{String(m.SentAt)}</div>
+                              <div className="text-[10px] opacity-65 font-mono-num">
+                                {m._optimistic ? 'Sending...' : String(m.SentAt)}
+                              </div>
                             </div>
                           </div>
                         );

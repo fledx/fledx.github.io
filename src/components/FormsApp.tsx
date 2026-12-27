@@ -904,7 +904,7 @@ export default function FormsApp() {
       <OfflineIndicator />
       {/* Top FLEDX Navy Header */}
       <header className="bg-[#102139] text-white sticky top-0 z-30 border-b border-white/10">
-        <div className="max-w-5xl mx-auto px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <img src={withBasePath('/forms/icons/forms-192.png', import.meta.env.BASE_URL)} alt="FLEDX Forms" className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl shadow-xs border border-white/20 shrink-0" />
             <div className="min-w-0">
@@ -954,7 +954,7 @@ export default function FormsApp() {
         </div>
 
         {/* 5 Large Mobile-First Tabs */}
-        <div className="max-w-5xl mx-auto px-3 sm:px-4 pb-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 pb-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
           {(
             [
               { id: 'allBikes', label: 'All Bikes', icon: Bike },
@@ -987,7 +987,7 @@ export default function FormsApp() {
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto p-3 sm:p-6 space-y-5">
+      <main className={`${activeTab === 'allBikes' ? 'max-w-7xl' : 'max-w-4xl'} mx-auto p-3 sm:p-6 space-y-5`}>
         <div className="text-xs text-slate-500 bg-white border border-slate-200 rounded-xl px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
           <span>{t.optionalNote}</span>
           <span className="font-mono-num text-[11px] text-[#102139] font-semibold break-all">

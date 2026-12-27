@@ -55,6 +55,7 @@ import {
   ensureCentralDriveStructure,
   revokeDriveFileAccessForGmail,
   shareDriveFileWithGmail,
+  verifyGoogleAccessTokenEmail,
   verifyGoogleIdTokenServer,
 } from './googleAccessService.ts';
 import {
@@ -980,7 +981,7 @@ function ensurePartsSchemaAndSeeds(db: FledxDatabase): boolean {
 }
 
 function writeJsonAtomic(filePath: string, data: unknown) {
-  const serialized = JSON.stringify(data, null, 2);
+  const serialized = JSON.stringify(data);
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   try {
     fs.writeFileSync(tmpPath, serialized, 'utf8');
@@ -8042,6 +8043,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (!gToken) {
           return err('Please sign in with your Super Admin Google account first to create or verify the central Drive folders.');
         }
+        const tokenIdentity = await verifyGoogleAccessTokenEmail(gToken);
+        const adminEmail = normalizeGmail(admin.AdminEmail);
+        if (!tokenIdentity.ok || !tokenIdentity.email) {
+          return err(tokenIdentity.error || 'Could not verify the connected Google account.');
+        }
+        if (tokenIdentity.email !== adminEmail) {
+          return err(`Security block: Connected Gmail "${tokenIdentity.email}" does not match your Super Admin account "${adminEmail}". Only the owner account may configure central Drive folders.`);
+        }
         const existingSetting = db.Settings.find((s) => s.SettingKey === 'CENTRAL_DRIVE_FOLDER_ID');
         const folderRes = await ensureCentralDriveStructure(gToken, String(existingSetting?.SettingValue || ''));
         if (!folderRes.ok || !folderRes.rootFolderId) {
@@ -8107,6 +8116,20 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const applyShareToTarget = async (target: Record<string, unknown>, mode: 'BOTH' | 'DRIVE' | 'SHEET') => {
           const email = normalizeGmail(target.AdminEmail);
           const role = normalizeAdminRole(target.Role);
+          const allowDirectDriveShare = payload.AllowDirectDriveShare === true;
+          // SECURITY SAFEGUARD: Never automatically share the owner's central Google Drive folder
+          // or Master Spreadsheet with regular workers, ADMIN, or VIEWER Gmail accounts.
+          if (!allowDirectDriveShare || role !== 'SUPER_ADMIN') {
+            if (mode === 'BOTH' || mode === 'DRIVE') {
+              target.Drive_Sharing_Status = 'NOT_SHARED';
+              target.Drive_Share_Error = 'Protected: Workers access authorized files through FLEDX app only (no direct Google Drive access).';
+            }
+            if (mode === 'BOTH' || mode === 'SHEET') {
+              target.Sheet_Sharing_Status = 'NOT_SHARED';
+              target.Sheet_Share_Error = 'Protected: Direct Master Sheet access is locked to owner/Super Admin only.';
+            }
+            return;
+          }
           if (mode === 'BOTH' || mode === 'DRIVE') {
             if (!centralFolderId) {
               target.Drive_Sharing_Status = 'NOT_SHARED';

@@ -1372,15 +1372,20 @@ export function reconcileSheetChangesIntoDb(
     }
 
     // B) Two-way Deletion Detection (Sheet row removed physically for previously synced records)
+    const sheetHasAnyRows = sheetRows.length > 1;
     if (opts.enableSheetDeletionDetection !== false && cfg.deletionPolicy !== 'APPEND_ONLY') {
       for (const [upperId, row] of dbMap.entries()) {
         if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
         if (sheetMap.has(upperId)) continue;
         const rawId = String(row[cfg.idField] || upperId).trim();
         const baselineKey = getSyncBaselineKey(cfg.sheetTab, rawId);
-        // Only treat missing Sheet row as a Sheet deletion if it WAS previously synced to Sheets and has no pending CREATE queued
+        // Treat missing Sheet row as a deletion if it was previously synced to Sheets OR came from GOOGLE_SHEET
+        // (or the sheet tab exists with a header row and has no pending outbound CREATE queued for this record).
         const wasSyncedBefore = Boolean(db.Sync_State_Index[baselineKey]);
-        if (!wasSyncedBefore || hasPendingOutboundForRecord(db, cfg.sheetTab, rawId)) continue;
+        const cameFromSheet = String(row.Source_System || '').toUpperCase() === 'GOOGLE_SHEET';
+        const headerOnlySafeEmpty = sheetRows.length === 1 && wasSyncedBefore;
+        if (!wasSyncedBefore && !cameFromSheet && !sheetHasAnyRows && !headerOnlySafeEmpty) continue;
+        if (hasPendingOutboundForRecord(db, cfg.sheetTab, rawId)) continue;
 
         const guard = validateDeletionAllowed(db, cfg.tableKey, row);
         if (!guard.allowed) {

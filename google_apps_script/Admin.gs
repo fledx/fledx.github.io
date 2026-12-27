@@ -199,6 +199,9 @@ function handleApproveRider_(payload) {
   });
   createNotification_(riderId, 'Registration Approved', 'Welcome to FLEDX! Your rider account is now approved.', 'REGISTRATION_APPROVED');
   logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_RIDER', 'Approved rider ' + riderId);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('riders', 'approveRider', riderId, ctx.admin.AdminEmail);
+  }
   return jsonOk_('Rider approved.', null);
 }
 
@@ -214,6 +217,9 @@ function handleRejectRider_(payload) {
     UpdatedAt: nowDubai_()
   });
   logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_RIDER', 'Rejected rider ' + riderId + ': ' + reason);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('riders', 'rejectRider', riderId, ctx.admin.AdminEmail);
+  }
   return jsonOk_('Rider rejected.', null);
 }
 
@@ -226,6 +232,9 @@ function handleSuspendRider_(payload) {
   if (!rider) return jsonErr_('Rider not found.');
   updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { Status: nextStatus, UpdatedAt: nowDubai_() });
   logActivity_('ADMIN', ctx.admin.AdminID, nextStatus === 'SUSPENDED' ? 'SUSPEND_RIDER' : 'REACTIVATE_RIDER', 'Set ' + riderId + ' to ' + nextStatus);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('riders', 'suspendRider', riderId, ctx.admin.AdminEmail);
+  }
   return jsonOk_('Rider status updated to ' + nextStatus + '.', null);
 }
 
@@ -297,6 +306,9 @@ function handleAdminAddRider_(payload) {
       ProfileUpdatedOnceAt: ''
     });
     logActivity_('ADMIN', ctx.admin.AdminID, 'ADD_RIDER', 'Added rider ' + riderId + ' (' + fullName + ').');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('riders', 'adminAddRider', riderId, ctx.admin.AdminEmail);
+    }
     return jsonOk_(
       'Rider "' + fullName + '" (' + riderId + ') added successfully.',
       sanitizeRider_(findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId))
@@ -351,6 +363,9 @@ function handleAdminUpdateRider_(payload) {
   }
   updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, updates);
   logActivity_('ADMIN', ctx.admin.AdminID, 'UPDATE_RIDER', 'Updated rider ' + rider.RiderID + lockNote);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('riders', 'adminUpdateRider', rider.RiderID, ctx.admin.AdminEmail);
+  }
   var msg = payload.ProfileLocked !== undefined
     ? (updates.ProfileLocked === 'FALSE' ? 'Rider profile editing unlocked.' : 'Rider profile editing locked.')
     : 'Rider updated.';
@@ -587,11 +602,12 @@ function handleCreateHandover_(payload) {
     if (!rider || rider.Status !== 'APPROVED') return jsonErr_('Selected rider must be APPROVED.');
 
     var activeAssignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return a.AssignmentStatus === 'ACTIVE';
+      return String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
     });
+    var normRiderId = String(rider.RiderID || '').trim().toUpperCase();
     for (var i = 0; i < activeAssignments.length; i++) {
-      if (activeAssignments[i].RiderID === rider.RiderID) return jsonErr_('RIDER ALREADY HAS A BIKE');
-      if (activeAssignments[i].BikeID === bikeId) return jsonErr_('Bike already has an active assignment.');
+      if (String(activeAssignments[i].RiderID || '').trim().toUpperCase() === normRiderId) return jsonErr_('RIDER ALREADY HAS A BIKE');
+      if (String(activeAssignments[i].BikeID || '').trim().toUpperCase() === bikeId) return jsonErr_('Bike already has an active assignment.');
     }
 
     var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
@@ -684,7 +700,8 @@ function handleCreateReceiving_(payload) {
     if (!riderId) return jsonErr_('Please select a rider.');
 
     var active = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return a.RiderID === riderId && a.AssignmentStatus === 'ACTIVE';
+      return String(a.RiderID || '').trim().toUpperCase() === riderId &&
+        String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
     })[0];
     if (!active) return jsonErr_('NO BIKE ASSIGNED');
 
@@ -1760,13 +1777,32 @@ function handleMarkAdminConversationRead_(payload) {
   var riderId = String(payload.RiderID || '').trim().toUpperCase();
   if (!riderId) return jsonOk_('Marked read.', null);
   var rows = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES);
+  var unreadIndices = [];
   for (var i = 0; i < rows.length; i++) {
     if (
       String(rows[i].RiderID || '').trim().toUpperCase() === riderId &&
       String(rows[i].SenderType || '').toUpperCase() === 'RIDER' &&
       String(rows[i].IsRead).toUpperCase() !== 'TRUE'
     ) {
-      updateRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, rows[i]._rowIndex, { IsRead: 'TRUE' });
+      unreadIndices.push(rows[i]._rowIndex);
+    }
+  }
+  if (unreadIndices.length > 0) {
+    var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
+    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
+    var isReadCol = headers.indexOf('IsRead') + 1;
+    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
+      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+      var colVals = range.getValues();
+      var touched = false;
+      for (var k = 0; k < unreadIndices.length; k++) {
+        var rIdx = unreadIndices[k] - 2;
+        if (rIdx >= 0 && rIdx < colVals.length) {
+          colVals[rIdx][0] = 'TRUE';
+          touched = true;
+        }
+      }
+      if (touched) range.setValues(colVals);
     }
   }
   return jsonOk_('Marked read.', null);
@@ -1813,6 +1849,9 @@ function handleSendAdminMessage_(payload) {
   };
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
   createNotification_(riderId, 'New Support Message', text || 'Admin sent an attachment.', 'ADMIN_CHAT');
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('chat', 'sendAdminMessage', msgRecord.MessageID, ctx.admin.AdminEmail);
+  }
   return jsonOk_('Reply sent.', msgRecord);
 }
 

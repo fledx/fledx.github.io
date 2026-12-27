@@ -339,15 +339,22 @@ async function startServer() {
     const engine = await getEngine();
     const action = String(payload?.action || '').trim();
     if (PULL_BEFORE_ACTIONS.has(action)) {
-      try {
-        const forcePull = Boolean(payload?.forceSheetPull);
-        const pullBudgetMs = action.startsWith('login') || action === 'validateAdminSession' ? 3500 : 2500;
-        await Promise.race([
-          pullApprovalsFromGoogleSheet(engine.mergeSheetApprovalsIntoDb, undefined, forcePull),
-          new Promise<void>((resolve) => setTimeout(resolve, pullBudgetMs)),
-        ]);
-      } catch {
+      const forcePull = Boolean(payload?.forceSheetPull);
+      const isLoginPull = action.startsWith('login') || action === 'adminGoogleSignIn';
+      const pullPromise = pullApprovalsFromGoogleSheet(
+        engine.mergeSheetApprovalsIntoDb,
+        undefined,
+        forcePull
+      ).catch(() => {
         // Ignore transient or slow sheet pull error so dashboard/login stays responsive
+      });
+      if (forcePull || isLoginPull) {
+        await Promise.race([
+          pullPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      } else {
+        void pullPromise;
       }
     }
     const isBulkRoundtrip = IMMEDIATE_SHEET_ROUNDTRIP_ACTIONS.has(action);
@@ -374,7 +381,8 @@ async function startServer() {
     } else if (result.success && MUTATING_ACTIONS.has(action)) {
       triggerBackgroundGoogleSync(engine.getDatabaseSnapshot, engine.mergeSheetApprovalsIntoDb);
       if (APPROVAL_ACTIONS.has(action)) {
-        await waitForPendingGoogleSync(2500);
+        // Sync runs immediately in background without stalling UI button feedback
+        void waitForPendingGoogleSync(1500).catch(() => {});
       }
     }
     res.json(result);
@@ -1469,6 +1477,47 @@ self.addEventListener('notificationclick', (event) => {
       res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }).end(html);
     });
   }
+
+  let isShuttingDown = false;
+  const shutdownGracefully = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[FLEDX Server] Received ${signal}, shutting down cleanly...`);
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 3000);
+    forceTimer.unref();
+
+    httpServer.close(async () => {
+      try {
+        if (vitePromise) {
+          const vite = await vitePromise;
+          await vite.close();
+        }
+      } catch {
+        // Ignore Vite shutdown errors
+      } finally {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      }
+    });
+
+    if (typeof httpServer.closeAllConnections === 'function') {
+      httpServer.closeAllConnections();
+    }
+  };
+
+  process.once('SIGTERM', () => shutdownGracefully('SIGTERM'));
+  process.once('SIGINT', () => shutdownGracefully('SIGINT'));
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[FLEDX Server] Port ${PORT} is already in use (0.0.0.0:${PORT}). Ensure no duplicate server instance is running.`);
+    } else {
+      console.error('[FLEDX Server] HTTP server error:', err);
+    }
+    process.exit(1);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`FLEDX Delivery Service running on http://localhost:${PORT}`);

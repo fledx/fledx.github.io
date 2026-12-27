@@ -38,7 +38,6 @@ import {
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallBanner.tsx';
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
-import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { PushAlertButton } from './PushAlertButton.tsx';
 import { isStaticOrExternalGasBackend, withBasePath } from '../utils/appRouting.ts';
 import { useActivePolling } from '../hooks/useActivePolling.ts';
@@ -1030,149 +1029,161 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
 
   if (!mechanic) {
     return (
-      <div className="min-h-screen bg-[#102139] flex items-center justify-center p-3 sm:p-4">
-        <div className="w-full max-w-md bg-white rounded-3xl p-5 sm:p-8 shadow-2xl space-y-5 sm:space-y-6">
-          <div className="flex items-center justify-between gap-2">
-            <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-xl flex-1">
-              {MECHANIC_LANG_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => changeLang(opt.id)}
-                  className={`h-8 px-1.5 rounded-lg text-[11px] font-bold transition-colors ${
-                    lang === opt.id ? 'bg-[#102139] text-white shadow-2xs' : 'text-slate-600 hover:text-[#102139]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+      <div className="min-h-[100dvh] bg-[#F5F7FA] p-0 lg:py-4 lg:px-4 flex items-center justify-center">
+        <OfflineIndicator />
+        <div className="w-full lg:max-w-[440px] mx-auto flex justify-center">
+          <div className="w-full lg:max-w-[440px] h-[100dvh] lg:h-[min(840px,92dvh)] bg-[#F5F7FA] lg:border lg:border-slate-300 lg:rounded-[28px] overflow-hidden flex flex-col lg:shadow-sm relative">
+            <div className="flex-1 overflow-y-auto p-6 flex flex-col justify-between bg-[#F5F7FA] space-y-5">
+              <div>
+                <div className="bg-[#102139] rounded-2xl p-5 text-white mb-6">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={withBasePath('/mechanic/icons/mechanic-192.png', import.meta.env.BASE_URL)}
+                        alt="FLEDX Mechanic"
+                        className="w-9 h-9 rounded-xl border border-white/20 shrink-0"
+                      />
+                      <span className="font-display text-2xl font-extrabold tracking-wider text-[#16C5AC]">FLEDX</span>
+                    </div>
+                    <div className="relative flex items-center bg-white/10 hover:bg-white/20 rounded-xl px-2 py-1.5 shrink-0">
+                      <Globe className="w-3.5 h-3.5 text-[#16C5AC] mr-1 shrink-0" />
+                      <select
+                        aria-label={t.languageLabel}
+                        value={lang}
+                        onChange={(e) => changeLang(e.target.value as MechanicLang)}
+                        className="bg-transparent text-white text-[11px] font-bold focus:outline-none cursor-pointer pr-1"
+                      >
+                        {MECHANIC_LANG_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id} className="text-[#102139] bg-white">
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <h1 className="font-display text-lg font-semibold mt-3">{t.appTitle}</h1>
+                  <p className="text-xs text-slate-300 mt-1">{t.appSubtitle}</p>
+                </div>
+
+                {errorMsg && (
+                  <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl font-medium">
+                    {errorMsg}
+                  </div>
+                )}
+
+                {authScreen === 'login' ? (
+                  <form onSubmit={handleLogin} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1.5">{t.mechId}</label>
+                      <input
+                        type="text"
+                        required
+                        value={mechId}
+                        onChange={(e) => setMechId(e.target.value)}
+                        placeholder="e.g. MECH-101"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1.5">{t.pinCode}</label>
+                      <input
+                        type="password"
+                        required
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value)}
+                        placeholder="••••"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] transition-colors disabled:opacity-50"
+                    >
+                      {loading ? t.authenticating : t.signInBtn}
+                    </button>
+                    <div className="text-center pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setAuthScreen('register')}
+                        className="text-sm font-semibold text-[#102139] hover:text-[#16C5AC]"
+                      >
+                        {t.newMechRegister}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleRegister} className="space-y-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">{t.fullName}</label>
+                      <input
+                        type="text"
+                        required
+                        value={regForm.FullName}
+                        onChange={(e) => setRegForm({ ...regForm, FullName: e.target.value })}
+                        placeholder="e.g. Rashid Ali"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">{t.mechId}</label>
+                      <input
+                        type="text"
+                        required
+                        value={regForm.MechanicID}
+                        onChange={(e) => setRegForm({ ...regForm, MechanicID: e.target.value })}
+                        placeholder="e.g. MECH-102"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">{t.mobileNumber}</label>
+                      <input
+                        type="tel"
+                        required
+                        value={regForm.Mobile}
+                        onChange={(e) => setRegForm({ ...regForm, Mobile: e.target.value })}
+                        placeholder="+97150..."
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#102139] mb-1">{t.createPin}</label>
+                      <input
+                        type="password"
+                        required
+                        value={regForm.PIN}
+                        onChange={(e) => setRegForm({ ...regForm, PIN: e.target.value })}
+                        placeholder="••••"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm hover:bg-[#14b29b] disabled:opacity-50"
+                    >
+                      {loading ? t.submitting : t.registerBtn}
+                    </button>
+                    <div className="text-center pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setAuthScreen('login')}
+                        className="text-xs font-semibold text-slate-600 hover:underline"
+                      >
+                        {t.alreadyRegistered}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              <div className="pt-4 border-t border-slate-200">
+                <PWAInstallButton appId="mechanic" appName={t.appTitle} label={t.installAppBtn} />
+              </div>
             </div>
-            <LanguageSwitcher compact />
-          </div>
-
-          <div className="text-center space-y-2">
-            <img src={withBasePath('/mechanic/icons/mechanic-192.png', import.meta.env.BASE_URL)} alt="FLEDX Mechanic" className="w-16 h-16 rounded-2xl mx-auto shadow-sm border border-slate-200" />
-            <h1 className="font-display text-2xl font-bold text-[#102139]">{t.appTitle}</h1>
-            <p className="text-xs text-slate-500">{t.appSubtitle}</p>
-          </div>
-
-          {errorMsg && (
-            <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl font-medium">
-              {errorMsg}
-            </div>
-          )}
-
-          {authScreen === 'login' ? (
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.mechId}</label>
-                <input
-                  type="text"
-                  required
-                  value={mechId}
-                  onChange={(e) => setMechId(e.target.value)}
-                  placeholder="e.g. MECH-101"
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.pinCode}</label>
-                <input
-                  type="password"
-                  required
-                  value={pin}
-                  onChange={(e) => setPin(e.target.value)}
-                  placeholder="••••"
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full h-12 rounded-xl bg-[#102139] text-white font-bold text-sm hover:bg-[#193256] transition-colors"
-              >
-                {loading ? t.authenticating : t.signInBtn}
-              </button>
-              <div className="text-center pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAuthScreen('register')}
-                  className="text-xs font-semibold text-[#0F766E] hover:underline"
-                >
-                  {t.newMechRegister}
-                </button>
-              </div>
-            </form>
-          ) : (
-            <form onSubmit={handleRegister} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.fullName}</label>
-                <input
-                  type="text"
-                  required
-                  value={regForm.FullName}
-                  onChange={(e) => setRegForm({ ...regForm, FullName: e.target.value })}
-                  placeholder="e.g. Rashid Ali"
-                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.mechId}</label>
-                <input
-                  type="text"
-                  required
-                  value={regForm.MechanicID}
-                  onChange={(e) => setRegForm({ ...regForm, MechanicID: e.target.value })}
-                  placeholder="e.g. MECH-102"
-                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.mobileNumber}</label>
-                <input
-                  type="tel"
-                  required
-                  value={regForm.Mobile}
-                  onChange={(e) => setRegForm({ ...regForm, Mobile: e.target.value })}
-                  placeholder="+97150..."
-                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#102139] mb-1">{t.createPin}</label>
-                <input
-                  type="password"
-                  required
-                  value={regForm.PIN}
-                  onChange={(e) => setRegForm({ ...regForm, PIN: e.target.value })}
-                  placeholder="••••"
-                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full h-11 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm hover:bg-[#14b29b]"
-              >
-                {loading ? t.submitting : t.registerBtn}
-              </button>
-              <div className="text-center pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAuthScreen('login')}
-                  className="text-xs font-semibold text-slate-600 hover:underline"
-                >
-                  {t.alreadyRegistered}
-                </button>
-              </div>
-            </form>
-          )}
-
-          <div className="pt-3 border-t border-slate-100">
-            <PWAInstallButton appId="mechanic" appName={t.appTitle} label={t.installAppBtn} />
           </div>
         </div>
-        <OfflineIndicator />
       </div>
     );
   }
@@ -1190,193 +1201,183 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
   );
 
   return (
-    <div className="min-h-screen bg-[#F5F7FA] text-[#102139] flex flex-col">
-      {toast && (
-        <div className="fixed bottom-5 right-4 left-4 sm:left-auto sm:max-w-sm z-50 bg-[#102139] text-white px-5 py-3 rounded-2xl shadow-xl flex items-center gap-2 text-xs font-bold">
-          <CheckCircle2 className="w-4 h-4 text-[#16C5AC] shrink-0" />
-          <span>{toast.text}</span>
-        </div>
-      )}
+    <div className="min-h-[100dvh] bg-[#F5F7FA] p-0 lg:py-4 lg:px-4 flex items-center justify-center text-[#102139]">
+      <OfflineIndicator />
+      <div className="hidden lg:block fixed bottom-4 right-4 z-40 pointer-events-auto">
+        <FirestoreStatusPill compact />
+      </div>
 
-      {/* Header */}
-      <header className="bg-[#102139] text-white px-3 sm:px-6 py-2.5 min-h-14 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 shadow-md">
-        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
-          <img src={withBasePath('/mechanic/icons/mechanic-192.png', import.meta.env.BASE_URL)} alt="Mechanic" className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-white/20 shrink-0" />
-          <div className="min-w-0">
-            <h1 className="font-display font-bold text-sm sm:text-base truncate">{t.appTitle}</h1>
-            <p className="text-[11px] text-[#16C5AC] truncate">{t.workshop}: {String(mechanic.Workshop || 'Main Abu Dhabi')}</p>
-          </div>
-        </div>
-        <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2.5 w-full sm:w-auto shrink-0">
-          <div className="hidden lg:flex">
-            <FirestoreStatusPill compact />
-          </div>
-          <div className="relative flex items-center bg-white/10 hover:bg-white/20 rounded-xl px-2 py-1.5 min-w-0">
-            <Globe className="w-3.5 h-3.5 text-[#16C5AC] mr-1 shrink-0" />
-            <select
-              aria-label={t.languageLabel}
-              value={lang}
-              onChange={(e) => changeLang(e.target.value as MechanicLang)}
-              className="bg-transparent text-white text-[11px] font-bold focus:outline-none cursor-pointer pr-1 max-w-[115px] sm:max-w-none"
-            >
-              {MECHANIC_LANG_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id} className="text-[#102139] bg-white">
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => mechPolling.refreshNow()}
-              disabled={mechPolling.isRefreshing}
-              className={`px-2.5 py-1.5 rounded-xl text-white text-[11px] font-mono-num flex items-center gap-1.5 ${
-                syncInfo.lastSyncError ? 'bg-red-500/25 border border-red-400/40' : 'bg-white/10 hover:bg-white/20'
-              }`}
-              title={
-                syncInfo.lastSyncError
-                  ? `Sync error: ${syncInfo.lastSyncError}`
-                  : mechPolling.lastRefreshAt
-                  ? `Synced ${mechPolling.lastRefreshAt} (${mechPolling.intervalSeconds}s auto-sync)`
-                  : t.syncNow
-              }
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${
-                  syncInfo.lastSyncError ? 'text-red-300' : 'text-[#16C5AC]'
-                } ${mechPolling.isRefreshing ? 'animate-spin' : ''}`}
+      <div className="w-full lg:max-w-[440px] mx-auto flex justify-center">
+        <div className="w-full lg:max-w-[440px] h-[100dvh] lg:h-[min(840px,92dvh)] bg-[#F5F7FA] lg:border lg:border-slate-300 lg:rounded-[28px] overflow-hidden flex flex-col lg:shadow-sm relative">
+          {toast && (
+            <div className="absolute top-16 left-4 right-4 z-50 bg-[#102139] text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 text-xs font-bold">
+              <CheckCircle2 className="w-4 h-4 text-[#16C5AC] shrink-0" />
+              <span>{toast.text}</span>
+            </div>
+          )}
+
+          {/* Compact Header matching Rider App */}
+          <header className="shrink-0 h-14 bg-[#102139] text-white px-3 flex items-center justify-between gap-2 z-20">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <img
+                src={withBasePath('/mechanic/icons/mechanic-192.png', import.meta.env.BASE_URL)}
+                alt="Mechanic"
+                className="w-8 h-8 rounded-lg border border-white/20 shrink-0"
               />
-              <span className="hidden lg:inline">
-                {mechPolling.isRefreshing
-                  ? t.syncing
-                  : syncInfo.lastSyncError
-                  ? 'Error'
-                  : syncInfo.syncState === 'SYNCING'
-                  ? t.syncing
-                  : mechPolling.lastRefreshAt
-                  ? `Synced ${mechPolling.lastRefreshAt}`
-                  : 'Connected'}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const next = !soundEnabled;
-                setSoundEnabled(next);
-                setRingtoneEnabled(next);
-                if (next) playNotificationRingtone(ringStyle, true);
-              }}
-              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-              title={soundEnabled ? t.ringtoneOn : t.ringtoneMuted}
-            >
-              {soundEnabled ? <Volume2 className="w-4 h-4 text-[#16C5AC]" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('notifications')}
-              className="relative p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-              title={t.alertsTooltip}
-            >
-              <Bell className="w-4 h-4" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#16C5AC] text-[#102139] font-mono-num text-[10px] font-bold flex items-center justify-center">
-                  {unreadCount}
-                </span>
-              )}
-            </button>
-            <PushAlertButton appScope="/mechanic/" authRole="mechanic" compact />
-            <div className="hidden md:flex">
-              <LanguageSwitcher compact />
+              <div className="min-w-0">
+                <h1 className="font-display font-bold text-sm truncate leading-tight">
+                  {String(mechanic.FullName || t.appTitle)}
+                </h1>
+                <p className="text-[10px] text-[#16C5AC] truncate leading-tight">
+                  {String(mechanic.MechanicID)} · {String(mechanic.Workshop || 'Main Abu Dhabi')}
+                </p>
+              </div>
             </div>
-            <div className="text-right hidden md:block">
-              <div className="text-xs font-bold">{String(mechanic.FullName)}</div>
-              <div className="text-[10px] text-slate-300 font-mono-num">{String(mechanic.MechanicID)}</div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => mechPolling.refreshNow()}
+                disabled={mechPolling.isRefreshing}
+                className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                  syncInfo.lastSyncError ? 'bg-red-500/25 border border-red-400/40' : 'hover:bg-white/10'
+                }`}
+                title={
+                  syncInfo.lastSyncError
+                    ? `Sync error: ${syncInfo.lastSyncError}`
+                    : mechPolling.lastRefreshAt
+                    ? `Synced ${mechPolling.lastRefreshAt} (${mechPolling.intervalSeconds}s auto-sync)`
+                    : t.syncNow
+                }
+                aria-label={t.syncNow}
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${
+                    syncInfo.lastSyncError ? 'text-red-300' : 'text-[#16C5AC]'
+                  } ${mechPolling.isRefreshing ? 'animate-spin' : ''}`}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !soundEnabled;
+                  setSoundEnabled(next);
+                  setRingtoneEnabled(next);
+                  if (next) playNotificationRingtone(ringStyle, true);
+                }}
+                className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10"
+                title={soundEnabled ? t.ringtoneOn : t.ringtoneMuted}
+                aria-label={soundEnabled ? t.ringtoneOn : t.ringtoneMuted}
+              >
+                {soundEnabled ? <Volume2 className="w-4 h-4 text-[#16C5AC]" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('notifications')}
+                className="relative w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10"
+                title={t.alertsTooltip}
+                aria-label={t.alertsTooltip}
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute top-0.5 right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#16C5AC] text-[#102139] font-mono-num text-[9px] font-bold flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('profile')}
+                className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                  tab === 'profile' ? 'bg-[#16C5AC] text-[#102139]' : 'hover:bg-white/10 text-white'
+                }`}
+                title={t.tabProfile}
+                aria-label={t.tabProfile}
+              >
+                <User className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10 text-slate-300 hover:text-white"
+                title={t.logout}
+                aria-label={t.logout}
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white"
-              title={t.logout}
-            >
-              <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
-            </button>
-          </div>
-        </div>
-      </header>
+          </header>
 
-      {/* Live Incoming Alert Banner */}
-      {liveAlertBanner && (
-        <div
-          className={`px-3 sm:px-6 py-3 text-white flex items-center justify-between gap-3 shadow-md ${
-            liveAlertBanner.type.includes('URGENT')
-              ? 'bg-red-600'
-              : liveAlertBanner.type.includes('WARNING')
-              ? 'bg-amber-600'
-              : 'bg-[#102139] border-b border-[#16C5AC]'
-          }`}
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <Bell className="w-5 h-5 shrink-0 animate-bounce text-[#16C5AC]" />
-            <div className="min-w-0">
-              <div className="text-xs font-bold">{liveAlertBanner.title}</div>
-              <p className="text-xs opacity-90 truncate">{liveAlertBanner.message}</p>
+          {/* Slim Utility Bar: Language & Push Alerts */}
+          <div className="shrink-0 bg-white border-b border-slate-200 px-3 py-1.5 flex items-center justify-between gap-2">
+            <div className="relative flex items-center bg-slate-100 rounded-lg px-2 py-1 min-w-0">
+              <Globe className="w-3.5 h-3.5 text-[#0F766E] mr-1 shrink-0" />
+              <select
+                aria-label={t.languageLabel}
+                value={lang}
+                onChange={(e) => changeLang(e.target.value as MechanicLang)}
+                className="bg-transparent text-[#102139] text-[11px] font-bold focus:outline-none cursor-pointer pr-1"
+              >
+                {MECHANIC_LANG_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id} className="text-[#102139] bg-white">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <PushAlertButton appScope="/mechanic/" authRole="mechanic" compact />
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setTab(
-                  liveAlertBanner.type.includes('OIL')
-                    ? 'oil'
-                    : liveAlertBanner.type === 'MECHANIC_JOB_ASSIGNED'
-                    ? 'jobs'
-                    : 'notifications'
-                );
-                setLiveAlertBanner(null);
-              }}
-              className="px-3 py-1 rounded-lg bg-white/20 text-xs font-bold hover:bg-white/30"
-            >
-              {t.openBtn}
-            </button>
-            <button
-              type="button"
-              onClick={() => setLiveAlertBanner(null)}
-              className="p-1 rounded-lg hover:bg-white/20"
-              aria-label="Close alert banner"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
 
-      {/* Navigation Tabs */}
-      <main className="flex-1 max-w-6xl w-full mx-auto p-3 sm:p-6 space-y-5 sm:space-y-6">
-        <div className="flex gap-2 border-b border-slate-200 pb-3 overflow-x-auto">
-          {[
-            { id: 'dashboard', label: t.tabDashboard, icon: Wrench },
-            { id: 'oil', label: `${t.tabOil} (${activeOilJobs.length})`, icon: Droplets },
-            { id: 'jobs', label: `${t.tabJobs} (${jobs.length})`, icon: Bike },
-            { id: 'parts', label: `${t.tabParts} (${partsCatalogue.length})`, icon: Package },
-            { id: 'attendance', label: t.tabAttendance, icon: Clock },
-            { id: 'notifications', label: `${t.tabNotifications} (${unreadCount})`, icon: Bell },
-            { id: 'profile', label: t.tabProfile, icon: User },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id as MechTab)}
-              className={`px-3.5 sm:px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
-                tab === item.id ? 'bg-[#102139] text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          {/* Live Incoming Alert Banner */}
+          {liveAlertBanner && (
+            <div
+              className={`shrink-0 px-3 py-2.5 text-white flex items-center justify-between gap-2 shadow-md ${
+                liveAlertBanner.type.includes('URGENT')
+                  ? 'bg-red-600'
+                  : liveAlertBanner.type.includes('WARNING')
+                  ? 'bg-amber-600'
+                  : 'bg-[#102139] border-b border-[#16C5AC]'
               }`}
             >
-              <item.icon className="w-4 h-4 text-[#16C5AC]" />
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
+              <div className="flex items-center gap-2 min-w-0">
+                <Bell className="w-4 h-4 shrink-0 animate-bounce text-[#16C5AC]" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">{liveAlertBanner.title}</div>
+                  <p className="text-[11px] opacity-90 truncate">{liveAlertBanner.message}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab(
+                      liveAlertBanner.type.includes('OIL')
+                        ? 'oil'
+                        : liveAlertBanner.type === 'MECHANIC_JOB_ASSIGNED'
+                        ? 'jobs'
+                        : 'notifications'
+                    );
+                    setLiveAlertBanner(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/20 text-[11px] font-bold hover:bg-white/30"
+                >
+                  {t.openBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLiveAlertBanner(null)}
+                  className="p-1 rounded-lg hover:bg-white/20"
+                  aria-label="Close alert banner"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scrollable Body — flex-1 min-h-0 guarantees bottom nav never overlaps content */}
+          <main className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4 pb-6">
 
         {/* TAB 1: DASHBOARD */}
         {tab === 'dashboard' && (
@@ -1396,7 +1397,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             />
 
             {/* Quick Shift Bar */}
-            <div className="bg-gradient-to-r from-[#102139] to-[#1d3557] rounded-3xl p-4 sm:p-6 text-white shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="bg-gradient-to-r from-[#102139] to-[#1d3557] rounded-2xl p-4 text-white shadow-md flex flex-col items-start justify-between gap-3">
               <div className="min-w-0">
                 <span className="text-xs text-[#16C5AC] font-bold uppercase tracking-wider">{t.shiftDutyStatus}</span>
                 <h2 className="font-display text-lg sm:text-xl font-bold mt-1">
@@ -1448,16 +1449,16 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             </div>
 
             {/* 4 Stat KPI Cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+            <div className="grid grid-cols-2 gap-3">
               {[
                 { label: t.kpiOilReady, val: activeOilJobs.length, color: 'text-teal-600' },
                 { label: t.kpiAssignedJobs, val: jobs.length, color: 'text-indigo-600' },
                 { label: t.kpiInProgress, val: jobs.filter((j) => j.Status === 'IN_PROGRESS' || j.Status === 'ASSIGNED').length, color: 'text-amber-600' },
                 { label: t.kpiOvertimeHours, val: `${dashboardStats?.totalOvertimeHours || 0}h`, color: 'text-emerald-600' },
               ].map((s) => (
-                <div key={s.label} className="bg-white rounded-2xl border border-slate-200 p-3.5 sm:p-5 shadow-xs min-w-0">
-                  <div className="text-xs text-slate-500 truncate">{s.label}</div>
-                  <div className={`font-mono-num text-2xl sm:text-3xl font-extrabold ${s.color} mt-1`}>{s.val}</div>
+                <div key={s.label} className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-xs min-w-0">
+                  <div className="text-[11px] text-slate-500 truncate">{s.label}</div>
+                  <div className={`font-mono-num text-2xl font-extrabold ${s.color} mt-1`}>{s.val}</div>
                 </div>
               ))}
             </div>
@@ -1610,7 +1611,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                 {oilSubFilter === 'ACTIVE' ? t.noOilWaiting : t.noCompletedOil}
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-3.5">
                 {(oilSubFilter === 'ACTIVE' ? activeOilJobs : historyOilJobs).map((o) => {
                   const reqId = String(o.Request_ID || o.RequestID || '');
                   const wf = String(o.Workflow_Status || o.RequestStatus || '').toUpperCase();
@@ -1842,7 +1843,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
         {tab === 'jobs' && (
           <div className="space-y-4">
             <h2 className="font-display font-bold text-xl text-[#102139]">{t.repairJobsTitle}</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-3.5">
               {jobs.map((job) => (
                 <div key={String(job.JobID)} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 shadow-xs">
                   <div className="flex items-center justify-between">
@@ -2192,7 +2193,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
 
         {/* TAB 5: PROFILE & RINGTONE SETTINGS */}
         {tab === 'profile' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+          <div className="grid grid-cols-1 gap-4">
             <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4 shadow-xs">
               <h2 className="font-display font-bold text-lg text-[#102139]">{t.profileTitle}</h2>
               <div className="space-y-3 text-sm">
@@ -2302,8 +2303,44 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             </div>
           </div>
         )}
-      </main>
-      <OfflineIndicator />
+          </main>
+
+          {/* Flex-Locked Bottom Navigation matching Rider App */}
+          <nav className="shrink-0 w-full min-h-16 bg-[#102139] border-t border-slate-700 grid grid-cols-5 z-30 shadow-2xl safe-bottom">
+            {(
+              [
+                { id: 'dashboard', label: t.tabDashboard, icon: Wrench, badge: 0 },
+                { id: 'oil', label: t.tabOil, icon: Droplets, badge: activeOilJobs.length },
+                { id: 'jobs', label: t.tabJobs, icon: Bike, badge: jobs.length },
+                { id: 'parts', label: t.tabParts, icon: Package, badge: 0 },
+                { id: 'attendance', label: t.tabAttendance, icon: Clock, badge: 0 },
+              ] as const
+            ).map((item) => {
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`relative flex flex-col items-center justify-center gap-1 px-1 text-[10px] font-semibold ${
+                    active ? 'text-[#16C5AC]' : 'text-slate-300'
+                  }`}
+                >
+                  <div className="relative">
+                    <item.icon className={`w-5 h-5 ${active ? 'text-[#16C5AC]' : 'text-slate-300'}`} />
+                    {item.badge > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#16C5AC] text-[#102139] font-mono-num text-[9px] font-bold flex items-center justify-center">
+                        {item.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className={`truncate max-w-full ${active ? 'text-[#16C5AC]' : 'text-slate-300'}`}>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </div>
 
       {/* Update Job & Invoice Modal */}
       {selectedJob && (

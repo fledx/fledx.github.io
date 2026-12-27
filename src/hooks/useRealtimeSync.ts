@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isStaticOrExternalGasBackend, resolveDefaultApiEndpoint } from '../utils/appRouting.ts';
 import { invalidateFledxReadCache } from '../utils/gasCache.ts';
+import { isSafeReadAction } from '../utils/startupResilience.ts';
 
 export type RealtimeConnectionStatus = 'LIVE' | 'SYNCING' | 'RECONNECTING' | 'OFFLINE';
 
@@ -172,7 +173,13 @@ export function useRealtimeSync(
     }
     inFlightRef.current = true;
     setStatus('SYNCING');
-    invalidateFledxReadCache(Boolean(evt?.action && LONG_REF_CLEAR_ACTIONS.has(evt.action)));
+    const evtAction = String(evt?.action || '');
+    const clearsLongRef = Boolean(evtAction && LONG_REF_CLEAR_ACTIONS.has(evtAction));
+    const targetedActions =
+      evtAction === 'sendChatMessage' || evtAction === 'sendAdminMessage'
+        ? ['getMyConversation', 'getAllConversations']
+        : undefined;
+    invalidateFledxReadCache(clearsLongRef, targetedActions, !clearsLongRef && !targetedActions);
     Promise.resolve(callbackRef.current(evt))
       .catch(() => {})
       .finally(() => {
@@ -285,6 +292,7 @@ export function useRealtimeSync(
         bc.onmessage = (e: MessageEvent) => {
           if (cancelled || !e.data) return;
           const incoming = e.data as RealtimeChangePayload;
+          if (incoming.action && isSafeReadAction(incoming.action)) return;
           scheduleChange({ ...incoming, source: 'local-client' });
         };
       } catch {
@@ -296,6 +304,7 @@ export function useRealtimeSync(
       if (cancelled || e.key !== LOCAL_STORAGE_PING_KEY || !e.newValue) return;
       try {
         const incoming = JSON.parse(e.newValue) as RealtimeChangePayload;
+        if (incoming.action && isSafeReadAction(incoming.action)) return;
         scheduleChange({ ...incoming, source: 'local-client' });
       } catch {
         // Ignore malformed local sync ping
