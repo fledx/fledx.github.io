@@ -84,7 +84,10 @@ var FLEDX_HEADERS = {
   Dashboard: ['Metric_Group', 'Metric_Name', 'Live_Value', 'Status_Indicator', 'Updated_At'],
   Riders: [
     'RiderID', 'FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner',
-    'WorkLocation', 'Helmet_Branding', 'Helmet_Branding_Other', 'Box_Branding',
+    'WorkLocation',
+    'SIM_Type', 'SIM_Type_Other', 'Company_Number', 'Personal_Number',
+    'Box_Brand', 'Box_Brand_Other', 'Helmet_Brand', 'Helmet_Brand_Other',
+    'Helmet_Branding', 'Helmet_Branding_Other', 'Box_Branding',
     'Box_Branding_Other', 'SIM_Company', 'SIM_Company_Other',
     'ProfilePhotoFileID', 'PINHash', 'Status', 'RegistrationDate', 'ApprovedBy',
     'ApprovalDate', 'RejectionReason', 'LastLogin', 'CreatedAt', 'UpdatedAt',
@@ -3047,27 +3050,73 @@ function ensureDailyMulkiyaTrigger_() {
  * FLEDX DELIVERY SERVICE — Authentication Actions (Rider & Admin)
  */
 
-var RIDER_HELMET_BRANDING_OPTS_ = ['NOON', 'KEETA', 'CAREEM', 'LULU', 'BLACK', 'OTHER'];
-var RIDER_BOX_BRANDING_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU WHITE', 'OTHER'];
-var RIDER_SIM_COMPANY_OPTS_ = ['PERSONAL', 'NOON FOOD', 'OTHER'];
+var RIDER_SIM_TYPE_OPTS_ = ['COMPANY SIM', 'NOON FOOD SIM', 'PERSONAL SIM', 'OTHER'];
+var RIDER_BOX_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'WHITE', 'OTHER'];
+var RIDER_HELMET_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'BLACK', 'OTHER'];
 
-function normalizeBrandingChoiceGas_(rawVal, allowed) {
+var RIDER_LEGACY_SIM_MAP_ = {
+  'COMPANY': 'COMPANY SIM',
+  'COMPANY SIM': 'COMPANY SIM',
+  'NOON FOOD': 'NOON FOOD SIM',
+  'NOON FOOD SIM': 'NOON FOOD SIM',
+  'PERSONAL': 'PERSONAL SIM',
+  'PERSONAL SIM': 'PERSONAL SIM',
+  'OTHER': 'OTHER'
+};
+var RIDER_LEGACY_BOX_MAP_ = { 'LULU WHITE': 'LULU', 'NOON': 'NOON FOOD' };
+var RIDER_LEGACY_HELMET_MAP_ = { 'NOON': 'NOON FOOD' };
+
+function normalizeBrandingChoiceGas_(rawVal, allowed, aliasMap) {
   var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
   if (!trimmed) return '';
   var upper = trimmed.toUpperCase();
+  if (aliasMap && aliasMap[upper]) return aliasMap[upper];
   for (var i = 0; i < allowed.length; i++) {
     if (allowed[i].toUpperCase() === upper) return allowed[i];
   }
   return trimmed;
 }
 
+function validateOptionalPhoneGas_(rawVal, label) {
+  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (!/^[+\d\s\-()]+$/.test(trimmed)) {
+    return { ok: false, error: label + ' can only contain digits, +, spaces, dashes, or parentheses.' };
+  }
+  var digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 6 || digits.length > 18) {
+    return { ok: false, error: label + ' must contain between 6 and 18 digits.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
 function normalizeRiderEquipmentGas_(payload, existing) {
+  var rawCompanyNum = payload.Company_Number !== undefined
+    ? payload.Company_Number
+    : (existing ? existing.Company_Number : '');
+  var companyNumCheck = validateOptionalPhoneGas_(rawCompanyNum, 'Company Number');
+  if (!companyNumCheck.ok) return { ok: false, error: companyNumCheck.error };
+
+  var rawPersonalNum = payload.Personal_Number !== undefined
+    ? payload.Personal_Number
+    : (existing ? existing.Personal_Number : '');
+  var personalNumCheck = validateOptionalPhoneGas_(rawPersonalNum, 'Personal Number');
+  if (!personalNumCheck.ok) return { ok: false, error: personalNumCheck.error };
+
   var specs = [
-    { key: 'Helmet_Branding', otherKey: 'Helmet_Branding_Other', label: 'Helmet Branding', allowed: RIDER_HELMET_BRANDING_OPTS_ },
-    { key: 'Box_Branding', otherKey: 'Box_Branding_Other', label: 'Delivery Box Branding', allowed: RIDER_BOX_BRANDING_OPTS_ },
-    { key: 'SIM_Company', otherKey: 'SIM_Company_Other', label: 'SIM Company / Type', allowed: RIDER_SIM_COMPANY_OPTS_ }
+    { newKey: 'SIM_Type', newOtherKey: 'SIM_Type_Other', legacyKey: 'SIM_Company', legacyOtherKey: 'SIM_Company_Other', label: 'SIM Type', allowed: RIDER_SIM_TYPE_OPTS_, aliasMap: RIDER_LEGACY_SIM_MAP_ },
+    { newKey: 'Box_Brand', newOtherKey: 'Box_Brand_Other', legacyKey: 'Box_Branding', legacyOtherKey: 'Box_Branding_Other', label: 'Box Brand', allowed: RIDER_BOX_BRAND_OPTS_, aliasMap: RIDER_LEGACY_BOX_MAP_ },
+    { newKey: 'Helmet_Brand', newOtherKey: 'Helmet_Brand_Other', legacyKey: 'Helmet_Branding', legacyOtherKey: 'Helmet_Branding_Other', label: 'Helmet Brand', allowed: RIDER_HELMET_BRAND_OPTS_, aliasMap: RIDER_LEGACY_HELMET_MAP_ }
   ];
   var fields = {
+    SIM_Type: '',
+    SIM_Type_Other: '',
+    Company_Number: companyNumCheck.value,
+    Personal_Number: personalNumCheck.value,
+    Box_Brand: '',
+    Box_Brand_Other: '',
+    Helmet_Brand: '',
+    Helmet_Brand_Other: '',
     Helmet_Branding: '',
     Helmet_Branding_Other: '',
     Box_Branding: '',
@@ -3077,8 +3126,14 @@ function normalizeRiderEquipmentGas_(payload, existing) {
   };
   for (var i = 0; i < specs.length; i++) {
     var spec = specs[i];
-    var rawPrimary = payload[spec.key] !== undefined ? payload[spec.key] : (existing ? existing[spec.key] : '');
-    var normalizedPrimary = normalizeBrandingChoiceGas_(rawPrimary, spec.allowed);
+    var primaryProvided = payload[spec.newKey] !== undefined || payload[spec.legacyKey] !== undefined;
+    var rawPrimary;
+    if (payload[spec.newKey] !== undefined) rawPrimary = payload[spec.newKey];
+    else if (payload[spec.legacyKey] !== undefined) rawPrimary = payload[spec.legacyKey];
+    else if (existing && String(existing[spec.newKey] || '').trim() !== '') rawPrimary = existing[spec.newKey];
+    else rawPrimary = existing ? existing[spec.legacyKey] : '';
+
+    var normalizedPrimary = normalizeBrandingChoiceGas_(rawPrimary, spec.allowed, spec.aliasMap);
     if (normalizedPrimary) {
       var foundAllowed = false;
       for (var j = 0; j < spec.allowed.length; j++) {
@@ -3091,19 +3146,24 @@ function normalizeRiderEquipmentGas_(payload, existing) {
         return { ok: false, error: 'Invalid ' + spec.label + ' selection "' + normalizedPrimary + '".' };
       }
     }
-    fields[spec.key] = normalizedPrimary;
+    var otherVal = '';
     if (normalizedPrimary === 'OTHER') {
-      var rawOther = payload[spec.otherKey] !== undefined
-        ? payload[spec.otherKey]
-        : (payload[spec.key] === undefined && existing ? existing[spec.otherKey] : '');
-      var otherTrimmed = String(rawOther === undefined || rawOther === null ? '' : rawOther).trim();
-      if (!otherTrimmed) {
-        return { ok: false, error: 'Please enter a custom name for ' + spec.label + ' when OTHER is selected.' };
+      var rawOther;
+      if (payload[spec.newOtherKey] !== undefined) rawOther = payload[spec.newOtherKey];
+      else if (payload[spec.legacyOtherKey] !== undefined) rawOther = payload[spec.legacyOtherKey];
+      else if (primaryProvided) rawOther = '';
+      else if (existing && String(existing[spec.newOtherKey] || '').trim() !== '') rawOther = existing[spec.newOtherKey];
+      else rawOther = existing ? existing[spec.legacyOtherKey] : '';
+
+      otherVal = String(rawOther === undefined || rawOther === null ? '' : rawOther).trim();
+      if (!otherVal) {
+        return { ok: false, error: 'Please enter a custom value for Other ' + spec.label + '.' };
       }
-      fields[spec.otherKey] = otherTrimmed;
-    } else {
-      fields[spec.otherKey] = '';
     }
+    fields[spec.newKey] = normalizedPrimary;
+    fields[spec.newOtherKey] = otherVal;
+    fields[spec.legacyKey] = normalizedPrimary;
+    fields[spec.legacyOtherKey] = otherVal;
   }
   return { ok: true, fields: fields };
 }
@@ -3172,6 +3232,14 @@ function handleRegisterRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      SIM_Type: equip.fields.SIM_Type,
+      SIM_Type_Other: equip.fields.SIM_Type_Other,
+      Company_Number: equip.fields.Company_Number,
+      Personal_Number: equip.fields.Personal_Number,
+      Box_Brand: equip.fields.Box_Brand,
+      Box_Brand_Other: equip.fields.Box_Brand_Other,
+      Helmet_Brand: equip.fields.Helmet_Brand,
+      Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
       Helmet_Branding: equip.fields.Helmet_Branding,
       Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
       Box_Branding: equip.fields.Box_Branding,
@@ -3813,6 +3881,14 @@ function handleUpdateRiderProfile_(payload) {
     BikeBrand: payload.BikeBrand !== undefined ? String(payload.BikeBrand).trim() : rider.BikeBrand,
     BikeOwner: payload.BikeOwner !== undefined ? String(payload.BikeOwner).trim() : rider.BikeOwner,
     WorkLocation: payload.WorkLocation !== undefined ? String(payload.WorkLocation).trim() : rider.WorkLocation,
+    SIM_Type: equip.fields.SIM_Type,
+    SIM_Type_Other: equip.fields.SIM_Type_Other,
+    Company_Number: equip.fields.Company_Number,
+    Personal_Number: equip.fields.Personal_Number,
+    Box_Brand: equip.fields.Box_Brand,
+    Box_Brand_Other: equip.fields.Box_Brand_Other,
+    Helmet_Brand: equip.fields.Helmet_Brand,
+    Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
     Helmet_Branding: equip.fields.Helmet_Branding,
     Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
     Box_Branding: equip.fields.Box_Branding,
@@ -7208,6 +7284,14 @@ function handleAdminAddRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      SIM_Type: equip.fields.SIM_Type,
+      SIM_Type_Other: equip.fields.SIM_Type_Other,
+      Company_Number: equip.fields.Company_Number,
+      Personal_Number: equip.fields.Personal_Number,
+      Box_Brand: equip.fields.Box_Brand,
+      Box_Brand_Other: equip.fields.Box_Brand_Other,
+      Helmet_Brand: equip.fields.Helmet_Brand,
+      Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
       Helmet_Branding: equip.fields.Helmet_Branding,
       Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
       Box_Branding: equip.fields.Box_Branding,
@@ -7237,8 +7321,10 @@ function handleAdminAddRider_(payload) {
 
 function handleAdminUpdateRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', payload.RiderID);
-  if (!rider) return jsonErr_('Rider not found.');
+  var targetRiderId = String(payload.RiderID || '').trim().toUpperCase();
+  if (!targetRiderId) return jsonErr_('Rider ID is required.');
+  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', targetRiderId);
+  if (!rider) return jsonErr_('Rider "' + targetRiderId + '" not found.');
   var equip = normalizeRiderEquipmentGas_(payload, rider);
   if (!equip.ok) {
     return jsonErr_(equip.error);
@@ -7246,6 +7332,14 @@ function handleAdminUpdateRider_(payload) {
   var ts = nowDubai_();
   var updates = {
     UpdatedAt: ts,
+    SIM_Type: equip.fields.SIM_Type,
+    SIM_Type_Other: equip.fields.SIM_Type_Other,
+    Company_Number: equip.fields.Company_Number,
+    Personal_Number: equip.fields.Personal_Number,
+    Box_Brand: equip.fields.Box_Brand,
+    Box_Brand_Other: equip.fields.Box_Brand_Other,
+    Helmet_Brand: equip.fields.Helmet_Brand,
+    Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
     Helmet_Branding: equip.fields.Helmet_Branding,
     Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
     Box_Branding: equip.fields.Box_Branding,
@@ -9348,6 +9442,14 @@ function handleBulkImportData_(payload) {
               Mobile: r.Mobile || existingR.Mobile,
               Project: r.Project || existingR.Project,
               WorkLocation: r.WorkLocation || existingR.WorkLocation,
+              SIM_Type: r.SIM_Type !== undefined ? String(r.SIM_Type || '').trim() : (existingR.SIM_Type || ''),
+              SIM_Type_Other: r.SIM_Type_Other !== undefined ? String(r.SIM_Type_Other || '').trim() : (existingR.SIM_Type_Other || ''),
+              Company_Number: r.Company_Number !== undefined ? String(r.Company_Number || '').trim() : (existingR.Company_Number || ''),
+              Personal_Number: r.Personal_Number !== undefined ? String(r.Personal_Number || '').trim() : (existingR.Personal_Number || ''),
+              Box_Brand: r.Box_Brand !== undefined ? String(r.Box_Brand || '').trim() : (existingR.Box_Brand || ''),
+              Box_Brand_Other: r.Box_Brand_Other !== undefined ? String(r.Box_Brand_Other || '').trim() : (existingR.Box_Brand_Other || ''),
+              Helmet_Brand: r.Helmet_Brand !== undefined ? String(r.Helmet_Brand || '').trim() : (existingR.Helmet_Brand || ''),
+              Helmet_Brand_Other: r.Helmet_Brand_Other !== undefined ? String(r.Helmet_Brand_Other || '').trim() : (existingR.Helmet_Brand_Other || ''),
               Helmet_Branding: r.Helmet_Branding !== undefined ? String(r.Helmet_Branding || '').trim() : (existingR.Helmet_Branding || ''),
               Helmet_Branding_Other: r.Helmet_Branding_Other !== undefined ? String(r.Helmet_Branding_Other || '').trim() : (existingR.Helmet_Branding_Other || ''),
               Box_Branding: r.Box_Branding !== undefined ? String(r.Box_Branding || '').trim() : (existingR.Box_Branding || ''),
@@ -9375,6 +9477,14 @@ function handleBulkImportData_(payload) {
           BikeBrand: String(r.BikeBrand || 'Honda 150'),
           BikeOwner: String(r.BikeOwner || 'FLEDX Delivery Service'),
           WorkLocation: String(r.WorkLocation || 'ABU DHABI'),
+          SIM_Type: String(r.SIM_Type || '').trim(),
+          SIM_Type_Other: String(r.SIM_Type_Other || '').trim(),
+          Company_Number: String(r.Company_Number || '').trim(),
+          Personal_Number: String(r.Personal_Number || '').trim(),
+          Box_Brand: String(r.Box_Brand || '').trim(),
+          Box_Brand_Other: String(r.Box_Brand_Other || '').trim(),
+          Helmet_Brand: String(r.Helmet_Brand || '').trim(),
+          Helmet_Brand_Other: String(r.Helmet_Brand_Other || '').trim(),
           Helmet_Branding: String(r.Helmet_Branding || '').trim(),
           Helmet_Branding_Other: String(r.Helmet_Branding_Other || '').trim(),
           Box_Branding: String(r.Box_Branding || '').trim(),

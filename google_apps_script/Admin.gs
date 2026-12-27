@@ -269,6 +269,14 @@ function handleAdminAddRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      SIM_Type: equip.fields.SIM_Type,
+      SIM_Type_Other: equip.fields.SIM_Type_Other,
+      Company_Number: equip.fields.Company_Number,
+      Personal_Number: equip.fields.Personal_Number,
+      Box_Brand: equip.fields.Box_Brand,
+      Box_Brand_Other: equip.fields.Box_Brand_Other,
+      Helmet_Brand: equip.fields.Helmet_Brand,
+      Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
       Helmet_Branding: equip.fields.Helmet_Branding,
       Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
       Box_Branding: equip.fields.Box_Branding,
@@ -298,8 +306,10 @@ function handleAdminAddRider_(payload) {
 
 function handleAdminUpdateRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', payload.RiderID);
-  if (!rider) return jsonErr_('Rider not found.');
+  var targetRiderId = String(payload.RiderID || '').trim().toUpperCase();
+  if (!targetRiderId) return jsonErr_('Rider ID is required.');
+  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', targetRiderId);
+  if (!rider) return jsonErr_('Rider "' + targetRiderId + '" not found.');
   var equip = normalizeRiderEquipmentGas_(payload, rider);
   if (!equip.ok) {
     return jsonErr_(equip.error);
@@ -307,6 +317,14 @@ function handleAdminUpdateRider_(payload) {
   var ts = nowDubai_();
   var updates = {
     UpdatedAt: ts,
+    SIM_Type: equip.fields.SIM_Type,
+    SIM_Type_Other: equip.fields.SIM_Type_Other,
+    Company_Number: equip.fields.Company_Number,
+    Personal_Number: equip.fields.Personal_Number,
+    Box_Brand: equip.fields.Box_Brand,
+    Box_Brand_Other: equip.fields.Box_Brand_Other,
+    Helmet_Brand: equip.fields.Helmet_Brand,
+    Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
     Helmet_Branding: equip.fields.Helmet_Branding,
     Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
     Box_Branding: equip.fields.Box_Branding,
@@ -2416,6 +2434,14 @@ function handleBulkImportData_(payload) {
               Mobile: r.Mobile || existingR.Mobile,
               Project: r.Project || existingR.Project,
               WorkLocation: r.WorkLocation || existingR.WorkLocation,
+              SIM_Type: r.SIM_Type !== undefined ? String(r.SIM_Type || '').trim() : (existingR.SIM_Type || ''),
+              SIM_Type_Other: r.SIM_Type_Other !== undefined ? String(r.SIM_Type_Other || '').trim() : (existingR.SIM_Type_Other || ''),
+              Company_Number: r.Company_Number !== undefined ? String(r.Company_Number || '').trim() : (existingR.Company_Number || ''),
+              Personal_Number: r.Personal_Number !== undefined ? String(r.Personal_Number || '').trim() : (existingR.Personal_Number || ''),
+              Box_Brand: r.Box_Brand !== undefined ? String(r.Box_Brand || '').trim() : (existingR.Box_Brand || ''),
+              Box_Brand_Other: r.Box_Brand_Other !== undefined ? String(r.Box_Brand_Other || '').trim() : (existingR.Box_Brand_Other || ''),
+              Helmet_Brand: r.Helmet_Brand !== undefined ? String(r.Helmet_Brand || '').trim() : (existingR.Helmet_Brand || ''),
+              Helmet_Brand_Other: r.Helmet_Brand_Other !== undefined ? String(r.Helmet_Brand_Other || '').trim() : (existingR.Helmet_Brand_Other || ''),
               Helmet_Branding: r.Helmet_Branding !== undefined ? String(r.Helmet_Branding || '').trim() : (existingR.Helmet_Branding || ''),
               Helmet_Branding_Other: r.Helmet_Branding_Other !== undefined ? String(r.Helmet_Branding_Other || '').trim() : (existingR.Helmet_Branding_Other || ''),
               Box_Branding: r.Box_Branding !== undefined ? String(r.Box_Branding || '').trim() : (existingR.Box_Branding || ''),
@@ -2443,6 +2469,14 @@ function handleBulkImportData_(payload) {
           BikeBrand: String(r.BikeBrand || 'Honda 150'),
           BikeOwner: String(r.BikeOwner || 'FLEDX Delivery Service'),
           WorkLocation: String(r.WorkLocation || 'ABU DHABI'),
+          SIM_Type: String(r.SIM_Type || '').trim(),
+          SIM_Type_Other: String(r.SIM_Type_Other || '').trim(),
+          Company_Number: String(r.Company_Number || '').trim(),
+          Personal_Number: String(r.Personal_Number || '').trim(),
+          Box_Brand: String(r.Box_Brand || '').trim(),
+          Box_Brand_Other: String(r.Box_Brand_Other || '').trim(),
+          Helmet_Brand: String(r.Helmet_Brand || '').trim(),
+          Helmet_Brand_Other: String(r.Helmet_Brand_Other || '').trim(),
           Helmet_Branding: String(r.Helmet_Branding || '').trim(),
           Helmet_Branding_Other: String(r.Helmet_Branding_Other || '').trim(),
           Box_Branding: String(r.Box_Branding || '').trim(),

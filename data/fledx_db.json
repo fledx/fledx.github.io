@@ -450,6 +450,62 @@
       "Action": "ADMIN_LOGIN",
       "Description": "Admin admin@fledx.ae logged in.",
       "Timestamp": "2026-12-27 14:34:05"
+    },
+    {
+      "LogID": "LOG-20261227155526-2400",
+      "UserType": "ADMIN",
+      "UserID": "ADM-001",
+      "Action": "ADMIN_LOGIN",
+      "Description": "Admin admin@fledx.ae logged in.",
+      "Timestamp": "2026-12-27 15:55:26"
+    },
+    {
+      "LogID": "LOG-20261227155601-8862",
+      "UserType": "MECHANIC",
+      "UserID": "1002",
+      "Action": "LOGIN",
+      "Description": "Workshop mechanic logged in.",
+      "Timestamp": "2026-12-27 15:56:01"
+    },
+    {
+      "LogID": "LOG-20261227155617-9099",
+      "UserType": "MECHANIC",
+      "UserID": "1002",
+      "Action": "LOGIN",
+      "Description": "Workshop mechanic logged in.",
+      "Timestamp": "2026-12-27 15:56:17"
+    },
+    {
+      "LogID": "LOG-20261227155618-6091",
+      "UserType": "MECHANIC",
+      "UserID": "1002",
+      "Action": "DUTY_START",
+      "Description": "Started duty DUTY-20261227155618-1932 at 2026-12-27 15:56:18",
+      "Timestamp": "2026-12-27 15:56:18"
+    },
+    {
+      "LogID": "LOG-20261227155622-6698",
+      "UserType": "MECHANIC",
+      "UserID": "1002",
+      "Action": "DUTY_END",
+      "Description": "Ended duty DUTY-20261227155618-1932 (0.08 mins)",
+      "Timestamp": "2026-12-27 15:56:22"
+    },
+    {
+      "LogID": "LOG-20261227155743-7218",
+      "UserType": "ADMIN",
+      "UserID": "ADM-001",
+      "Action": "ADMIN_LOGIN",
+      "Description": "Admin admin@fledx.ae logged in.",
+      "Timestamp": "2026-12-27 15:57:43"
+    },
+    {
+      "LogID": "LOG-20261227155747-6752",
+      "UserType": "MECHANIC",
+      "UserID": "1002",
+      "Action": "LOGIN",
+      "Description": "Workshop mechanic logged in.",
+      "Timestamp": "2026-12-27 15:57:47"
     }
   ],
   "Files": {},
@@ -633,6 +689,36 @@
       "type": "ADMIN",
       "subjectId": "ADM-001",
       "expiresAt": 1800959645472
+    },
+    "fad_ASESS-20261227155526-2475.ADM-001.0772cd9cf31606788380c4580dd00831c6095efb8aea6316.a568ed084de3069542745ec067cb3bde": {
+      "token": "fad_ASESS-20261227155526-2475.ADM-001.0772cd9cf31606788380c4580dd00831c6095efb8aea6316.a568ed084de3069542745ec067cb3bde",
+      "type": "ADMIN",
+      "subjectId": "ADM-001",
+      "expiresAt": 1800964526675
+    },
+    "5b834f91cc112d914159d5127ced18089643b0693fcbf26a4953c78128ae8e0e": {
+      "token": "5b834f91cc112d914159d5127ced18089643b0693fcbf26a4953c78128ae8e0e",
+      "type": "MECHANIC",
+      "subjectId": "1002",
+      "expiresAt": 1800964561611
+    },
+    "d5c2e7f29f1a0e5bc8d486e8ae26dbdd5d049c079b126094ebfcca2904fd8a25": {
+      "token": "d5c2e7f29f1a0e5bc8d486e8ae26dbdd5d049c079b126094ebfcca2904fd8a25",
+      "type": "MECHANIC",
+      "subjectId": "1002",
+      "expiresAt": 1800964577890
+    },
+    "fad_ASESS-20261227155743-7001.ADM-001.19d4b2f14eda640bdd1e87fdd096e3f21a9a4e5ccf4f1bf0.024b92a8e9ed7751cff3bd3c4105be4b": {
+      "token": "fad_ASESS-20261227155743-7001.ADM-001.19d4b2f14eda640bdd1e87fdd096e3f21a9a4e5ccf4f1bf0.024b92a8e9ed7751cff3bd3c4105be4b",
+      "type": "ADMIN",
+      "subjectId": "ADM-001",
+      "expiresAt": 1800964663110
+    },
+    "d86858f23384fbf4b2ac238c34faf4f962cc12da5827c580640acfc7828995e9": {
+      "token": "d86858f23384fbf4b2ac238c34faf4f962cc12da5827c580640acfc7828995e9",
+      "type": "MECHANIC",
+      "subjectId": "1002",
+      "expiresAt": 1800964667810
     }
   },
   "Oil_Baseline_KM": [],
@@ -654,10 +740,15 @@
       "Status": "APPROVED",
       "IsActive": "TRUE",
       "CreatedBy": "SYSTEM",
-      "LastLogin": "",
+      "LastLogin": "2026-12-27 15:57:47",
       "ResetAt": "",
       "CreatedAt": "2026-12-27 14:29:14",
-      "UpdatedAt": "2026-12-27 14:29:14"
+      "UpdatedAt": "2026-12-27 14:29:14",
+      "Version": 3,
+      "Updated_At": "2026-12-27 15:57:47",
+      "Updated_By": "1002",
+      "Source_System": "ADMIN_PANEL",
+      "Sync_Status": "PENDING_SYNC"
     }
   ],
   "Team_Contacts": [
@@ -11276,6 +11367,42 @@
       "Revoked_At": "",
       "Revoked_By": "",
       "Revoke_Reason": ""
+    },
+    {
+      "Session_ID": "ASESS-20261227155526-2475",
+      "Admin_ID": "ADM-001",
+      "Admin_Name": "FLEDX Super Admin",
+      "Admin_Email": "admin@fledx.ae",
+      "Role": "SUPER_ADMIN",
+      "Token_Hash": "9116f5c63653116dacdd277e2b83a1d1bcf64a0408d12ba75bb6a8ade2c83bad",
+      "Device_Info": "Admin Web Browser",
+      "Status": "ACTIVE",
+      "Created_At": "2026-12-27 15:55:26",
+      "Last_Active_At": "2026-12-27 15:55:26",
+      "Refreshed_At": "2026-12-27 15:55:26",
+      "Expires_At": "2027-01-26T11:55:26.675Z",
+      "Expires_At_Ms": 1800964526675,
+      "Revoked_At": "",
+      "Revoked_By": "",
+      "Revoke_Reason": ""
+    },
+    {
+      "Session_ID": "ASESS-20261227155743-7001",
+      "Admin_ID": "ADM-001",
+      "Admin_Name": "FLEDX Super Admin",
+      "Admin_Email": "admin@fledx.ae",
+      "Role": "SUPER_ADMIN",
+      "Token_Hash": "b90d957533bf203d5d666c773730a5f196d507f7f8139d54309fa40e1f7dcd7d",
+      "Device_Info": "Admin Web Browser",
+      "Status": "ACTIVE",
+      "Created_At": "2026-12-27 15:57:43",
+      "Last_Active_At": "2026-12-27 15:57:43",
+      "Refreshed_At": "2026-12-27 15:57:43",
+      "Expires_At": "2027-01-26T11:57:43.110Z",
+      "Expires_At_Ms": 1800964663110,
+      "Revoked_At": "",
+      "Revoked_By": "",
+      "Revoke_Reason": ""
     }
   ],
   "Admin_Login_History": [
@@ -11322,10 +11449,127 @@
       "Device_Info": "Admin Web Browser",
       "Details": "Session ASESS-20261227143405-9441 issued",
       "Timestamp": "2026-12-27 14:34:05"
+    },
+    {
+      "History_ID": "ALH-20261227155526-8369",
+      "Admin_ID": "ADM-001",
+      "Admin_Name": "FLEDX Super Admin",
+      "Admin_Email": "admin@fledx.ae",
+      "Event_Type": "LOGIN_SUCCESS",
+      "Auth_Method": "EMAIL_PASSWORD",
+      "Device_Info": "Admin Web Browser",
+      "Details": "Session ASESS-20261227155526-2475 issued",
+      "Timestamp": "2026-12-27 15:55:26"
+    },
+    {
+      "History_ID": "ALH-20261227155743-2450",
+      "Admin_ID": "ADM-001",
+      "Admin_Name": "FLEDX Super Admin",
+      "Admin_Email": "admin@fledx.ae",
+      "Event_Type": "LOGIN_SUCCESS",
+      "Auth_Method": "EMAIL_PASSWORD",
+      "Device_Info": "Admin Web Browser",
+      "Details": "Session ASESS-20261227155743-7001 issued",
+      "Timestamp": "2026-12-27 15:57:43"
     }
   ],
-  "Sync_Queue": [],
-  "Sync_Audit": [],
+  "Sync_Queue": [
+    {
+      "Event_ID": "SQ-20261227155601-9779",
+      "Entity_Type": "Mechanics",
+      "Sheet_Tab": "Mechanics",
+      "Record_ID": "1002",
+      "Operation": "UPDATE",
+      "Payload_JSON": "{\"MechanicID\":\"1002\",\"FullName\":\"Oil Change Mechanic 1002\",\"Mobile\":\"+971500001002\",\"Email\":\"mechanic1002@fledx.ae\",\"Workshop\":\"Main Workshop Abu Dhabi\",\"Specialization\":\"Engine Oil Service\",\"Role\":\"OIL_CHANGE_MECHANIC\",\"PIN\":\"1234\",\"PasswordHash\":\"\",\"Status\":\"APPROVED\",\"IsActive\":\"TRUE\",\"CreatedBy\":\"SYSTEM\",\"LastLogin\":\"2026-12-27 15:57:47\",\"ResetAt\":\"\",\"CreatedAt\":\"2026-12-27 14:29:14\",\"UpdatedAt\":\"2026-12-27 14:29:14\",\"Version\":3,\"Updated_At\":\"2026-12-27 15:57:47\",\"Updated_By\":\"1002\",\"Source_System\":\"ADMIN_PANEL\",\"Sync_Status\":\"PENDING_SYNC\"}",
+      "Version": 3,
+      "Idempotency_Key": "Mechanics:1002:UPDATE:3:4635b68f114034d3e2860465",
+      "Source_System": "ADMIN_PANEL",
+      "Created_By": "1002",
+      "Created_At": "2026-12-27 15:56:01",
+      "Updated_At": "2026-12-27 15:57:47",
+      "Status": "PENDING",
+      "Retry_Count": 0,
+      "Next_Retry_At": "",
+      "Last_Error": "",
+      "Synced_At": ""
+    },
+    {
+      "Event_ID": "SQ-20261227155618-6605",
+      "Entity_Type": "Mechanic_Duty",
+      "Sheet_Tab": "Mechanic_Duty",
+      "Record_ID": "DUTY-20261227155618-1932",
+      "Operation": "UPDATE",
+      "Payload_JSON": "{\"Duty_ID\":\"DUTY-20261227155618-1932\",\"Mechanic_ID\":\"1002\",\"Mechanic_Name\":\"Oil Change Mechanic 1002\",\"Duty_Start_Date\":\"2026-12-27\",\"Duty_Start_Time\":\"15:56:18\",\"Duty_Start_Timestamp\":\"2026-12-27T11:56:18.162Z\",\"Duty_End_Date\":\"2026-12-27\",\"Duty_End_Time\":\"15:56:22\",\"Duty_End_Timestamp\":\"2026-12-27T11:56:22.775Z\",\"Total_Duty_Minutes\":0.08,\"Duty_Status\":\"OFF DUTY\",\"Created_At\":\"2026-12-27 15:56:18\",\"Client_Request_Id\":\"START-1002-5eaa8f6e-2f8\",\"Version\":2,\"Updated_At\":\"2026-12-27 15:56:22\",\"Updated_By\":\"1002\",\"Source_System\":\"MECHANIC_APP\",\"Sync_Status\":\"PENDING_SYNC\",\"End_Client_Request_Id\":\"END-1002-10451a6e-eb0\"}",
+      "Version": 2,
+      "Idempotency_Key": "Mechanic_Duty:DUTY-20261227155618-1932:UPDATE:2:b782c092c9e2ad1d4f2a3889",
+      "Source_System": "MECHANIC_APP",
+      "Created_By": "1002",
+      "Created_At": "2026-12-27 15:56:18",
+      "Updated_At": "2026-12-27 15:56:22",
+      "Status": "PENDING",
+      "Retry_Count": 0,
+      "Next_Retry_At": "",
+      "Last_Error": "",
+      "Synced_At": ""
+    }
+  ],
+  "Sync_Audit": [
+    {
+      "Audit_ID": "SAUD-20261227155601-2498",
+      "Entity_Type": "Mechanics",
+      "Record_ID": "1002",
+      "Action": "UPDATE (loginMechanic)",
+      "Source_System": "ADMIN_PANEL",
+      "Actor": "1002",
+      "Status": "OK",
+      "Details": "Queued UPDATE for Mechanics record v1",
+      "Timestamp": "2026-12-27 15:56:01"
+    },
+    {
+      "Audit_ID": "SAUD-20261227155617-7869",
+      "Entity_Type": "Mechanics",
+      "Record_ID": "1002",
+      "Action": "UPDATE (loginMechanic)",
+      "Source_System": "ADMIN_PANEL",
+      "Actor": "1002",
+      "Status": "OK",
+      "Details": "Queued UPDATE for Mechanics record v2",
+      "Timestamp": "2026-12-27 15:56:17"
+    },
+    {
+      "Audit_ID": "SAUD-20261227155618-2367",
+      "Entity_Type": "Mechanic_Duty",
+      "Record_ID": "DUTY-20261227155618-1932",
+      "Action": "CREATE (mechanicStartDuty)",
+      "Source_System": "MECHANIC_APP",
+      "Actor": "1002",
+      "Status": "OK",
+      "Details": "Queued new Mechanic_Duty record v1",
+      "Timestamp": "2026-12-27 15:56:18"
+    },
+    {
+      "Audit_ID": "SAUD-20261227155622-4642",
+      "Entity_Type": "Mechanic_Duty",
+      "Record_ID": "DUTY-20261227155618-1932",
+      "Action": "UPDATE (mechanicEndDuty)",
+      "Source_System": "MECHANIC_APP",
+      "Actor": "1002",
+      "Status": "OK",
+      "Details": "Queued UPDATE for Mechanic_Duty record v2",
+      "Timestamp": "2026-12-27 15:56:22"
+    },
+    {
+      "Audit_ID": "SAUD-20261227155747-6502",
+      "Entity_Type": "Mechanics",
+      "Record_ID": "1002",
+      "Action": "UPDATE (loginMechanic)",
+      "Source_System": "ADMIN_PANEL",
+      "Actor": "1002",
+      "Status": "OK",
+      "Details": "Queued UPDATE for Mechanics record v3",
+      "Timestamp": "2026-12-27 15:57:47"
+    }
+  ],
   "Sync_Conflicts": [],
   "Sync_Deletions": [],
   "Sync_State_Index": {},
@@ -11335,5 +11579,6 @@
   "Bike_Damage": [],
   "Repair_History": [],
   "Parking_Transfers": [],
-  "Device_Tokens": []
+  "Device_Tokens": [],
+  "Mechanic_Duty": []
 }

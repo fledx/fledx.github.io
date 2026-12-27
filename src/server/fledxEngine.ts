@@ -1873,6 +1873,20 @@ export function mergeSheetApprovalsIntoDb(snapshot: Record<string, Array<Array<u
         BikeBrand: row.BikeBrand || 'Honda 150',
         BikeOwner: row.BikeOwner || 'FLEDX Delivery Service',
         WorkLocation: row.WorkLocation || 'ABU DHABI',
+        SIM_Type: String(row.SIM_Type || '').trim(),
+        SIM_Type_Other: String(row.SIM_Type_Other || '').trim(),
+        Company_Number: String(row.Company_Number || '').trim(),
+        Personal_Number: String(row.Personal_Number || '').trim(),
+        Box_Brand: String(row.Box_Brand || '').trim(),
+        Box_Brand_Other: String(row.Box_Brand_Other || '').trim(),
+        Helmet_Brand: String(row.Helmet_Brand || '').trim(),
+        Helmet_Brand_Other: String(row.Helmet_Brand_Other || '').trim(),
+        Helmet_Branding: String(row.Helmet_Branding || '').trim(),
+        Helmet_Branding_Other: String(row.Helmet_Branding_Other || '').trim(),
+        Box_Branding: String(row.Box_Branding || '').trim(),
+        Box_Branding_Other: String(row.Box_Branding_Other || '').trim(),
+        SIM_Company: String(row.SIM_Company || '').trim(),
+        SIM_Company_Other: String(row.SIM_Company_Other || '').trim(),
         ProfilePhotoFileID: row.ProfilePhotoFileID || '',
         PINHash: sheetPinHash && sheetPinHash.includes('$') ? sheetPinHash : hashSecret('1234'),
         Status: String(row.Status || 'PENDING').trim().toUpperCase(),
@@ -1908,7 +1922,30 @@ export function mergeSheetApprovalsIntoDb(snapshot: Record<string, Array<Array<u
       }
       changes.push(`Rider ${rid}: ${curStatus} -> ${sheetStatus}`);
     }
-    for (const col of ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation', 'ProfileUpdatedOnceAt']) {
+    for (const col of [
+      'FullName',
+      'Mobile',
+      'Email',
+      'Project',
+      'BikeBrand',
+      'BikeOwner',
+      'WorkLocation',
+      'SIM_Type',
+      'SIM_Type_Other',
+      'Company_Number',
+      'Personal_Number',
+      'Box_Brand',
+      'Box_Brand_Other',
+      'Helmet_Brand',
+      'Helmet_Brand_Other',
+      'Helmet_Branding',
+      'Helmet_Branding_Other',
+      'Box_Branding',
+      'Box_Branding_Other',
+      'SIM_Company',
+      'SIM_Company_Other',
+      'ProfileUpdatedOnceAt',
+    ]) {
       if (row[col] !== undefined && row[col] !== '' && row[col] !== String(target[col] ?? '')) {
         target[col] = row[col];
         target.UpdatedAt = now;
@@ -4408,6 +4445,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             BikeBrand: bikeBrand,
             BikeOwner: bikeOwner,
             WorkLocation: workLocation,
+            SIM_Type: equip.fields.SIM_Type,
+            SIM_Type_Other: equip.fields.SIM_Type_Other,
+            Company_Number: equip.fields.Company_Number,
+            Personal_Number: equip.fields.Personal_Number,
+            Box_Brand: equip.fields.Box_Brand,
+            Box_Brand_Other: equip.fields.Box_Brand_Other,
+            Helmet_Brand: equip.fields.Helmet_Brand,
+            Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
             Helmet_Branding: equip.fields.Helmet_Branding,
             Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
             Box_Branding: equip.fields.Box_Branding,
@@ -4764,6 +4809,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (payload.BikeBrand !== undefined) rider.BikeBrand = String(payload.BikeBrand).trim();
         if (payload.BikeOwner !== undefined) rider.BikeOwner = String(payload.BikeOwner).trim();
         if (payload.WorkLocation !== undefined) rider.WorkLocation = String(payload.WorkLocation).trim();
+        rider.SIM_Type = equip.fields.SIM_Type;
+        rider.SIM_Type_Other = equip.fields.SIM_Type_Other;
+        rider.Company_Number = equip.fields.Company_Number;
+        rider.Personal_Number = equip.fields.Personal_Number;
+        rider.Box_Brand = equip.fields.Box_Brand;
+        rider.Box_Brand_Other = equip.fields.Box_Brand_Other;
+        rider.Helmet_Brand = equip.fields.Helmet_Brand;
+        rider.Helmet_Brand_Other = equip.fields.Helmet_Brand_Other;
         rider.Helmet_Branding = equip.fields.Helmet_Branding;
         rider.Helmet_Branding_Other = equip.fields.Helmet_Branding_Other;
         rider.Box_Branding = equip.fields.Box_Branding;
@@ -5592,6 +5645,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             BikeBrand: bikeBrand,
             BikeOwner: bikeOwner,
             WorkLocation: workLocation,
+            SIM_Type: equip.fields.SIM_Type,
+            SIM_Type_Other: equip.fields.SIM_Type_Other,
+            Company_Number: equip.fields.Company_Number,
+            Personal_Number: equip.fields.Personal_Number,
+            Box_Brand: equip.fields.Box_Brand,
+            Box_Brand_Other: equip.fields.Box_Brand_Other,
+            Helmet_Brand: equip.fields.Helmet_Brand,
+            Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
             Helmet_Branding: equip.fields.Helmet_Branding,
             Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
             Box_Branding: equip.fields.Box_Branding,
@@ -5621,13 +5682,23 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
       case 'adminUpdateRider': {
         const db = loadDb();
         const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
-        const rider = db.Riders.find((r) => r.RiderID === payload.RiderID);
-        if (!rider) return err('Rider not found.');
+        const targetRiderId = String(payload.RiderID || '').trim().toUpperCase();
+        if (!targetRiderId) return err('Rider ID is required.');
+        const rider = db.Riders.find((r) => String(r.RiderID || '').trim().toUpperCase() === targetRiderId);
+        if (!rider) return err(`Rider "${targetRiderId}" not found.`);
         const equip = normalizeAndValidateRiderEquipment(payload, rider);
         if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
         for (const k of ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation']) {
           if (payload[k] !== undefined) rider[k] = String(payload[k]).trim();
         }
+        rider.SIM_Type = equip.fields.SIM_Type;
+        rider.SIM_Type_Other = equip.fields.SIM_Type_Other;
+        rider.Company_Number = equip.fields.Company_Number;
+        rider.Personal_Number = equip.fields.Personal_Number;
+        rider.Box_Brand = equip.fields.Box_Brand;
+        rider.Box_Brand_Other = equip.fields.Box_Brand_Other;
+        rider.Helmet_Brand = equip.fields.Helmet_Brand;
+        rider.Helmet_Brand_Other = equip.fields.Helmet_Brand_Other;
         rider.Helmet_Branding = equip.fields.Helmet_Branding;
         rider.Helmet_Branding_Other = equip.fields.Helmet_Branding_Other;
         rider.Box_Branding = equip.fields.Box_Branding;
@@ -11584,6 +11655,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
                   if (r.BikeBrand || isReplaceMode) existing.BikeBrand = String(r.BikeBrand || (isReplaceMode ? 'Honda 150' : existing.BikeBrand || '')).trim();
                   if (r.BikeOwner || isReplaceMode) existing.BikeOwner = String(r.BikeOwner || (isReplaceMode ? 'FLEDX Delivery Service' : existing.BikeOwner || '')).trim();
                   if (r.WorkLocation || isReplaceMode) existing.WorkLocation = String(r.WorkLocation || (isReplaceMode ? 'Abu Dhabi' : existing.WorkLocation || '')).trim();
+                  if (r.SIM_Type !== undefined || isReplaceMode) existing.SIM_Type = String(r.SIM_Type || '').trim();
+                  if (r.SIM_Type_Other !== undefined || isReplaceMode) existing.SIM_Type_Other = String(r.SIM_Type_Other || '').trim();
+                  if (r.Company_Number !== undefined || isReplaceMode) existing.Company_Number = String(r.Company_Number || '').trim();
+                  if (r.Personal_Number !== undefined || isReplaceMode) existing.Personal_Number = String(r.Personal_Number || '').trim();
+                  if (r.Box_Brand !== undefined || isReplaceMode) existing.Box_Brand = String(r.Box_Brand || '').trim();
+                  if (r.Box_Brand_Other !== undefined || isReplaceMode) existing.Box_Brand_Other = String(r.Box_Brand_Other || '').trim();
+                  if (r.Helmet_Brand !== undefined || isReplaceMode) existing.Helmet_Brand = String(r.Helmet_Brand || '').trim();
+                  if (r.Helmet_Brand_Other !== undefined || isReplaceMode) existing.Helmet_Brand_Other = String(r.Helmet_Brand_Other || '').trim();
                   if (r.Helmet_Branding !== undefined || isReplaceMode) existing.Helmet_Branding = String(r.Helmet_Branding || '').trim();
                   if (r.Helmet_Branding_Other !== undefined || isReplaceMode) existing.Helmet_Branding_Other = String(r.Helmet_Branding_Other || '').trim();
                   if (r.Box_Branding !== undefined || isReplaceMode) existing.Box_Branding = String(r.Box_Branding || '').trim();
@@ -11613,6 +11692,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
                 BikeBrand: String(r.BikeBrand || 'Honda 150').trim(),
                 BikeOwner: String(r.BikeOwner || 'FLEDX Delivery Service').trim(),
                 WorkLocation: String(r.WorkLocation || 'Abu Dhabi').trim(),
+                SIM_Type: String(r.SIM_Type || '').trim(),
+                SIM_Type_Other: String(r.SIM_Type_Other || '').trim(),
+                Company_Number: String(r.Company_Number || '').trim(),
+                Personal_Number: String(r.Personal_Number || '').trim(),
+                Box_Brand: String(r.Box_Brand || '').trim(),
+                Box_Brand_Other: String(r.Box_Brand_Other || '').trim(),
+                Helmet_Brand: String(r.Helmet_Brand || '').trim(),
+                Helmet_Brand_Other: String(r.Helmet_Brand_Other || '').trim(),
                 Helmet_Branding: String(r.Helmet_Branding || '').trim(),
                 Helmet_Branding_Other: String(r.Helmet_Branding_Other || '').trim(),
                 Box_Branding: String(r.Box_Branding || '').trim(),

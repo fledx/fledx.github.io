@@ -1192,14 +1192,14 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
   return (
     <div className="min-h-screen bg-[#F5F7FA] text-[#102139] flex flex-col">
       {toast && (
-        <div className="fixed top-5 right-5 z-50 bg-[#102139] text-white px-5 py-3 rounded-2xl shadow-xl flex items-center gap-2 text-xs font-bold">
-          <CheckCircle2 className="w-4 h-4 text-[#16C5AC]" />
+        <div className="fixed bottom-5 right-4 left-4 sm:left-auto sm:max-w-sm z-50 bg-[#102139] text-white px-5 py-3 rounded-2xl shadow-xl flex items-center gap-2 text-xs font-bold">
+          <CheckCircle2 className="w-4 h-4 text-[#16C5AC] shrink-0" />
           <span>{toast.text}</span>
         </div>
       )}
 
       {/* Header */}
-      <header className="bg-[#102139] text-white px-3 sm:px-6 py-2.5 min-h-14 flex items-center justify-between gap-2 shadow-md">
+      <header className="bg-[#102139] text-white px-3 sm:px-6 py-2.5 min-h-14 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 shadow-md">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <img src={withBasePath('/mechanic/icons/mechanic-192.png', import.meta.env.BASE_URL)} alt="Mechanic" className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-white/20 shrink-0" />
           <div className="min-w-0">
@@ -1207,15 +1207,17 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             <p className="text-[11px] text-[#16C5AC] truncate">{t.workshop}: {String(mechanic.Workshop || 'Main Abu Dhabi')}</p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-          <FirestoreStatusPill compact className="hidden sm:inline-flex" />
-          <div className="relative flex items-center bg-white/10 hover:bg-white/20 rounded-xl px-2 py-1.5">
+        <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2.5 w-full sm:w-auto shrink-0">
+          <div className="hidden lg:flex">
+            <FirestoreStatusPill compact />
+          </div>
+          <div className="relative flex items-center bg-white/10 hover:bg-white/20 rounded-xl px-2 py-1.5 min-w-0">
             <Globe className="w-3.5 h-3.5 text-[#16C5AC] mr-1 shrink-0" />
             <select
               aria-label={t.languageLabel}
               value={lang}
               onChange={(e) => changeLang(e.target.value as MechanicLang)}
-              className="bg-transparent text-white text-[11px] font-bold focus:outline-none cursor-pointer pr-1"
+              className="bg-transparent text-white text-[11px] font-bold focus:outline-none cursor-pointer pr-1 max-w-[115px] sm:max-w-none"
             >
               {MECHANIC_LANG_OPTIONS.map((opt) => (
                 <option key={opt.id} value={opt.id} className="text-[#102139] bg-white">
@@ -1224,78 +1226,82 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
               ))}
             </select>
           </div>
-          <button
-            type="button"
-            onClick={() => mechPolling.refreshNow()}
-            disabled={mechPolling.isRefreshing}
-            className={`px-2.5 py-1.5 rounded-xl text-white text-[11px] font-mono-num flex items-center gap-1.5 ${
-              syncInfo.lastSyncError ? 'bg-red-500/25 border border-red-400/40' : 'bg-white/10 hover:bg-white/20'
-            }`}
-            title={
-              syncInfo.lastSyncError
-                ? `Sync error: ${syncInfo.lastSyncError}`
-                : mechPolling.lastRefreshAt
-                ? `Synced ${mechPolling.lastRefreshAt} (${mechPolling.intervalSeconds}s auto-sync)`
-                : t.syncNow
-            }
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${
-                syncInfo.lastSyncError ? 'text-red-300' : 'text-[#16C5AC]'
-              } ${mechPolling.isRefreshing ? 'animate-spin' : ''}`}
-            />
-            <span className="hidden lg:inline">
-              {mechPolling.isRefreshing
-                ? t.syncing
-                : syncInfo.lastSyncError
-                ? 'Error'
-                : syncInfo.syncState === 'SYNCING'
-                ? t.syncing
-                : mechPolling.lastRefreshAt
-                ? `Synced ${mechPolling.lastRefreshAt}`
-                : 'Connected'}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !soundEnabled;
-              setSoundEnabled(next);
-              setRingtoneEnabled(next);
-              if (next) playNotificationRingtone(ringStyle, true);
-            }}
-            className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-            title={soundEnabled ? t.ringtoneOn : t.ringtoneMuted}
-          >
-            {soundEnabled ? <Volume2 className="w-4 h-4 text-[#16C5AC]" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('notifications')}
-            className="relative p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-            title={t.alertsTooltip}
-          >
-            <Bell className="w-4 h-4" />
-            {unreadCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#16C5AC] text-[#102139] font-mono-num text-[10px] font-bold flex items-center justify-center">
-                {unreadCount}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => mechPolling.refreshNow()}
+              disabled={mechPolling.isRefreshing}
+              className={`px-2.5 py-1.5 rounded-xl text-white text-[11px] font-mono-num flex items-center gap-1.5 ${
+                syncInfo.lastSyncError ? 'bg-red-500/25 border border-red-400/40' : 'bg-white/10 hover:bg-white/20'
+              }`}
+              title={
+                syncInfo.lastSyncError
+                  ? `Sync error: ${syncInfo.lastSyncError}`
+                  : mechPolling.lastRefreshAt
+                  ? `Synced ${mechPolling.lastRefreshAt} (${mechPolling.intervalSeconds}s auto-sync)`
+                  : t.syncNow
+              }
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  syncInfo.lastSyncError ? 'text-red-300' : 'text-[#16C5AC]'
+                } ${mechPolling.isRefreshing ? 'animate-spin' : ''}`}
+              />
+              <span className="hidden lg:inline">
+                {mechPolling.isRefreshing
+                  ? t.syncing
+                  : syncInfo.lastSyncError
+                  ? 'Error'
+                  : syncInfo.syncState === 'SYNCING'
+                  ? t.syncing
+                  : mechPolling.lastRefreshAt
+                  ? `Synced ${mechPolling.lastRefreshAt}`
+                  : 'Connected'}
               </span>
-            )}
-          </button>
-          <PushAlertButton appScope="/mechanic/" authRole="mechanic" compact />
-          <LanguageSwitcher compact />
-          <div className="text-right hidden md:block">
-            <div className="text-xs font-bold">{String(mechanic.FullName)}</div>
-            <div className="text-[10px] text-slate-300 font-mono-num">{String(mechanic.MechanicID)}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                setRingtoneEnabled(next);
+                if (next) playNotificationRingtone(ringStyle, true);
+              }}
+              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+              title={soundEnabled ? t.ringtoneOn : t.ringtoneMuted}
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4 text-[#16C5AC]" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('notifications')}
+              className="relative p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+              title={t.alertsTooltip}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#16C5AC] text-[#102139] font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+            <PushAlertButton appScope="/mechanic/" authRole="mechanic" compact />
+            <div className="hidden md:flex">
+              <LanguageSwitcher compact />
+            </div>
+            <div className="text-right hidden md:block">
+              <div className="text-xs font-bold">{String(mechanic.FullName)}</div>
+              <div className="text-[10px] text-slate-300 font-mono-num">{String(mechanic.MechanicID)}</div>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white"
+              title={t.logout}
+            >
+              <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white"
-            title={t.logout}
-          >
-            <LogOut className="w-4 h-4 sm:w-5 sm:h-5" />
-          </button>
         </div>
       </header>
 

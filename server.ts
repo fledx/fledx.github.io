@@ -69,6 +69,7 @@ const MUTATING_ACTIONS = new Set([
   'approveRider',
   'rejectRider',
   'suspendRider',
+  'adminAddRider',
   'adminUpdateRider',
   'addBike',
   'updateBike',
