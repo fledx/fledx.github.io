@@ -174,20 +174,35 @@ function getSession_(token) {
   if (!token) return null;
   var tokStr = String(token || '').trim();
   if (!tokStr) return null;
-  var props = PropertiesService.getScriptProperties();
+  var props = getScriptPropsObj_ ? getScriptPropsObj_() : PropertiesService.getScriptProperties();
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
   var raw = props.getProperty('SESS_' + tokStr);
   if (raw) {
     try {
       var parsed = JSON.parse(raw);
       if (Date.now() > Number(parsed.expiresAt || 0)) {
         props.deleteProperty('SESS_' + tokStr);
+        if (cache && parsed.sessionId) {
+          try { cache.remove('SESS_OK_' + parsed.sessionId); } catch (e) {}
+        }
         return null;
       }
       if (String(parsed.type || '').toUpperCase() === 'ADMIN' && parsed.sessionId) {
-        var sheetSess = findRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, 'Session_ID', parsed.sessionId);
-        if (sheetSess && String(sheetSess.Status || '').toUpperCase() !== 'ACTIVE') {
+        var sessCacheKey = 'SESS_OK_' + parsed.sessionId;
+        var cachedStatus = cache ? cache.get(sessCacheKey) : null;
+        if (cachedStatus === 'REVOKED') {
           props.deleteProperty('SESS_' + tokStr);
           return null;
+        }
+        if (cachedStatus !== 'ACTIVE') {
+          var sheetSess = findRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, 'Session_ID', parsed.sessionId);
+          if (sheetSess && String(sheetSess.Status || '').toUpperCase() !== 'ACTIVE') {
+            props.deleteProperty('SESS_' + tokStr);
+            if (cache) { try { cache.put(sessCacheKey, 'REVOKED', 60); } catch (e) {} }
+            return null;
+          }
+          if (cache) { try { cache.put(sessCacheKey, 'ACTIVE', 45); } catch (e) {} }
         }
       }
       return parsed;
@@ -263,13 +278,18 @@ function refreshAdminSession_(token, deviceInfo) {
 function revokeSession_(token, actor, reason) {
   if (!token) return;
   var tokStr = String(token || '').trim();
-  PropertiesService.getScriptProperties().deleteProperty('SESS_' + tokStr);
+  var props = getScriptPropsObj_ ? getScriptPropsObj_() : PropertiesService.getScriptProperties();
+  props.deleteProperty('SESS_' + tokStr);
   try {
+    var cache = CacheService.getScriptCache();
     var tokenHash = hashSessionToken_(tokStr);
     var rows = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS);
     var nowStr = nowDubai_();
     for (var i = 0; i < rows.length; i++) {
       if (String(rows[i].Token_Hash || '') === tokenHash && String(rows[i].Status || '').toUpperCase() === 'ACTIVE') {
+        if (rows[i].Session_ID) {
+          try { cache.put('SESS_OK_' + rows[i].Session_ID, 'REVOKED', 120); } catch (ce) {}
+        }
         updateRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, rows[i]._rowIndex, {
           Status: 'REVOKED',
           Revoked_At: nowStr,
@@ -300,10 +320,14 @@ function purgeSubjectSessions_(subjectId, actor, reason) {
     }
   }
   try {
+    var cache = CacheService.getScriptCache();
     var rows = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS);
     var nowStr = nowDubai_();
     for (var j = 0; j < rows.length; j++) {
       if (String(rows[j].Admin_ID || '').trim().toUpperCase() === target && String(rows[j].Status || '').toUpperCase() === 'ACTIVE') {
+        if (rows[j].Session_ID) {
+          try { cache.put('SESS_OK_' + rows[j].Session_ID, 'REVOKED', 120); } catch (ce) {}
+        }
         updateRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, rows[j]._rowIndex, {
           Status: 'REVOKED',
           Revoked_At: nowStr,
@@ -440,9 +464,37 @@ function cloneRowListFast_(rows) {
   return out;
 }
 
+var _GAS_REF_CACHE_SHEETS = {
+  Admin_Users: 60,
+  Settings: 120,
+  Projects: 300,
+  Bike_Brands: 300,
+  Bike_Owners: 300,
+  Work_Locations: 300,
+  Oil_Change_Parts: 180
+};
+
+function getSheetCacheKey_(sheetName) {
+  return 'FLEDX_SHEET_ROWS_V1_' + String(sheetName || '');
+}
+
 function invalidateReqSheetCache_(sheetName) {
   if (sheetName) {
     delete _REQ_SHEET_ROWS_CACHE[sheetName];
+    if (_GAS_REF_CACHE_SHEETS[sheetName]) {
+      try { CacheService.getScriptCache().remove(getSheetCacheKey_(sheetName)); } catch (e) {}
+    }
+    if (sheetName === FLEDX_SHEETS.SETTINGS) {
+      try { CacheService.getScriptCache().remove('FLEDX_SETTINGS_MAP_V1'); } catch (e) {}
+    }
+    if (
+      sheetName === FLEDX_SHEETS.PROJECTS ||
+      sheetName === FLEDX_SHEETS.BIKE_BRANDS ||
+      sheetName === FLEDX_SHEETS.BIKE_OWNERS ||
+      sheetName === FLEDX_SHEETS.WORK_LOCATIONS
+    ) {
+      try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    }
   } else {
     _REQ_SHEET_ROWS_CACHE = {};
   }
@@ -462,10 +514,28 @@ function getAllRows_(sheetName) {
   if (_REQ_SHEET_ROWS_CACHE[sheetName]) {
     return cloneRowListFast_(_REQ_SHEET_ROWS_CACHE[sheetName]);
   }
+  var refTtl = _GAS_REF_CACHE_SHEETS[sheetName] || 0;
+  var scriptCache = null;
+  if (refTtl > 0) {
+    try {
+      scriptCache = CacheService.getScriptCache();
+      var cachedJson = scriptCache.get(getSheetCacheKey_(sheetName));
+      if (cachedJson) {
+        var parsedRows = JSON.parse(cachedJson);
+        if (Array.isArray(parsedRows)) {
+          _REQ_SHEET_ROWS_CACHE[sheetName] = parsedRows;
+          return cloneRowListFast_(parsedRows);
+        }
+      }
+    } catch (e) {}
+  }
   var ss = getSpreadsheet_();
   var sheet = _REQ_ENSURED_SHEETS[sheetName] || ss.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) {
     _REQ_SHEET_ROWS_CACHE[sheetName] = [];
+    if (refTtl > 0 && scriptCache) {
+      try { scriptCache.put(getSheetCacheKey_(sheetName), '[]', refTtl); } catch (e) {}
+    }
     return [];
   }
   var values = sheet.getDataRange().getValues();
@@ -486,6 +556,14 @@ function getAllRows_(sheetName) {
     result.push(obj);
   }
   _REQ_SHEET_ROWS_CACHE[sheetName] = result;
+  if (refTtl > 0 && scriptCache) {
+    try {
+      var serialized = JSON.stringify(result);
+      if (serialized.length < 90000) {
+        scriptCache.put(getSheetCacheKey_(sheetName), serialized, refTtl);
+      }
+    } catch (e) {}
+  }
   return cloneRowListFast_(result);
 }
 
@@ -593,10 +671,21 @@ function updateRowObj_(sheetName, rowIndex, updates) {
 }
 
 function getSettingsMap_() {
+  var cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get('FLEDX_SETTINGS_MAP_V1');
+    if (cached) {
+      return JSON.parse(cached);
+    }
+  } catch (e) {}
   var rows = getAllRows_(FLEDX_SHEETS.SETTINGS);
   var map = {};
   for (var i = 0; i < rows.length; i++) {
     map[rows[i].SettingKey] = rows[i].SettingValue;
+  }
+  if (cache) {
+    try { cache.put('FLEDX_SETTINGS_MAP_V1', JSON.stringify(map), 120); } catch (e) {}
   }
   return map;
 }

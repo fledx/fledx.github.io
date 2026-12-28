@@ -81,24 +81,24 @@ export function MechanicDutyCard({
       <section
         aria-label={t.liveDutyTitle}
         data-testid="mechanic-live-duty-card"
-        className={`rounded-3xl p-4 sm:p-6 shadow-xl border transition-colors ${
+        className={`rounded-2xl p-4 shadow-lg border transition-colors ${
           dutyOn
             ? 'bg-gradient-to-br from-[#0F2744] via-[#102139] to-[#0B3B38] text-white border-[#16C5AC]/40'
             : 'bg-gradient-to-br from-[#102139] to-[#1A2F4D] text-white border-white/10'
         }`}
       >
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-3.5">
           {/* Top Status Row */}
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col items-start gap-2">
+            <div className="min-w-0 w-full">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#16C5AC]">
-                  <Clock className="w-4 h-4" />
+                  <Clock className="w-4 h-4 shrink-0" />
                   <span>{t.liveDutyTitle}</span>
                 </span>
                 <span
                   data-testid="mechanic-duty-status-badge"
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold tracking-wide ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold tracking-wide shrink-0 ${
                     dutyOn
                       ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
                       : 'bg-white/10 text-slate-300 border border-white/15'
@@ -116,14 +116,14 @@ export function MechanicDutyCard({
             </div>
 
             {dutyOn && activeDuty && (
-              <div className="text-left sm:text-right text-xs font-mono-num bg-white/10 rounded-2xl px-3.5 py-2 border border-white/10">
+              <div className="w-full text-left text-[11px] font-mono-num bg-white/10 rounded-xl px-3 py-2 border border-white/10">
                 <div className="text-slate-300">
                   {t.dutyStartedAtLabel}:{' '}
                   <strong className="text-white">
                     {activeDuty.Duty_Start_Date} {activeDuty.Duty_Start_Time}
                   </strong>
                 </div>
-                <div className="text-[11px] text-[#16C5AC] mt-0.5">
+                <div className="text-[11px] text-[#16C5AC] mt-0.5 truncate">
                   {t.dutyIdLabel}: {activeDuty.Duty_ID}
                 </div>
               </div>
@@ -157,57 +157,57 @@ export function MechanicDutyCard({
             </div>
           )}
 
-          {/* Large Live Count-Up Timer + Action Button */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-black/20 rounded-2xl p-3.5 sm:p-5 border border-white/10">
-            <div className="space-y-2 flex-1 min-w-0">
+          {/* Large Live Count-Up Timer + Action Button (phone-frame stacked layout) */}
+          <div className="flex flex-col gap-3.5 bg-black/20 rounded-2xl p-3.5 border border-white/10">
+            <div className="space-y-2 w-full min-w-0">
               <div
                 data-testid="live-duty-timer-display"
-                className="grid grid-cols-3 gap-2 sm:gap-3 max-w-md"
+                className="grid grid-cols-3 gap-2"
               >
-                <div className="bg-white/10 rounded-2xl px-2.5 py-3 text-center border border-white/10">
-                  <div className="font-mono-num text-3xl sm:text-4xl font-black tracking-tight text-white">
+                <div className="bg-white/10 rounded-xl px-2 py-2.5 text-center border border-white/10">
+                  <div className="font-mono-num text-2xl font-black tracking-tight text-white">
                     {breakdown.hoursStr}
                   </div>
-                  <div className="text-[11px] sm:text-xs font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5">
+                  <div className="text-[10px] font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5 truncate">
                     {t.timerHours}
                   </div>
                 </div>
-                <div className="bg-white/10 rounded-2xl px-2.5 py-3 text-center border border-white/10">
-                  <div className="font-mono-num text-3xl sm:text-4xl font-black tracking-tight text-white">
+                <div className="bg-white/10 rounded-xl px-2 py-2.5 text-center border border-white/10">
+                  <div className="font-mono-num text-2xl font-black tracking-tight text-white">
                     {breakdown.minutesStr}
                   </div>
-                  <div className="text-[11px] sm:text-xs font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5">
+                  <div className="text-[10px] font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5 truncate">
                     {t.timerMinutes}
                   </div>
                 </div>
-                <div className="bg-white/10 rounded-2xl px-2.5 py-3 text-center border border-white/10">
-                  <div className="font-mono-num text-3xl sm:text-4xl font-black tracking-tight text-[#16C5AC]">
+                <div className="bg-white/10 rounded-xl px-2 py-2.5 text-center border border-white/10">
+                  <div className="font-mono-num text-2xl font-black tracking-tight text-[#16C5AC]">
                     {breakdown.secondsStr}
                   </div>
-                  <div className="text-[11px] sm:text-xs font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5">
+                  <div className="text-[10px] font-bold text-[#16C5AC] uppercase tracking-wide mt-0.5 truncate">
                     {t.timerSeconds}
                   </div>
                 </div>
               </div>
               <div
                 data-testid="live-duty-timer-summary-line"
-                className="text-xs sm:text-sm font-mono-num font-bold text-slate-200 tracking-wide"
+                className="text-[11px] font-mono-num font-bold text-slate-200 tracking-wide text-center"
               >
                 {breakdown.hoursStr} {t.timerHours} : {breakdown.minutesStr} {t.timerMinutes} :{' '}
                 {breakdown.secondsStr} {t.timerSeconds}
               </div>
             </div>
 
-            <div className="w-full lg:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <div className="w-full flex flex-col gap-2">
               {!dutyOn ? (
                 <button
                   type="button"
                   data-testid="start-duty-button"
                   disabled={submitting !== null}
                   onClick={onStartDuty}
-                  className="w-full sm:w-auto min-h-14 px-7 py-3.5 rounded-2xl bg-[#16C5AC] text-[#102139] font-extrabold text-sm sm:text-base shadow-lg hover:bg-[#14b29b] active:scale-[0.99] transition flex items-center justify-center gap-2.5 disabled:opacity-60 cursor-pointer"
+                  className="w-full min-h-12 px-5 py-3 rounded-xl bg-[#16C5AC] text-[#102139] font-extrabold text-sm shadow-lg hover:bg-[#14b29b] active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                 >
-                  <Play className="w-5 h-5 fill-current" />
+                  <Play className="w-4 h-4 fill-current shrink-0" />
                   <span>{submitting === 'START' ? t.startingDutyBtn : t.startDutyBtn}</span>
                 </button>
               ) : (
@@ -216,9 +216,9 @@ export function MechanicDutyCard({
                   data-testid="end-duty-button"
                   disabled={submitting !== null}
                   onClick={() => setShowEndConfirm(true)}
-                  className="w-full sm:w-auto min-h-14 px-7 py-3.5 rounded-2xl bg-red-600 text-white font-extrabold text-sm sm:text-base shadow-lg hover:bg-red-700 active:scale-[0.99] transition flex items-center justify-center gap-2.5 disabled:opacity-60 cursor-pointer"
+                  className="w-full min-h-12 px-5 py-3 rounded-xl bg-red-600 text-white font-extrabold text-sm shadow-lg hover:bg-red-700 active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                 >
-                  <Square className="w-4 h-4 fill-current" />
+                  <Square className="w-4 h-4 fill-current shrink-0" />
                   <span>{submitting === 'END' ? t.endingDutyBtn : t.endDutyBtn}</span>
                 </button>
               )}
@@ -322,152 +322,89 @@ export function MechanicDutyHistory({
     <section
       aria-label={t.dutyHistoryTitle}
       data-testid="mechanic-duty-history-section"
-      className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4 shadow-xs"
+      className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3.5 shadow-xs"
     >
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col gap-2.5">
         <div>
-          <h2 className="font-display font-bold text-base sm:text-lg text-[#102139] flex items-center gap-2">
-            <History className="w-5 h-5 text-[#16C5AC]" />
+          <h2 className="font-display font-bold text-base text-[#102139] flex items-center gap-2">
+            <History className="w-4 h-4 text-[#16C5AC] shrink-0" />
             <span>{t.dutyHistoryTitle}</span>
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">{t.dutyHistoryDesc}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="px-3 py-1.5 rounded-xl bg-slate-100 text-[#102139] text-xs font-mono-num font-bold">
+          <div className="px-2.5 py-1 rounded-lg bg-slate-100 text-[#102139] text-[11px] font-mono-num font-bold">
             {t.dutySessionsLabel}: {records.length}
           </div>
-          <div className="px-3 py-1.5 rounded-xl bg-[#16C5AC]/15 text-[#0F766E] text-xs font-mono-num font-extrabold">
+          <div className="px-2.5 py-1 rounded-lg bg-[#16C5AC]/15 text-[#0F766E] text-[11px] font-mono-num font-extrabold">
             {t.dutyTotalWorkedLabel}: {totalWorkedFmt.compactHours} ({totalWorkedFmt.decimalHours.toFixed(2)} {t.hrsShort})
           </div>
         </div>
       </div>
 
       {records.length === 0 ? (
-        <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+        <div className="py-5 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
           {t.noDutyHistory}
         </div>
       ) : (
-        <>
-          {/* Mobile Card View */}
-          <div className="sm:hidden space-y-2.5">
-            {records.map((rec) => {
-              const active = isDutyActive(rec);
-              const liveSeconds = active
-                ? computeElapsedDutySeconds(
-                    rec.Duty_Start_Timestamp,
-                    nowMs,
-                    rec.Duty_Start_Date,
-                    rec.Duty_Start_Time
-                  )
-                : 0;
-              const liveBreakdown = formatDutyHmsBreakdown(liveSeconds);
-              const completedFmt = formatDutyMinutesAsHours(rec.Total_Duty_Minutes);
+        <div className="space-y-2.5">
+          {records.map((rec) => {
+            const active = isDutyActive(rec);
+            const liveSeconds = active
+              ? computeElapsedDutySeconds(
+                  rec.Duty_Start_Timestamp,
+                  nowMs,
+                  rec.Duty_Start_Date,
+                  rec.Duty_Start_Time
+                )
+              : 0;
+            const liveBreakdown = formatDutyHmsBreakdown(liveSeconds);
+            const completedFmt = formatDutyMinutesAsHours(rec.Total_Duty_Minutes);
 
-              return (
-                <div
-                  key={rec.Duty_ID}
-                  className="rounded-xl border border-slate-200 p-3.5 space-y-2 bg-slate-50/60"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono-num text-xs font-bold text-[#102139]">
-                      {rec.Duty_Start_Date}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
-                        active
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      {active ? t.dutyStatusOn : t.dutyStatusOff}
-                    </span>
+            return (
+              <div
+                key={rec.Duty_ID}
+                className="rounded-xl border border-slate-200 p-3 space-y-2 bg-slate-50/60"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-num text-xs font-bold text-[#102139]">
+                    {rec.Duty_Start_Date}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      active
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {active ? t.dutyStatusOn : t.dutyStatusOff}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs font-mono-num">
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase">{t.dutyColStartTime}</div>
+                    <div className="font-semibold text-[#102139]">{rec.Duty_Start_Time || '—'}</div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs font-mono-num">
-                    <div>
-                      <div className="text-[10px] text-slate-500 uppercase">{t.dutyColStartTime}</div>
-                      <div className="font-semibold text-[#102139]">{rec.Duty_Start_Time || '—'}</div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase">{t.dutyColEndTime}</div>
+                    <div className="font-semibold text-[#102139]">
+                      {active ? t.dutyRunningNow : rec.Duty_End_Time || '—'}
                     </div>
-                    <div>
-                      <div className="text-[10px] text-slate-500 uppercase">{t.dutyColEndTime}</div>
-                      <div className="font-semibold text-[#102139]">
-                        {active ? t.dutyRunningNow : rec.Duty_End_Time || '—'}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-xs font-mono-num">
-                    <span className="text-slate-500">{t.dutyColTotalHours}</span>
-                    <span className="font-extrabold text-[#0F766E]">
-                      {active
-                        ? liveBreakdown.formattedClock
-                        : `${completedFmt.hmsLabel} (${completedFmt.decimalHours.toFixed(2)} ${t.hrsShort})`}
-                    </span>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-
-          {/* Desktop Table View */}
-          <div className="hidden sm:block overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
-                <tr>
-                  <th className="p-3">{t.dutyColDate}</th>
-                  <th className="p-3">{t.dutyColStartTime}</th>
-                  <th className="p-3">{t.dutyColEndTime}</th>
-                  <th className="p-3">{t.dutyColTotalHours}</th>
-                  <th className="p-3">{t.dutyColStatus}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-mono-num">
-                {records.map((rec) => {
-                  const active = isDutyActive(rec);
-                  const liveSeconds = active
-                    ? computeElapsedDutySeconds(
-                        rec.Duty_Start_Timestamp,
-                        nowMs,
-                        rec.Duty_Start_Date,
-                        rec.Duty_Start_Time
-                      )
-                    : 0;
-                  const liveBreakdown = formatDutyHmsBreakdown(liveSeconds);
-                  const completedFmt = formatDutyMinutesAsHours(rec.Total_Duty_Minutes);
-
-                  return (
-                    <tr key={rec.Duty_ID} className="hover:bg-slate-50/80">
-                      <td className="p-3 font-semibold text-[#102139]">{rec.Duty_Start_Date}</td>
-                      <td className="p-3">{rec.Duty_Start_Time || '—'}</td>
-                      <td className="p-3">
-                        {active ? (
-                          <span className="text-emerald-700 font-bold">{t.dutyRunningNow}</span>
-                        ) : (
-                          rec.Duty_End_Time || '—'
-                        )}
-                      </td>
-                      <td className="p-3 font-bold text-[#0F766E]">
-                        {active
-                          ? liveBreakdown.formattedClock
-                          : `${completedFmt.hmsLabel} (${completedFmt.decimalHours.toFixed(2)} ${t.hrsShort})`}
-                      </td>
-                      <td className="p-3">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full font-bold text-[11px] ${
-                            active
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-700'
-                          }`}
-                        >
-                          {active ? t.dutyStatusOn : t.dutyStatusOff}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </>
+                <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between gap-2 text-xs font-mono-num">
+                  <span className="text-slate-500 shrink-0">{t.dutyColTotalHours}</span>
+                  <span className="font-extrabold text-[#0F766E] text-right">
+                    {active
+                      ? liveBreakdown.formattedClock
+                      : `${completedFmt.hmsLabel} (${completedFmt.decimalHours.toFixed(2)} ${t.hrsShort})`}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </section>
   );

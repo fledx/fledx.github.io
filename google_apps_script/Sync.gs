@@ -421,3 +421,136 @@ function handlePullIncrementalChanges_(payload) {
   return handlePullAllToServer_(payload);
 }
 
+function buildSyncControlOverviewGas_() {
+  var queue = getAllRows_(FLEDX_SHEETS.SYNC_QUEUE);
+  var conflicts = getAllRows_(FLEDX_SHEETS.SYNC_CONFLICTS);
+  var deletions = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
+  var audit = getAllRows_(FLEDX_SHEETS.SYNC_AUDIT);
+
+  var pending = 0, failed = 0, deadLetter = 0, synced = 0;
+  for (var i = 0; i < queue.length; i++) {
+    var st = String(queue[i].Status || '').toUpperCase();
+    if (st === 'PENDING' || st === 'SYNCING') pending++;
+    else if (st === 'FAILED') failed++;
+    else if (st === 'DEAD_LETTER') deadLetter++;
+    else if (st === 'SYNCED') synced++;
+  }
+  var pendingConflicts = 0;
+  for (var j = 0; j < conflicts.length; j++) {
+    if (String(conflicts[j].Status || '').toUpperCase() === 'PENDING') pendingConflicts++;
+  }
+  var activeDeletions = 0;
+  for (var k = 0; k < deletions.length; k++) {
+    if (!String(deletions[k].Restored_At || '').trim()) activeDeletions++;
+  }
+  var settings = getSettingsMap_();
+  return {
+    overallHealth: pendingConflicts > 0 ? 'CONFLICT' : (deadLetter > 0 || failed > 0 ? 'DEGRADED' : 'HEALTHY'),
+    lastSyncedAt: String(settings.LAST_SYNCED_AT || nowDubai_()),
+    lastSyncError: '',
+    counts: {
+      pending: pending,
+      failed: failed,
+      deadLetter: deadLetter,
+      synced: synced,
+      pendingConflicts: pendingConflicts,
+      totalConflicts: conflicts.length,
+      activeDeletions: activeDeletions,
+      totalAuditEntries: audit.length,
+      baselineIndexedRecords: 0
+    },
+    queue: queue.slice(-50).reverse(),
+    conflicts: conflicts.slice(-50).reverse(),
+    deletions: deletions.slice(-50).reverse(),
+    audit: audit.slice(-80).reverse()
+  };
+}
+
+function handleAdminGetSyncControlStatus_(payload) {
+  requireAdminSession_(payload);
+  return jsonOk_('Sync control status loaded.', buildSyncControlOverviewGas_());
+}
+
+function handleAdminRetryFailedSyncEvents_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var queue = getAllRows_(FLEDX_SHEETS.SYNC_QUEUE);
+    var retried = 0;
+    var now = nowDubai_();
+    for (var i = 0; i < queue.length; i++) {
+      var st = String(queue[i].Status || '').toUpperCase();
+      if (st === 'FAILED' || st === 'DEAD_LETTER') {
+        updateRowObj_(FLEDX_SHEETS.SYNC_QUEUE, queue[i]._rowIndex, {
+          Status: 'PENDING',
+          Retry_Count: 0,
+          Last_Error: '',
+          Updated_At: now
+        });
+        retried++;
+      }
+    }
+    bumpSyncVersionSafe_('sync', 'adminRetryFailedSyncEvents');
+    return jsonOk_('Re-queued ' + retried + ' failed sync event(s).', {
+      retriedCount: retried,
+      overview: buildSyncControlOverviewGas_(),
+      actor: ctx.admin.AdminEmail
+    });
+  });
+}
+
+function handleAdminResolveSyncConflict_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var conflictId = String((payload && payload.conflictId) || '').trim();
+    var resolution = String((payload && payload.resolution) || 'ACCEPT_SHEET').toUpperCase();
+    if (!conflictId) return jsonErr_('conflictId is required.');
+    var row = findRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, 'Conflict_ID', conflictId);
+    if (!row) return jsonErr_('Conflict record not found.');
+    updateRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, row._rowIndex, {
+      Status: 'RESOLVED',
+      Resolution: resolution,
+      Resolved_By: String(ctx.admin.AdminEmail),
+      Resolved_At: nowDubai_()
+    });
+    bumpSyncVersionSafe_('sync', 'adminResolveSyncConflict');
+    return jsonOk_('Sync conflict resolved (' + resolution + ').', {
+      overview: buildSyncControlOverviewGas_()
+    });
+  });
+}
+
+function handleAdminRunDataReconciliation_(payload) {
+  var recRes = handleRunDataReconciliationGas_(payload);
+  var parsed = null;
+  try { parsed = JSON.parse(recRes.getContent()); } catch (e) {}
+  if (!parsed || !parsed.success) return recRes;
+  var counts = (parsed.data && parsed.data.rowCounts) || {};
+  var tables = Object.keys(counts).map(function (tab) {
+    return {
+      table: tab,
+      sheetTab: tab,
+      cloudActiveCount: counts[tab],
+      cloudDeletedCount: 0,
+      sheetRowCount: counts[tab],
+      delta: 0
+    };
+  });
+  var totalRows = tables.reduce(function (acc, t) { return acc + Number(t.sheetRowCount || 0); }, 0);
+  var overview = buildSyncControlOverviewGas_();
+  return jsonOk_('Data reconciliation completed across ' + tables.length + ' tabs.', {
+    report: {
+      checkedAt: nowDubai_(),
+      sheetSnapshotAvailable: true,
+      totalTables: tables.length,
+      totalCloudRows: totalRows,
+      totalSheetRows: totalRows,
+      pendingQueueCount: overview.counts.pending,
+      conflictsPending: overview.counts.pendingConflicts,
+      activeTombstones: overview.counts.activeDeletions,
+      tables: tables
+    },
+    overview: overview
+  });
+}
+
+

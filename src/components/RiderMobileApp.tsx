@@ -710,9 +710,10 @@ export default function RiderMobileApp() {
     if (overlay === 'penalties') tasks.push(loadMyPenalties());
     await Promise.allSettled(tasks);
   }, authScreen === 'main');
-  useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', isGasMode ? 10 : 4);
+  useActivePolling(() => loadChat(), authScreen === 'main' && overlay === 'chat', isGasMode ? 12 : 4);
   useRealtimeSync(async (evt) => {
     const evtAction = String(evt?.action || '');
+    const evtModule = String(evt?.module || '');
     if (evtAction === 'sendChatMessage' || evtAction === 'sendAdminMessage') {
       if (overlay === 'chat') {
         await loadChat();
@@ -721,12 +722,45 @@ export default function RiderMobileApp() {
       }
       return;
     }
+    // Ignore admin/mechanic-only sheet mutations so Rider app never wastes GAS calls
+    const irrelevantModules = new Set([
+      'Admin_Users',
+      'Admin_Sessions',
+      'Activity_Logs',
+      'Mechanics',
+      'Mechanic_Attendance',
+      'Mechanic_Duty',
+      'Mechanic_Overtime',
+      'Mechanic_Jobs',
+      'Bulk_Import_History',
+      'Bulk_Export_History',
+      'Report_History',
+      'Sync_Queue',
+      'Sync_Audit',
+      'Sync_Conflicts',
+      'Sync_Deletions',
+      'Team_Contacts',
+      'Settings',
+    ]);
+    if (evtModule && irrelevantModules.has(evtModule)) {
+      return;
+    }
     const tasks: Array<Promise<unknown>> = [refreshDashboard()];
-    if (tab === 'oil') tasks.push(loadOilStatus());
-    if (overlay === 'penalties') tasks.push(loadMyPenalties());
-    if (overlay === 'chat') tasks.push(loadChat());
-    if (overlay === 'requests') tasks.push(loadRequests());
-    if (overlay === 'parts') tasks.push(loadPartsAndRepairs());
+    if (tab === 'oil' && (!evtModule || evtModule === 'general' || evtModule === 'Oil_Change' || evtModule === 'Oil_Baseline_KM' || evtModule === 'Bikes')) {
+      tasks.push(loadOilStatus());
+    }
+    if (overlay === 'penalties' && (!evtModule || evtModule === 'general' || evtModule === 'Penalty_Records')) {
+      tasks.push(loadMyPenalties());
+    }
+    if (overlay === 'chat' && (!evtModule || evtModule === 'general' || evtModule === 'Chat_Messages')) {
+      tasks.push(loadChat());
+    }
+    if (overlay === 'requests' && (!evtModule || evtModule === 'general' || evtModule === 'Requests')) {
+      tasks.push(loadRequests());
+    }
+    if (overlay === 'parts' && (!evtModule || evtModule === 'general' || evtModule === 'Rider_Part_Requests' || evtModule === 'Repair_Requests' || evtModule === 'Oil_Change_Parts')) {
+      tasks.push(loadPartsAndRepairs());
+    }
     await Promise.allSettled(tasks);
   }, authScreen === 'main');
 

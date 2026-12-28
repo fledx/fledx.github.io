@@ -4,7 +4,7 @@ export const SHARED_CLOUD_RUN_ORIGIN =
   'https://ais-pre-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app';
 
 export const PUBLIC_APPS_SCRIPT_ENDPOINT =
-  'https://script.google.com/macros/s/AKfycbzYUM4aQKuKVTOWkDH6oXhRMyr3PoJPwTeY7W2y0BjaIicD8-AuwDq3e_bQa-8rRKalDw/exec';
+  'https://script.google.com/macros/s/AKfycbzz0LPYvQdbQiljD5BrZaGu68UydUmkoWS6HyOT7UkUinGu4g-H9C3WFU8HgbdCt6-J/exec';
 
 export function resolveStandaloneApp(
   pathname: string,
@@ -84,6 +84,10 @@ export function resolveServerApiUrl(
   return cleanPath;
 }
 
+const RETIRED_APPS_SCRIPT_URLS = new Set([
+  'https://script.google.com/macros/s/AKfycbzYUM4aQKuKVTOWkDH6oXhRMyr3PoJPwTeY7W2y0BjaIicD8-AuwDq3e_bQa-8rRKalDw/exec',
+]);
+
 export function resolveDefaultApiEndpoint(
   hostname?: string,
   storedEndpoint?: string,
@@ -91,12 +95,13 @@ export function resolveDefaultApiEndpoint(
   publicAppsScriptEndpoint = PUBLIC_APPS_SCRIPT_ENDPOINT
 ): string {
   const cleanStored = String(storedEndpoint || '').trim();
-  const isGasStored = /^https:\/\/script\.google\.com\//i.test(cleanStored);
+  const isRetiredStored = RETIRED_APPS_SCRIPT_URLS.has(cleanStored);
+  const isGasStored = /^https:\/\/script\.google\.com\//i.test(cleanStored) && !isRetiredStored;
 
   if (isGasManagedHost(hostname) && publicAppsScriptEndpoint) {
     return isGasStored ? cleanStored : publicAppsScriptEndpoint;
   }
-  if (cleanStored) return cleanStored;
+  if (cleanStored && !isRetiredStored) return cleanStored;
   return resolveServerApiUrl('/api/fledx', hostname, remoteOrigin);
 }
 

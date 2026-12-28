@@ -13,7 +13,8 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { callFledxApi } from '../services/fledxClient.ts';
+import { callFledxApi, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
+import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
 import {
   getGoogleAccessToken,
   getGoogleUserEmail,
@@ -149,8 +150,11 @@ export const AdminManagementPanel: React.FC<AdminManagementPanelProps> = ({
   };
 
   const handleSetupCentralDrive = async () => {
+    const isDirectGas =
+      (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
+      isUsingAppsScriptBackend();
     let gToken = isGoogleTokenValid() ? getGoogleAccessToken() : '';
-    if (!gToken) {
+    if (!isDirectGas && !gToken) {
       try {
         setConnectingGoogle(true);
         const signed = await googleSignInForAdmin({
@@ -169,7 +173,8 @@ export const AdminManagementPanel: React.FC<AdminManagementPanelProps> = ({
     }
     setBusyId('setup-drive');
     try {
-      const res = await callFledxApi('ensureCentralDriveFolders', { googleAccessToken: gToken }, 'admin');
+      const payload = gToken ? { googleAccessToken: gToken } : {};
+      const res = await callFledxApi('ensureCentralDriveFolders', payload, 'admin');
       notify(res.success, res.message);
       if (res.success) await loadCentralResources();
     } finally {

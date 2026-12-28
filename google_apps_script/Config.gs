@@ -416,24 +416,37 @@ var ALLOWED_MIME_TYPES = [
 
 var DEFAULT_CENTRAL_SPREADSHEET_ID = '1VqPmA_P8tn2XsDZEegXUuKRbo4wGNStilxuPuduVIaQ';
 
+var _REQ_SS_CACHE = null;
+var _REQ_PROPS_OBJ = null;
+
+function getScriptPropsObj_() {
+  if (!_REQ_PROPS_OBJ) {
+    _REQ_PROPS_OBJ = PropertiesService.getScriptProperties();
+  }
+  return _REQ_PROPS_OBJ;
+}
+
 function getProp_(key) {
-  return PropertiesService.getScriptProperties().getProperty(key);
+  return getScriptPropsObj_().getProperty(key);
 }
 
 function setProp_(key, val) {
-  PropertiesService.getScriptProperties().setProperty(key, val);
+  getScriptPropsObj_().setProperty(key, val);
 }
 
 function getSpreadsheet_() {
-  var id = getProp_(PROP_KEYS.SPREADSHEET_ID) || DEFAULT_CENTRAL_SPREADSHEET_ID;
+  if (_REQ_SS_CACHE) return _REQ_SS_CACHE;
+  var props = getScriptPropsObj_();
+  var storedId = props.getProperty(PROP_KEYS.SPREADSHEET_ID);
+  var id = storedId || DEFAULT_CENTRAL_SPREADSHEET_ID;
   if (!id || id === '1MvA0FjqNdNYCQQnduEBrrdiIxMdIhm-Ohk-dBhoBgy4') {
     id = DEFAULT_CENTRAL_SPREADSHEET_ID;
-    setProp_(PROP_KEYS.SPREADSHEET_ID, id);
+    props.setProperty(PROP_KEYS.SPREADSHEET_ID, id);
+  } else if (!storedId) {
+    props.setProperty(PROP_KEYS.SPREADSHEET_ID, id);
   }
-  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
-    setProp_(PROP_KEYS.SPREADSHEET_ID, id);
-  }
-  return SpreadsheetApp.openById(id);
+  _REQ_SS_CACHE = SpreadsheetApp.openById(id);
+  return _REQ_SS_CACHE;
 }
 
 function jsonOk_(message, data) {

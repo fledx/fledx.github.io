@@ -4,10 +4,137 @@ export const LONG_LIVED_READ_ACTIONS = new Set([
   'getSettings',
   'getPartsCatalogue',
   'getChatCounterparty',
+  'getAppDownloads',
+]);
+
+// Realtime messaging/alert endpoints should always stay fresh when explicitly fetched
+export const REALTIME_UNCACHED_ACTIONS = new Set([
+  'getMyConversation',
+  'getAllConversations',
+  'getUnreadMessageCount',
+  'getMyNotifications',
+  'getMechanicNotifications',
 ]);
 
 export const LONG_LIVED_TTL_MS = 10 * 60 * 1000; // 10 minutes
-export const SHORT_GAS_READ_TTL_MS = 15 * 1000; // 15 seconds on Apps Script mode
+export const SHORT_GAS_READ_TTL_MS = 30 * 1000; // 30 seconds on Apps Script mode (invalidated immediately on mutations/sync events)
+const MAX_MEMORY_CACHE_ENTRIES = 160;
+
+export const ACTION_INVALIDATION_MAP: Record<string, string[]> = {
+  // Chat
+  sendChatMessage: ['getMyConversation', 'getAllConversations', 'getUnreadMessageCount'],
+  sendAdminMessage: ['getAllConversations', 'getMyConversation', 'getUnreadMessageCount', 'getRiderDashboard'],
+  markAdminConversationRead: ['getAllConversations', 'getUnreadMessageCount'],
+  // Notifications
+  markNotificationRead: ['getMyNotifications', 'getRiderDashboard'],
+  markMechanicNotificationRead: ['getMechanicNotifications', 'getMechanicDashboard'],
+  // Riders
+  registerRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'adminGetRiderAccounts'],
+  approveRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'getRiderDashboard', 'adminGetRiderAccounts'],
+  rejectRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'getRiderDashboard', 'adminGetRiderAccounts'],
+  suspendRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'getRiderDashboard', 'adminGetRiderAccounts'],
+  adminAddRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'adminGetRiderAccounts'],
+  adminUpdateRider: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'getRiderDashboard', 'adminGetRiderAccounts'],
+  adminSetRiderAccountStatus: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'adminGetRiderAccounts'],
+  updateRiderProfile: ['getAllRiders', 'searchRiders', 'getRiderDashboard', 'getRiderProfile'],
+  uploadProfilePhoto: ['getAllRiders', 'getRiderDashboard', 'getRiderProfile'],
+  // Bikes & Assignments
+  addBike: ['getAllBikes', 'searchBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getAdminDashboard'],
+  updateBike: ['getAllBikes', 'searchBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getLiveAssignments', 'getAdminDashboard', 'getRiderDashboard'],
+  submitParkingTransfer: ['getAllBikes', 'searchBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getAdminDashboard'],
+  submitBikeDamageReport: ['getAllBikes', 'getCompleteBikeInventory', 'getMaintenanceHistory', 'getAdminDashboard'],
+  createHandover: ['getLiveAssignments', 'getAllBikes', 'searchBikes', 'getAvailableBikes', 'getAllRiders', 'searchRiders', 'getCompleteBikeInventory', 'getAdminDashboard', 'getRiderDashboard'],
+  createReceiving: ['getLiveAssignments', 'getAllBikes', 'searchBikes', 'getAvailableBikes', 'getAllRiders', 'searchRiders', 'getCompleteBikeInventory', 'getPenaltyRecords', 'getAdminDashboard', 'getRiderDashboard'],
+  createBikeInspection: ['getBikeInspections', 'getMaintenanceHistory', 'getAllBikes', 'searchBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getAdminDashboard'],
+  resolveMaintenance: ['getMaintenanceHistory', 'getBikeInspections', 'getAllBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getAdminDashboard'],
+  // Oil change
+  submitOilChangeRequest: ['getOilChangeRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getAdminDashboard', 'getRiderDashboard'],
+  adminReviewOilRequest: ['getOilChangeRequests', 'getMechanicOilRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getAdminDashboard', 'getRiderDashboard', 'getMechanicDashboard'],
+  adminVerifyOilCompletion: ['getOilChangeRequests', 'getOilChangeInvoices', 'getMechanicOilRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getAdminDashboard', 'getRiderDashboard', 'getMechanicDashboard'],
+  approveOilChange: ['getOilChangeRequests', 'getMechanicOilRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getAdminDashboard', 'getRiderDashboard', 'getMechanicDashboard'],
+  rejectOilChange: ['getOilChangeRequests', 'getMechanicOilRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getAdminDashboard', 'getRiderDashboard', 'getMechanicDashboard'],
+  attachOilChangeFiles: ['getOilChangeRequests', 'getOilChangeInvoices', 'getDriveFilesRegistry', 'getMechanicOilRequests', 'getMyOilChangeRequests'],
+  addOilBaseline: ['getOilBaselines', 'getOilChangeStatus', 'getAdminDashboard'],
+  deleteOilBaseline: ['getOilBaselines', 'getOilChangeStatus', 'getAdminDashboard'],
+  // Mechanics
+  mechanicStartDuty: ['getMechanicDutyState', 'adminGetMechanicDutyRecords', 'getMechanicDashboard'],
+  mechanicEndDuty: ['getMechanicDutyState', 'adminGetMechanicDutyRecords', 'getMechanicDashboard'],
+  mechanicCheckIn: ['getMechanicAttendance', 'adminGetMechanicAttendance', 'getMechanicDashboard'],
+  mechanicCheckOut: ['getMechanicAttendance', 'adminGetMechanicAttendance', 'getMechanicDashboard'],
+  mechanicBreakToggle: ['getMechanicAttendance', 'adminGetMechanicAttendance', 'getMechanicDashboard'],
+  mechanicRequestOvertime: ['getMechanicOvertime', 'adminGetMechanicOvertime', 'getMechanicDashboard'],
+  mechanicUpdateJobStatus: ['getMechanicJobs', 'adminGetMechanicJobs', 'getMechanicDashboard', 'getAdminDashboard'],
+  // Documents & Requests & Penalties
+  uploadDocument: ['getAllDocuments', 'getDriveFilesRegistry', 'getMyDocuments', 'getAdminDashboard', 'getRiderDashboard'],
+  replaceDocument: ['getAllDocuments', 'getDriveFilesRegistry', 'getMyDocuments', 'getAdminDashboard', 'getRiderDashboard'],
+  reviewDocument: ['getAllDocuments', 'getMyDocuments', 'getAdminDashboard', 'getRiderDashboard'],
+  bulkUploadDocuments: ['getAllDocuments', 'getDriveFilesRegistry', 'getMyDocuments', 'getAdminDashboard'],
+  submitRequest: ['getAllRequests', 'getMyRequests', 'getAdminDashboard', 'getRiderDashboard'],
+  reviewRequest: ['getAllRequests', 'getMyRequests', 'getAdminDashboard', 'getRiderDashboard'],
+  createPenalty: ['getPenaltyRecords', 'getMyPenalties', 'getAdminDashboard', 'getRiderDashboard'],
+  reviewPenalty: ['getPenaltyRecords', 'getMyPenalties', 'getAdminDashboard', 'getRiderDashboard'],
+  recordPenaltyPayment: ['getPenaltyRecords', 'getMyPenalties', 'getAdminDashboard', 'getRiderDashboard'],
+  updatePenaltyRecord: ['getPenaltyRecords', 'getMyPenalties', 'getAdminDashboard', 'getRiderDashboard'],
+  // Parts & Repairs
+  adminSavePart: ['getPartsCatalogue', 'adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests'],
+  adminTogglePartStatus: ['getPartsCatalogue', 'adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests'],
+  submitPartRequest: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
+  submitRepairRequest: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
+  // Fines
+  riderSubmitFinePayment: ['adminGetFineDashboard', 'adminGetFines', 'adminGetFinePayments', 'riderGetMyFines', 'getRiderDashboard'],
+  riderSubmitFineDispute: ['adminGetFineDashboard', 'adminGetFineDisputes', 'riderGetMyDisputes', 'riderGetMyFines'],
+  adminVerifyFinePayment: ['adminGetFineDashboard', 'adminGetFines', 'adminGetFinePayments', 'riderGetMyFines', 'getRiderDashboard'],
+  adminReviewFineDispute: ['adminGetFineDashboard', 'adminGetFineDisputes', 'riderGetMyDisputes', 'riderGetMyFines'],
+};
+
+export const MODULE_INVALIDATION_MAP: Record<string, string[]> = {
+  Riders: ['getAllRiders', 'searchRiders', 'getAdminDashboard', 'getRiderDashboard', 'adminGetRiderAccounts'],
+  Bikes: ['getAllBikes', 'searchBikes', 'getAvailableBikes', 'getCompleteBikeInventory', 'getLiveAssignments', 'getAdminDashboard', 'getRiderDashboard'],
+  Live_Assigned_Bikes: ['getLiveAssignments', 'getAllBikes', 'searchBikes', 'getAvailableBikes', 'getAdminDashboard', 'getRiderDashboard'],
+  Handover: ['getLiveAssignments', 'getAllBikes', 'getAllRiders', 'getCompleteBikeInventory', 'getAdminDashboard', 'getRiderDashboard'],
+  Receiving: ['getLiveAssignments', 'getAllBikes', 'getAllRiders', 'getCompleteBikeInventory', 'getAdminDashboard', 'getRiderDashboard'],
+  Bike_Inspections: ['getBikeInspections', 'getMaintenanceHistory', 'getAllBikes', 'getAdminDashboard'],
+  Maintenance_History: ['getMaintenanceHistory', 'getBikeInspections', 'getAllBikes', 'getAdminDashboard'],
+  Oil_Change: ['getOilChangeRequests', 'getMechanicOilRequests', 'getMyOilChangeRequests', 'getOilChangeStatus', 'getOilChangeInvoices', 'getAdminDashboard', 'getRiderDashboard', 'getMechanicDashboard'],
+  Oil_Baseline_KM: ['getOilBaselines', 'getOilChangeStatus', 'getAdminDashboard'],
+  Oil_Change_Invoices: ['getOilChangeInvoices', 'getOilChangeRequests', 'getAdminDashboard'],
+  Chat_Messages: ['getMyConversation', 'getAllConversations', 'getUnreadMessageCount', 'getRiderDashboard'],
+  Notifications: ['getMyNotifications', 'getMechanicNotifications', 'getRiderDashboard', 'getMechanicDashboard'],
+  Documents: ['getAllDocuments', 'getDriveFilesRegistry', 'getMyDocuments', 'getAdminDashboard', 'getRiderDashboard'],
+  Drive_Files: ['getDriveFilesRegistry', 'getAllDocuments'],
+  Requests: ['getAllRequests', 'getMyRequests', 'getAdminDashboard', 'getRiderDashboard'],
+  Penalty_Records: ['getPenaltyRecords', 'getMyPenalties', 'getAdminDashboard', 'getRiderDashboard'],
+  Mechanics: ['adminGetAllMechanics', 'getMechanicDashboard', 'getAdminDashboard'],
+  Mechanic_Jobs: ['adminGetMechanicJobs', 'getMechanicJobs', 'getMechanicDashboard', 'getAdminDashboard'],
+  Mechanic_Attendance: ['adminGetMechanicAttendance', 'getMechanicAttendance', 'getMechanicDashboard'],
+  Mechanic_Duty: ['adminGetMechanicDutyRecords', 'getMechanicDutyState', 'getMechanicDashboard'],
+  Mechanic_Overtime: ['adminGetMechanicOvertime', 'getMechanicOvertime', 'getMechanicDashboard'],
+  Emergency_Alerts: ['getEmergencyAlerts', 'adminGetSentAlerts', 'getAdminDashboard'],
+  Team_Contacts: ['adminGetTeamContacts', 'getTeamContacts'],
+  Fine_Records: ['adminGetFineDashboard', 'adminGetFines', 'adminGetMonthlyFineReports', 'riderGetMyFines', 'getAdminDashboard', 'getRiderDashboard'],
+  Fine_Payments: ['adminGetFinePayments', 'adminGetFineDashboard', 'adminGetFines', 'riderGetMyFines'],
+  Fine_Disputes: ['adminGetFineDisputes', 'adminGetFineDashboard', 'riderGetMyDisputes', 'riderGetMyFines'],
+  Oil_Change_Parts: ['getPartsCatalogue', 'adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests'],
+  Rider_Part_Requests: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
+  Repair_Requests: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
+  Projects: ['getDropdownData'],
+  Bike_Brands: ['getDropdownData'],
+  Bike_Owners: ['getDropdownData'],
+  Work_Locations: ['getDropdownData'],
+  Settings: ['getSettings', 'getAdminDashboard'],
+};
+
+export function getTargetedInvalidationActions(action?: string, moduleName?: string): string[] | undefined {
+  const cleanAction = String(action || '').trim();
+  if (cleanAction && ACTION_INVALIDATION_MAP[cleanAction]) {
+    return ACTION_INVALIDATION_MAP[cleanAction];
+  }
+  const cleanModule = String(moduleName || '').trim();
+  if (cleanModule && MODULE_INVALIDATION_MAP[cleanModule]) {
+    return MODULE_INVALIDATION_MAP[cleanModule];
+  }
+  return undefined;
+}
 
 const DROPDOWN_SESSION_PREFIX = 'fledx_ref_cache_v1:';
 const inMemoryReadCache = new Map<string, { value: unknown; expiresAt: number }>();
@@ -29,6 +156,17 @@ export function setInMemoryReadCache<T = unknown>(
   now = Date.now()
 ): void {
   if (!key || ttlMs <= 0) return;
+  if (inMemoryReadCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    for (const [k, entry] of inMemoryReadCache.entries()) {
+      if (entry.expiresAt <= now) {
+        inMemoryReadCache.delete(k);
+      }
+    }
+    if (inMemoryReadCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+      const oldestKey = inMemoryReadCache.keys().next().value;
+      if (oldestKey) inMemoryReadCache.delete(oldestKey);
+    }
+  }
   inMemoryReadCache.set(key, { value, expiresAt: now + ttlMs });
 }
 
@@ -70,6 +208,9 @@ export interface CachedReadEntry<T = unknown> {
 }
 
 export function getReadCacheTtlMs(action: string, isExternalGas: boolean): number {
+  if (REALTIME_UNCACHED_ACTIONS.has(action)) {
+    return 0;
+  }
   if (LONG_LIVED_READ_ACTIONS.has(action)) {
     return LONG_LIVED_TTL_MS;
   }

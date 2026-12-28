@@ -213,12 +213,25 @@ function doPost(e) {
         var props = PropertiesService.getScriptProperties();
         var subMap = {};
         try { subMap = JSON.parse(props.getProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON') || '{}'); } catch (e) {}
-        var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+        var rootId =
+          props.getProperty('CENTRAL_DRIVE_FOLDER_ID') ||
+          props.getProperty(PROP_KEYS.ROOT_FOLDER_ID) ||
+          '';
+        var driveAccessible = false;
+        if (rootId) {
+          try {
+            var rfCheck = DriveApp.getFolderById(rootId);
+            driveAccessible = Boolean(rfCheck && !rfCheck.isTrashed());
+          } catch (e) {
+            driveAccessible = false;
+          }
+        }
         return jsonOk_('Central resources loaded.', {
           spreadsheetId: getSpreadsheet_().getId(),
           spreadsheetUrl: getSpreadsheet_().getUrl(),
-          rootFolderId: rootId,
-          rootFolderUrl: rootId ? ('https://drive.google.com/drive/folders/' + rootId) : '',
+          rootFolderId: driveAccessible ? rootId : '',
+          rootFolderUrl: driveAccessible && rootId ? ('https://drive.google.com/drive/folders/' + rootId) : '',
+          driveConnected: driveAccessible,
           subfolders: subMap
         });
       }
@@ -245,6 +258,23 @@ function doPost(e) {
       case 'riderGetMyDisputes': return handleRiderGetMyDisputes_(payload);
       case 'adminGetFineDisputes': return handleAdminGetFineDisputes_(payload);
       case 'adminReviewFineDispute': return handleAdminReviewFineDispute_(payload);
+
+      // Additional Oil Attachments, Rider Account Controls, Sync Controls & Utilities
+      case 'attachOilChangeFiles': return handleAttachOilChangeFiles_(payload);
+      case 'bulkUploadDocuments': return handleBulkUploadDocuments_(payload);
+      case 'syncPendingDriveFiles': return handleSyncPendingDriveFiles_(payload);
+      case 'adminGetSyncControlStatus': return handleAdminGetSyncControlStatus_(payload);
+      case 'adminRetryFailedSyncEvents': return handleAdminRetryFailedSyncEvents_(payload);
+      case 'adminResolveSyncConflict': return handleAdminResolveSyncConflict_(payload);
+      case 'adminRunDataReconciliation': return handleAdminRunDataReconciliation_(payload);
+      case 'adminGetRiderAccounts': return handleAdminGetRiderAccounts_(payload);
+      case 'adminSetRiderAccountStatus': return handleAdminSetRiderAccountStatus_(payload);
+      case 'adminLogoutRiderAllDevices': return handleAdminLogoutRiderAllDevices_(payload);
+      case 'adminForceRiderPasswordReset': return handleAdminForceRiderPasswordReset_(payload);
+      case 'adminApprovePasswordResetRequest': return handleAdminApprovePasswordResetRequest_(payload);
+      case 'logBulkExport': return handleLogBulkExport_(payload);
+      case 'registerDeviceToken': return handleRegisterDeviceToken_(payload);
+      case 'updateAppDownload': return handleUpdateAppDownload_(payload);
 
       default:
         return jsonErr_('Unknown API action: ' + action);

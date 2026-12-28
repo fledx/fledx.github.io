@@ -11,6 +11,7 @@ import {
   buildReadCacheKey,
   getInMemoryReadCache,
   getReadCacheTtlMs,
+  getTargetedInvalidationActions,
   invalidateFledxReadCache,
   readSessionRefCache,
   setInMemoryReadCache,
@@ -268,8 +269,19 @@ async function executeFledxFetch<T = unknown>(
     action === 'getMyConversation' ||
     action === 'getAllConversations' ||
     action === 'getAdminDashboard' ||
+    action === 'getRiderDashboard' ||
+    action === 'getMechanicDashboard' ||
+    action === 'getMechanicDutyState' ||
+    action === 'getOilChangeStatus' ||
+    action === 'getMyOilChangeRequests' ||
+    action === 'getAllRiders' ||
+    action === 'getAllBikes' ||
+    action === 'getLiveAssignments' ||
+    action === 'searchRiders' ||
+    action === 'searchBikes' ||
     action === 'getDropdownData' ||
     action === 'validateAdminSession' ||
+    action === 'validateSession' ||
     action === 'validateRiderSession' ||
     action === 'validateMechanicSession';
 
@@ -413,7 +425,7 @@ export async function callFledxApi<T = unknown>(
 
       // Automatically retry safe read/auth-check actions once on cold-start 502/503/timeout (never retry mutations)
       if (!first.json && first.retryable && isSafeRead) {
-        await new Promise((resolve) => setTimeout(resolve, 650));
+        await new Promise((resolve) => setTimeout(resolve, 350));
         first = await executeFledxFetch<T>(endpoint, action, sanitizedPayload, token, authScope);
       }
 
@@ -463,18 +475,7 @@ export async function callFledxApi<T = unknown>(
           action === 'updateSettings' ||
           action === 'adminSavePart' ||
           action === 'adminTogglePartStatus';
-        const targetedActions =
-          action === 'sendChatMessage'
-            ? ['getMyConversation', 'getAllConversations']
-            : action === 'sendAdminMessage'
-            ? ['getAllConversations', 'getMyConversation', 'getRiderDashboard']
-            : action === 'markAdminConversationRead'
-            ? ['getAllConversations']
-            : action === 'markNotificationRead'
-            ? ['getMyNotifications', 'getRiderDashboard']
-            : action === 'markMechanicNotificationRead'
-            ? ['getMechanicNotifications', 'getMechanicDashboard']
-            : undefined;
+        const targetedActions = getTargetedInvalidationActions(action);
         invalidateFledxReadCache(clearsLongRef, targetedActions, !clearsLongRef && !targetedActions);
         if (
           action !== 'markNotificationRead' &&

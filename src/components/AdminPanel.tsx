@@ -1421,33 +1421,70 @@ export default function AdminPanel() {
       return;
     }
     const currentTab = activeTabRef.current;
-    tabLoadedAtRef.current = {};
+    if (forceFresh) {
+      tabLoadedAtRef.current = {};
+    }
     const reqSeq = ++loadSeqRef.current;
     setLoadingDashboard(true);
     setDashboardLoadError('');
 
     await Promise.allSettled([
       loadCoreAdminData(forceFresh, reqSeq, () => setLoadingDashboard(false), forceFresh),
-      loadTabModuleData(currentTab, true, reqSeq, true),
+      loadTabModuleData(currentTab, forceFresh, reqSeq, true),
     ]);
     if (reqSeq !== loadSeqRef.current) return;
     setLoadingDashboard(false);
     await syncGoogleBannerStatus();
   };
 
-  const pollActiveAdminTab = async (evt?: { action?: string }) => {
+  const pollActiveAdminTab = async (evt?: { action?: string; module?: string }) => {
     if (!admin || !getAdminToken()) return;
-    if (evt?.action === 'sendAdminMessage' && activeTabRef.current === 'chat') {
+    const tab = activeTabRef.current;
+    const evtAction = String(evt?.action || '');
+    const evtModule = String(evt?.module || '');
+    if (evtAction === 'sendAdminMessage' && tab === 'chat') {
       return;
     }
+    // Skip duplicate chat polling when triggered by interval (dedicated chat poll handles it)
+    if (!evt && tab === 'chat') {
+      return;
+    }
+    // Skip reloading the active tab when a realtime event clearly belongs to a different module
+    if (evtModule && evtModule !== 'general' && evtModule !== 'system') {
+      const relevantByTab: Partial<Record<AdminTab, string[]>> = {
+        riders: ['Riders', 'Handover', 'Receiving', 'Live_Assigned_Bikes'],
+        rider_accounts: ['Riders', 'Rider_Account_Audit', 'Password_Reset_Requests'],
+        bikes: ['Bikes', 'Handover', 'Receiving', 'Live_Assigned_Bikes', 'Bike_Inspections', 'Maintenance_History', 'Parking_Transfers', 'Bike_Damage'],
+        handovers: ['Handover', 'Receiving', 'Live_Assigned_Bikes', 'Bikes', 'Riders'],
+        inspections: ['Bike_Inspections', 'Maintenance_History', 'Bikes'],
+        penalties: ['Penalty_Records', 'Receiving'],
+        documents: ['Documents', 'Drive_Files'],
+        oil: ['Oil_Change', 'Oil_Baseline_KM', 'Oil_Change_Invoices', 'Mechanics', 'Mechanic_Assignments'],
+        parts_catalogue: ['Oil_Change_Parts', 'Parts_Price_History'],
+        parts_requests: ['Rider_Part_Requests', 'Repair_Requests', 'Other_Part_Requests', 'Oil_Change_Parts', 'Mechanics'],
+        requests: ['Requests'],
+        chat: ['Chat_Messages'],
+        emergency: ['Emergency_Alerts'],
+        team_contacts: ['Team_Contacts'],
+        mechanics: ['Mechanics', 'Mechanic_Jobs', 'Mechanic_Attendance', 'Mechanic_Duty', 'Mechanic_Overtime'],
+        admins: ['Admin_Users'],
+        settings: ['Settings'],
+        downloads: ['Settings'],
+        logs: ['Activity_Logs'],
+      };
+      const allowed = relevantByTab[tab];
+      if (allowed && !allowed.includes(evtModule)) {
+        return;
+      }
+    }
     const reqSeq = loadSeqRef.current;
-    const tab = activeTabRef.current;
+    const isManualOrForce = !evt;
     if (tab === 'dashboard') {
-      await loadCoreAdminData(true, reqSeq, undefined, false);
+      await loadCoreAdminData(isManualOrForce, reqSeq, undefined, false);
     } else if (tab === 'chat') {
       await loadAdminConversations();
     } else {
-      await loadTabModuleData(tab, true, reqSeq);
+      await loadTabModuleData(tab, isManualOrForce || Boolean(evtModule), reqSeq);
     }
   };
 
@@ -1666,9 +1703,26 @@ export default function AdminPanel() {
       const res = await callFledxApi(action, payload, 'admin');
       notify(res.success, res.message);
       if (res.success) {
+        const rejectedId = oilRejectModal.Request_ID;
         setOilRejectModal(null);
         setOilRejectReason('');
-        await loadAllAdminData();
+        setOilRequests((prev) =>
+          prev.map((row) =>
+            String(row.Request_ID || '') === rejectedId
+              ? {
+                  ...row,
+                  Workflow_Status: oilRejectModal.stage === 'STAGE1' ? 'REJECTED' : 'RETURNED_FOR_CORRECTION',
+                  Admin_Status: oilRejectModal.stage === 'STAGE1' ? 'REJECTED' : row.Admin_Status,
+                  Rejection_Reason: oilRejectModal.stage === 'STAGE1' ? reason : row.Rejection_Reason,
+                  Final_Rejection_Reason: oilRejectModal.stage === 'STAGE1' ? row.Final_Rejection_Reason : reason,
+                }
+              : row
+          )
+        );
+        void loadTabModuleData('oil', true, loadSeqRef.current, true);
+        void callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
+          if (d?.success && d.data) setDashboard(d.data);
+        });
       }
     } finally {
       setProcessingApprovalId(null);
@@ -1700,7 +1754,7 @@ export default function AdminPanel() {
     isUsingAppsScriptBackend();
   const adminPolling = useActivePolling(pollActiveAdminTab, Boolean(admin));
   const adminRealtime = useRealtimeSync(pollActiveAdminTab, Boolean(admin));
-  useActivePolling(loadAdminConversations, Boolean(admin) && activeTab === 'chat', isGasAdmin ? 10 : 4);
+  useActivePolling(loadAdminConversations, Boolean(admin) && activeTab === 'chat', isGasAdmin ? 12 : 4);
 
   const loadDropdownCategory = async (cat: typeof ddCategory) => {
     const res = await callFledxApi<Array<Record<string, unknown>>>(
@@ -3448,13 +3502,22 @@ export default function AdminPanel() {
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  setRiders((prev) =>
+                                    prev.map((row) =>
+                                      String(row.RiderID) === String(r.RiderID)
+                                        ? { ...row, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                        : row
+                                    )
+                                  );
                                   setSelectedRiderDetail((prev) =>
                                     prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'REJECTED' }
+                                      ? { ...prev, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
                                       : prev
                                   );
+                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                    if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
                                 }
-                                await loadAllAdminData();
                               } finally {
                                 setProcessingApprovalId(null);
                               }
@@ -3480,13 +3543,22 @@ export default function AdminPanel() {
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  setRiders((prev) =>
+                                    prev.map((row) =>
+                                      String(row.RiderID) === String(r.RiderID)
+                                        ? { ...row, Status: 'SUSPENDED' }
+                                        : row
+                                    )
+                                  );
                                   setSelectedRiderDetail((prev) =>
                                     prev && String(prev.RiderID) === String(r.RiderID)
                                       ? { ...prev, Status: 'SUSPENDED' }
                                       : prev
                                   );
+                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                    if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
                                 }
-                                await loadAllAdminData();
                               } finally {
                                 setProcessingApprovalId(null);
                               }
@@ -3512,13 +3584,22 @@ export default function AdminPanel() {
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  setRiders((prev) =>
+                                    prev.map((row) =>
+                                      String(row.RiderID) === String(r.RiderID)
+                                        ? { ...row, Status: 'APPROVED' }
+                                        : row
+                                    )
+                                  );
                                   setSelectedRiderDetail((prev) =>
                                     prev && String(prev.RiderID) === String(r.RiderID)
                                       ? { ...prev, Status: 'APPROVED' }
                                       : prev
                                   );
+                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                    if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
                                 }
-                                await loadAllAdminData();
                               } finally {
                                 setProcessingApprovalId(null);
                               }
@@ -3654,8 +3735,19 @@ export default function AdminPanel() {
                                 'admin'
                               );
                               notify(res.success, res.message);
-                              if (res.success) setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'REJECTED' });
-                              await loadAllAdminData();
+                              if (res.success) {
+                                setRiders((prev) =>
+                                  prev.map((row) =>
+                                    String(row.RiderID) === String(rid)
+                                      ? { ...row, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                      : row
+                                  )
+                                );
+                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'REJECTED', RejectionReason: 'Incomplete profile' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                });
+                              }
                             } finally {
                               setProcessingApprovalId(null);
                             }
@@ -3679,8 +3771,19 @@ export default function AdminPanel() {
                                 'admin'
                               );
                               notify(res.success, res.message);
-                              if (res.success) setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'SUSPENDED' });
-                              await loadAllAdminData();
+                              if (res.success) {
+                                setRiders((prev) =>
+                                  prev.map((row) =>
+                                    String(row.RiderID) === String(rid)
+                                      ? { ...row, Status: 'SUSPENDED' }
+                                      : row
+                                  )
+                                );
+                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'SUSPENDED' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                });
+                              }
                             } finally {
                               setProcessingApprovalId(null);
                             }
@@ -3704,8 +3807,19 @@ export default function AdminPanel() {
                                 'admin'
                               );
                               notify(res.success, res.message);
-                              if (res.success) setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED' });
-                              await loadAllAdminData();
+                              if (res.success) {
+                                setRiders((prev) =>
+                                  prev.map((row) =>
+                                    String(row.RiderID) === String(rid)
+                                      ? { ...row, Status: 'APPROVED' }
+                                      : row
+                                  )
+                                );
+                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                });
+                              }
                             } finally {
                               setProcessingApprovalId(null);
                             }
@@ -3731,9 +3845,15 @@ export default function AdminPanel() {
                               );
                               notify(res.success, res.message);
                               if (res.success && res.data) {
+                                setRiders((prev) =>
+                                  prev.map((row) =>
+                                    String(row.RiderID) === String(rid)
+                                      ? { ...row, ...res.data, ProfileLocked: nextLock }
+                                      : row
+                                  )
+                                );
                                 setSelectedRiderDetail(res.data);
                               }
-                              await loadAllAdminData();
                             } finally {
                               setProcessingApprovalId(null);
                             }

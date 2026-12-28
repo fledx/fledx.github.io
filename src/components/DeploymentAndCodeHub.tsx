@@ -372,7 +372,7 @@ export default function DeploymentAndCodeHub() {
           </div>
           <div className="space-y-2">
             <p className="font-semibold text-[#102139]">7–9. Testing &amp; PWA Installation</p>
-            <p>7. Local test Admin accounts: <code className="font-mono-num">admin@fledx.ae</code> (<code className="font-mono-num">FledxAdmin@2026</code>), <code className="font-mono-num">ops@fledx.ae</code> (<code className="font-mono-num">FledxOps@2026</code>), <code className="font-mono-num">viewer@fledx.ae</code> (<code className="font-mono-num">FledxViewer@2026</code>).</p>
+            <p>7. Admin accounts (<code className="font-mono-num">admin@fledx.ae</code>, <code className="font-mono-num">ops@fledx.ae</code>, <code className="font-mono-num">viewer@fledx.ae</code>) use the passwords configured in your environment variables (<code className="font-mono-num">FLEDX_ADMIN_PASSWORD</code>) or Admin Settings.</p>
             <p>8. Install each FLEDX app directly from <code className="font-mono-num">/rider/</code>, <code className="font-mono-num">/mechanic/</code> (includes Oil Change), <code className="font-mono-num">/forms/</code>, or <code className="font-mono-num">/admin/</code> via Chrome Install App or Safari Add to Home Screen.</p>
             <p>9. Optional native source bundles remain available above in the ZIP archives for archive/reference.</p>
           </div>

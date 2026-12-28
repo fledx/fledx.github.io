@@ -275,23 +275,59 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }
   }, [mechanic]);
 
-  const loadAllMechanicData = async () => {
+  const loadAllMechanicData = async (
+    scope: 'all' | 'active' | 'duty' | 'attendance' | 'oil' | 'jobs' | 'overtime' | 'notifications' = 'all'
+  ) => {
     if (!mechanic || !mechToken) return;
     const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const skipped = Promise.resolve({ success: false, message: '', data: null });
+    const wantAll = scope === 'all';
+    const wantActive = scope === 'active';
+    const wantJobs = wantAll || scope === 'jobs' || (wantActive && (tab === 'dashboard' || tab === 'jobs'));
+    const wantOil = wantAll || scope === 'oil' || (wantActive && (tab === 'dashboard' || tab === 'oil'));
+    const wantAtt = wantAll || scope === 'attendance' || (wantActive && tab === 'attendance');
+    const wantOt = wantAll || scope === 'overtime' || (wantActive && tab === 'attendance');
+    const wantNtf = wantAll || scope === 'notifications' || (wantActive && tab === 'notifications');
+    const wantParts = wantAll || (wantActive && tab === 'parts');
+    const wantDuty = wantAll || scope === 'duty' || (wantActive && (tab === 'dashboard' || tab === 'attendance'));
+
     const [dashRes, jobsRes, oilRes, attRes, otRes, ntfRes, partsRes, dutyStateRes] = await Promise.all([
       callFledxApi<Record<string, unknown>>('getMechanicDashboard', { MechanicID: currentId }, 'mechanic'),
-      callFledxApi<Array<Record<string, unknown>>>('getMechanicJobs', { MechanicID: currentId }, 'mechanic'),
-      callFledxApi<Array<Record<string, unknown>>>('getMechanicOilRequests', {}, 'mechanic'),
-      callFledxApi<Array<Record<string, unknown>>>('getMechanicAttendance', { MechanicID: currentId }, 'mechanic'),
-      callFledxApi<Array<Record<string, unknown>>>('getMechanicOvertime', { MechanicID: currentId }, 'mechanic'),
-      callFledxApi<Array<Record<string, unknown>>>('getMechanicNotifications', { MechanicID: currentId }, 'mechanic'),
-      callFledxApi<{ parts?: Array<Record<string, unknown>> }>('getPartsCatalogue', {}, 'mechanic'),
-      callFledxApi<{
-        activeDuty?: MechanicDutyRecord | null;
-        history?: MechanicDutyRecord[];
-        summary?: MechanicDutySummaryRow | null;
-        serverTimestampMs?: number;
-      }>('getMechanicDutyState', { MechanicID: currentId }, 'mechanic'),
+      wantJobs
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicJobs', { MechanicID: currentId }, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
+      wantOil
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOilRequests', {}, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
+      wantAtt
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicAttendance', { MechanicID: currentId }, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
+      wantOt
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOvertime', { MechanicID: currentId }, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
+      wantNtf
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicNotifications', { MechanicID: currentId }, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
+      wantParts
+        ? callFledxApi<{ parts?: Array<Record<string, unknown>> }>('getPartsCatalogue', {}, 'mechanic')
+        : (skipped as Promise<{ success: boolean; message: string; data: { parts?: Array<Record<string, unknown>> } | null }>),
+      wantDuty
+        ? callFledxApi<{
+            activeDuty?: MechanicDutyRecord | null;
+            history?: MechanicDutyRecord[];
+            summary?: MechanicDutySummaryRow | null;
+            serverTimestampMs?: number;
+          }>('getMechanicDutyState', { MechanicID: currentId }, 'mechanic')
+        : (skipped as Promise<{
+            success: boolean;
+            message: string;
+            data: {
+              activeDuty?: MechanicDutyRecord | null;
+              history?: MechanicDutyRecord[];
+              summary?: MechanicDutySummaryRow | null;
+              serverTimestampMs?: number;
+            } | null;
+          }>),
     ]);
     if (partsRes.success && Array.isArray(partsRes.data?.parts)) {
       setPartsCatalogue(partsRes.data.parts);
@@ -683,12 +719,12 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
         setDutyHistory(nextHistory);
         writeCachedDutyHistory(currentId, nextHistory);
         showToast(true, t.dutyStartSuccess);
-        await loadAllMechanicData();
+        await loadAllMechanicData('duty');
       } else if (isDutyNetworkErrorMessage(res.message) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         queueOfflineStart();
       } else {
         showToast(false, res.message || 'Unable to start duty.');
-        await loadAllMechanicData();
+        await loadAllMechanicData('duty');
       }
     } catch {
       queueOfflineStart();
@@ -816,7 +852,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.clockInSuccess);
-      loadAllMechanicData();
+      loadAllMechanicData('attendance');
     } else {
       showToast(false, res.message);
     }
@@ -829,7 +865,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.clockOutSuccess);
-      loadAllMechanicData();
+      loadAllMechanicData('attendance');
     } else {
       showToast(false, res.message);
     }
@@ -842,7 +878,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.breakUpdated);
-      loadAllMechanicData();
+      loadAllMechanicData('attendance');
     } else {
       showToast(false, res.message);
     }
@@ -863,14 +899,33 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     if (res.success) {
       showToast(true, t.overtimeSubmitted);
       setShowOvertimeModal(false);
-      loadAllMechanicData();
+      loadAllMechanicData('overtime');
     } else {
       showToast(false, res.message);
     }
   };
 
-  const mechPolling = useActivePolling(loadAllMechanicData, Boolean(mechanic));
-  useRealtimeSync(loadAllMechanicData, Boolean(mechanic));
+  const mechPolling = useActivePolling(() => loadAllMechanicData('active'), Boolean(mechanic));
+  useRealtimeSync((evt) => {
+    const m = String(evt?.module || '');
+    if (!m || m === 'general' || m === 'system') {
+      return loadAllMechanicData('active');
+    }
+    const relevant: Record<string, 'duty' | 'attendance' | 'oil' | 'jobs' | 'overtime' | 'notifications' | 'active'> = {
+      Oil_Change: 'oil',
+      Mechanic_Assignments: 'oil',
+      Mechanic_Jobs: 'jobs',
+      Mechanic_Attendance: 'attendance',
+      Mechanic_Duty: 'duty',
+      Mechanic_Overtime: 'overtime',
+      Notifications: 'notifications',
+      Mechanics: 'active',
+      Oil_Change_Parts: 'active',
+    };
+    const nextScope = relevant[m];
+    if (!nextScope) return;
+    return loadAllMechanicData(nextScope);
+  }, Boolean(mechanic));
 
   const computedSelectedPartsCost = selectedJobParts.reduce((sum, item) => {
     const part = partsCatalogue.find((p) => String(p.Part_ID) === item.Part_ID);

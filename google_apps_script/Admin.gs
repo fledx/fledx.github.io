@@ -2077,14 +2077,18 @@ function handleTestConnection_(payload) {
     writeOk = Boolean(readBack && (rbVal === now || rbVal === "'" + now));
   }
 
-  var rootFolderId = getProp_(PROP_KEYS.ROOT_FOLDER_ID) || String(payload.rootFolderId || '').trim();
+  var rootFolderId =
+    getProp_(PROP_KEYS.ROOT_FOLDER_ID) ||
+    getProp_('CENTRAL_DRIVE_FOLDER_ID') ||
+    String(payload.rootFolderId || '').trim();
   var driveOk = false;
   if (rootFolderId) {
     try {
       var rf = DriveApp.getFolderById(rootFolderId);
       driveOk = !rf.isTrashed();
-      if (driveOk && !getProp_(PROP_KEYS.ROOT_FOLDER_ID)) {
-        setProp_(PROP_KEYS.ROOT_FOLDER_ID, rootFolderId);
+      if (driveOk) {
+        if (!getProp_(PROP_KEYS.ROOT_FOLDER_ID)) setProp_(PROP_KEYS.ROOT_FOLDER_ID, rootFolderId);
+        if (!getProp_('CENTRAL_DRIVE_FOLDER_ID')) setProp_('CENTRAL_DRIVE_FOLDER_ID', rootFolderId);
       }
     } catch (e) {
       driveOk = false;
@@ -2621,3 +2625,205 @@ function handleBulkImportData_(payload) {
     });
   });
 }
+
+function handleAdminGetRiderAccounts_(payload) {
+  requireAdminSession_(payload);
+  var q = String((payload && payload.search) || '').trim().toLowerCase();
+  var statusFilter = String((payload && payload.status) || 'ALL').trim();
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var live = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var sessions = getAllRows_(FLEDX_SHEETS.RIDER_SESSIONS);
+
+  var liveMap = {};
+  for (var i = 0; i < live.length; i++) {
+    if (String(live[i].AssignmentStatus || '').toUpperCase() === 'ACTIVE') {
+      liveMap[String(live[i].RiderID || '').trim().toUpperCase()] = live[i];
+    }
+  }
+
+  var accounts = [];
+  for (var r = 0; r < riders.length; r++) {
+    var row = riders[r];
+    var rid = String(row.RiderID || '').trim().toUpperCase();
+    var assign = liveMap[rid];
+    var acctStatus = String(row.Account_Status || '').trim();
+    if (!acctStatus) {
+      var st = String(row.Status || '').toUpperCase();
+      acctStatus = st === 'SUSPENDED' ? 'Suspended' : (st === 'REMOVED' ? 'Removed' : (st === 'REJECTED' ? 'Inactive' : 'Active'));
+    }
+    var activeCount = 0;
+    for (var s = 0; s < sessions.length; s++) {
+      if (String(sessions[s].Rider_ID || '').trim().toUpperCase() === rid && String(sessions[s].Status || '').toUpperCase() === 'ACTIVE') {
+        activeCount++;
+      }
+    }
+    var item = {
+      RiderID: row.RiderID,
+      FullName: row.FullName || '',
+      Mobile: row.Mobile || '',
+      Email: row.Email || '',
+      Project: row.Project || '',
+      Status: row.Status || '',
+      Account_Status: acctStatus,
+      BikeNumber: assign ? (assign.RegistrationNumber || '') : '',
+      BikeID: assign ? (assign.BikeID || '') : '',
+      Force_Password_Reset: String(row.Force_Password_Reset || 'FALSE').toUpperCase() === 'TRUE',
+      LastLogin: row.LastLogin || '',
+      Password_Updated_At: row.Password_Updated_At || '',
+      Active_Session_Count: activeCount,
+      Suspension_Reason: row.Account_Status_Reason || row.RejectionReason || ''
+    };
+    if (statusFilter !== 'ALL' && item.Account_Status !== statusFilter) continue;
+    if (q) {
+      var hay = [item.RiderID, item.FullName, item.Mobile, item.BikeNumber].join(' ').toLowerCase();
+      if (hay.indexOf(q) === -1) continue;
+    }
+    accounts.push(item);
+  }
+
+  return jsonOk_('Rider accounts loaded.', {
+    accounts: accounts,
+    resetRequests: getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS).slice(-100).reverse(),
+    auditLogs: getAllRows_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT).slice(-150).reverse()
+  });
+}
+
+function handleAdminSetRiderAccountStatus_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var nextStatus = String((payload && payload.Account_Status) || '').trim();
+    var reason = String((payload && payload.Reason) || '').trim();
+    if (['Active', 'Inactive', 'Suspended', 'Removed'].indexOf(nextStatus) === -1) {
+      return jsonErr_('Account_Status must be Active, Inactive, Suspended, or Removed.');
+    }
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+
+    var now = nowDubai_();
+    var mappedStatus = nextStatus === 'Suspended' ? 'SUSPENDED' : (nextStatus === 'Active' ? 'APPROVED' : rider.Status);
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      Account_Status: nextStatus,
+      Account_Status_Reason: reason,
+      Status: mappedStatus,
+      UpdatedAt: now
+    });
+    if (nextStatus !== 'Active') {
+      purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Account status changed to ' + nextStatus);
+    }
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'ACCOUNT_STATUS_' + nextStatus.toUpperCase(),
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: reason || ('Changed status to ' + nextStatus),
+      Created_At: now
+    });
+    bumpSyncVersionSafe_('riders', 'adminSetRiderAccountStatus');
+    return jsonOk_('Rider account status updated to ' + nextStatus + '.', { RiderID: riderId, Account_Status: nextStatus });
+  });
+}
+
+function handleAdminLogoutRiderAllDevices_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+    purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Admin forced logout from all devices');
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'LOGOUT_ALL_DEVICES',
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: 'Forced logout from all devices',
+      Created_At: nowDubai_()
+    });
+    return jsonOk_('Logged out ' + riderId + ' from all devices.', { RiderID: riderId });
+  });
+}
+
+function handleAdminForceRiderPasswordReset_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { Force_Password_Reset: 'TRUE', UpdatedAt: now });
+    purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Admin forced password reset');
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'FORCE_PASSWORD_RESET',
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: 'Admin forced password/PIN reset on next login',
+      Created_At: now
+    });
+    bumpSyncVersionSafe_('riders', 'adminForceRiderPasswordReset');
+    return jsonOk_('Password reset forced for ' + riderId + '.', { RiderID: riderId });
+  });
+}
+
+function handleAdminApprovePasswordResetRequest_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var resetId = String((payload && payload.Reset_ID) || '').trim();
+    var decision = String((payload && payload.Decision) || 'APPROVE').toUpperCase();
+    var reqRow = findRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, 'Reset_ID', resetId);
+    if (!reqRow) return jsonErr_('Password reset request not found.');
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+      Status: decision === 'REJECT' ? 'REJECTED' : 'APPROVED',
+      Processed_By: String(ctx.admin.AdminEmail),
+      Processed_At: now,
+      Remarks: String((payload && payload.Remarks) || '')
+    });
+    if (decision !== 'REJECT' && payload.NewPIN) {
+      var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(reqRow.Rider_ID || '').trim());
+      if (rider) {
+        updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+          PINHash: hashSecret_(String(payload.NewPIN).trim()),
+          Force_Password_Reset: 'TRUE',
+          Password_Updated_At: now,
+          UpdatedAt: now
+        });
+        purgeSubjectSessions_(String(rider.RiderID), String(ctx.admin.AdminEmail), 'Password reset approved');
+      }
+    }
+    bumpSyncVersionSafe_('riders', 'adminApprovePasswordResetRequest');
+    return jsonOk_('Password reset request ' + (decision === 'REJECT' ? 'rejected.' : 'approved.'), { Reset_ID: resetId });
+  });
+}
+
+function handleLogBulkExport_(payload) {
+  var ctx = requireAdminSession_(payload);
+  var entry = {
+    ExportID: generateId_('EXP'),
+    ModuleName: String((payload && payload.moduleName) || 'Report'),
+    Format: String((payload && payload.format) || 'XLSX').toUpperCase(),
+    RowCount: Number((payload && payload.rowCount) || 0),
+    ExportedBy: String(ctx.admin.AdminEmail),
+    FiltersSummary: String((payload && payload.filtersSummary) || ''),
+    CreatedAt: nowDubai_()
+  };
+  appendRowObj_(FLEDX_SHEETS.BULK_EXPORT_HISTORY, entry);
+  return jsonOk_('Export logged.', entry);
+}
+
+function handleRegisterDeviceToken_(payload) {
+  var deviceToken = String((payload && payload.DeviceToken) || '').trim();
+  if (!deviceToken || deviceToken.length < 16) {
+    return jsonErr_('Valid push device token is required.');
+  }
+  return jsonOk_('Push alerts use automatic in-app polling on Apps Script mode.', { registered: true, mode: 'GAS_IN_APP_POLLING' });
+}
+
+function handleUpdateAppDownload_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var appId = String((payload && payload.AppID) || '').trim().toLowerCase();
+  if (!appId) return jsonErr_('AppID is required.');
+  logActivity_('ADMIN', ctx.admin.AdminEmail, 'UPDATE_APP_DOWNLOAD', 'Updated app download config for ' + appId);
+  return jsonOk_('App download configuration noted for ' + appId + '.', { AppID: appId, UpdatedAt: nowDubai_() });
+}
+

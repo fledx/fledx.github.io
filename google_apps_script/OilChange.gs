@@ -647,3 +647,93 @@ function handleMechanicCompleteOilService_(payload) {
     return jsonOk_('Service completion and itemized invoice (' + grandTotalAed + ' AED) sent for Final Admin Verification.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
   });
 }
+
+function handleAttachOilChangeFiles_(payload) {
+  return withLock_(function () {
+    var token = String((payload && payload.token) || '').trim();
+    var sess = getSession_(token);
+    if (!sess) {
+      return jsonErr_('UNAUTHORIZED: Session invalid or expired.');
+    }
+    var reqId = String(payload.Request_ID || payload.RequestID || '').trim();
+    if (!reqId) return jsonErr_('Request_ID is required.');
+    var oilRow = findOilRowById_(reqId);
+    if (!oilRow) return jsonErr_('Oil change request not found.');
+
+    var uploadedBy = String(sess.subjectId || 'SYSTEM');
+    if (sess.type === 'ADMIN') {
+      var aCtx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+      uploadedBy = String(aCtx.admin.AdminEmail || sess.subjectId);
+    } else if (sess.type === 'RIDER') {
+      var rCtx = requireRiderSession_(payload);
+      if (String(oilRow.Rider_ID || oilRow.RiderID || '').trim().toUpperCase() !== String(rCtx.rider.RiderID || '').trim().toUpperCase()) {
+        return jsonErr_('FORBIDDEN: You can only attach files to your own oil change request.');
+      }
+      uploadedBy = String(rCtx.rider.RiderID);
+    } else if (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC') {
+      var mCtx = requireOilJobMechanicSession_(payload);
+      if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== String(mCtx.mechanic.MechanicID || '').trim().toUpperCase()) {
+        return jsonErr_('FORBIDDEN: Only the assigned mechanic can attach files to this oil change job.');
+      }
+      uploadedBy = String(mCtx.mechanic.MechanicID);
+    } else {
+      return jsonErr_('FORBIDDEN: Unauthorized role for oil change attachment upload.');
+    }
+
+    var rawFiles = Array.isArray(payload.Files) ? payload.Files : (Array.isArray(payload.AttachedFiles) ? payload.AttachedFiles : []);
+    if (!rawFiles.length) return jsonErr_('Please attach at least one photo, PDF, or receipt.');
+
+    var existingIds = String(oilRow.Attached_Drive_File_IDs || oilRow.AttachedFileIDs || '')
+      .split(',').map(function (s) { return s.trim(); }).filter(function (s) { return !!s; });
+    var uploadedFiles = [];
+    var now = nowDubai_();
+
+    for (var i = 0; i < rawFiles.length; i++) {
+      var item = rawFiles[i] || {};
+      var b64 = String(item.base64 || item.Base64Data || '');
+      if (!b64) continue;
+      if (b64.indexOf(',') !== -1) b64 = b64.split(',')[1];
+      var fileName = String(item.fileName || item.FileName || ('attachment_' + (i + 1) + '.jpg'));
+      var mimeType = String(item.mimeType || item.MimeType || 'image/jpeg');
+      var fileId = savePrivateDriveFile_(
+        PROP_KEYS.OIL_CHANGE_INVOICES_FOLDER_ID || PROP_KEYS.INVOICES_FOLDER_ID,
+        String(oilRow.Bike_ID || oilRow.BikeID || 'BIKE'),
+        reqId + '_' + fileName,
+        mimeType,
+        b64
+      );
+      if (existingIds.indexOf(fileId) === -1) existingIds.push(fileId);
+      uploadedFiles.push({
+        fileId: fileId,
+        fileName: fileName,
+        mimeType: mimeType,
+        uploadedBy: uploadedBy,
+        uploadedAt: now
+      });
+    }
+    if (!uploadedFiles.length) return jsonErr_('No valid file payloads provided.');
+
+    var updates = {
+      Attached_Drive_File_IDs: existingIds.join(','),
+      Updated_At: now
+    };
+    if (!String(oilRow.Invoice_Drive_File_ID || oilRow.InvoiceDriveFileID || '').trim() && uploadedFiles[0]) {
+      updates.Invoice_Drive_File_ID = uploadedFiles[0].fileId;
+    }
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, updates);
+    logActivity_(sess.type, uploadedBy, 'ATTACH_OIL_FILES', 'Attached ' + uploadedFiles.length + ' file(s) to ' + reqId + '.');
+    bumpSyncVersionSafe_('oil', 'attachOilChangeFiles');
+
+    var fresh = findOilRowById_(reqId);
+    var rec = (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC')
+      ? sanitizeOilChangeForMechanic_(enrichOilChangeRow_(fresh))
+      : enrichOilChangeRow_(fresh);
+    return jsonOk_('Attached ' + uploadedFiles.length + ' file(s) and saved to private Google Drive.', {
+      Request_ID: reqId,
+      uploadedFiles: uploadedFiles,
+      driveSyncWarnings: [],
+      record: rec
+    });
+  });
+}
+

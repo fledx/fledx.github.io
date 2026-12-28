@@ -82,7 +82,10 @@ function handleGetSyncVersion_() {
 function ensureCentralFledxDriveFolders_() {
   return withLock_(function () {
     var props = PropertiesService.getScriptProperties();
-    var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+    var rootId =
+      props.getProperty('CENTRAL_DRIVE_FOLDER_ID') ||
+      props.getProperty(PROP_KEYS.ROOT_FOLDER_ID) ||
+      '';
     var rootFolder = null;
     if (rootId) {
       try {
@@ -94,9 +97,16 @@ function ensureCentralFledxDriveFolders_() {
     }
     if (!rootFolder) {
       var found = DriveApp.getFoldersByName(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
-      rootFolder = found.hasNext() ? found.next() : DriveApp.createFolder(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
-      props.setProperty('CENTRAL_DRIVE_FOLDER_ID', rootFolder.getId());
+      rootFolder = found.hasNext() ? found.next() : null;
+      if (!rootFolder) {
+        var foundLegacy = DriveApp.getFoldersByName('FLEDX');
+        rootFolder = foundLegacy.hasNext() ? foundLegacy.next() : DriveApp.createFolder(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
+      }
     }
+    var verifiedRootId = rootFolder.getId();
+    props.setProperty('CENTRAL_DRIVE_FOLDER_ID', verifiedRootId);
+    props.setProperty(PROP_KEYS.ROOT_FOLDER_ID, verifiedRootId);
+    try { rootFolder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE); } catch (e) {}
 
     var map = {};
     for (var i = 0; i < FLEDX_CENTRAL_DRIVE_SUBFOLDERS.length; i++) {
@@ -108,7 +118,7 @@ function ensureCentralFledxDriveFolders_() {
     props.setProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON', JSON.stringify(map));
 
     return {
-      rootFolderId: rootFolder.getId(),
+      rootFolderId: verifiedRootId,
       rootFolderUrl: rootFolder.getUrl(),
       subfolders: map
     };

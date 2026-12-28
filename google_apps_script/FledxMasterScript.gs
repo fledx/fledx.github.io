@@ -1,11 +1,4 @@
-/**
- * FLEDX DELIVERY SERVICE — Master Apps Script Backend
- */
-
-/****************************************
- * MODULE: Config.gs
- ****************************************/
-
+// === Config.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Google Apps Script Configuration & Schema Constants
  * Consistent column headers across all 29 Google Sheets tabs.
@@ -424,24 +417,37 @@ var ALLOWED_MIME_TYPES = [
 
 var DEFAULT_CENTRAL_SPREADSHEET_ID = '1VqPmA_P8tn2XsDZEegXUuKRbo4wGNStilxuPuduVIaQ';
 
+var _REQ_SS_CACHE = null;
+var _REQ_PROPS_OBJ = null;
+
+function getScriptPropsObj_() {
+  if (!_REQ_PROPS_OBJ) {
+    _REQ_PROPS_OBJ = PropertiesService.getScriptProperties();
+  }
+  return _REQ_PROPS_OBJ;
+}
+
 function getProp_(key) {
-  return PropertiesService.getScriptProperties().getProperty(key);
+  return getScriptPropsObj_().getProperty(key);
 }
 
 function setProp_(key, val) {
-  PropertiesService.getScriptProperties().setProperty(key, val);
+  getScriptPropsObj_().setProperty(key, val);
 }
 
 function getSpreadsheet_() {
-  var id = getProp_(PROP_KEYS.SPREADSHEET_ID) || DEFAULT_CENTRAL_SPREADSHEET_ID;
+  if (_REQ_SS_CACHE) return _REQ_SS_CACHE;
+  var props = getScriptPropsObj_();
+  var storedId = props.getProperty(PROP_KEYS.SPREADSHEET_ID);
+  var id = storedId || DEFAULT_CENTRAL_SPREADSHEET_ID;
   if (!id || id === '1MvA0FjqNdNYCQQnduEBrrdiIxMdIhm-Ohk-dBhoBgy4') {
     id = DEFAULT_CENTRAL_SPREADSHEET_ID;
-    setProp_(PROP_KEYS.SPREADSHEET_ID, id);
+    props.setProperty(PROP_KEYS.SPREADSHEET_ID, id);
+  } else if (!storedId) {
+    props.setProperty(PROP_KEYS.SPREADSHEET_ID, id);
   }
-  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
-    setProp_(PROP_KEYS.SPREADSHEET_ID, id);
-  }
-  return SpreadsheetApp.openById(id);
+  _REQ_SS_CACHE = SpreadsheetApp.openById(id);
+  return _REQ_SS_CACHE;
 }
 
 function jsonOk_(message, data) {
@@ -464,10 +470,8 @@ function jsonErr_(message, data) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-/****************************************
- * MODULE: Utils.gs
- ****************************************/
 
+// === Utils.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Security, Hashing, Sessions, LockService & Sheet Utilities
  */
@@ -644,20 +648,35 @@ function getSession_(token) {
   if (!token) return null;
   var tokStr = String(token || '').trim();
   if (!tokStr) return null;
-  var props = PropertiesService.getScriptProperties();
+  var props = getScriptPropsObj_ ? getScriptPropsObj_() : PropertiesService.getScriptProperties();
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
   var raw = props.getProperty('SESS_' + tokStr);
   if (raw) {
     try {
       var parsed = JSON.parse(raw);
       if (Date.now() > Number(parsed.expiresAt || 0)) {
         props.deleteProperty('SESS_' + tokStr);
+        if (cache && parsed.sessionId) {
+          try { cache.remove('SESS_OK_' + parsed.sessionId); } catch (e) {}
+        }
         return null;
       }
       if (String(parsed.type || '').toUpperCase() === 'ADMIN' && parsed.sessionId) {
-        var sheetSess = findRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, 'Session_ID', parsed.sessionId);
-        if (sheetSess && String(sheetSess.Status || '').toUpperCase() !== 'ACTIVE') {
+        var sessCacheKey = 'SESS_OK_' + parsed.sessionId;
+        var cachedStatus = cache ? cache.get(sessCacheKey) : null;
+        if (cachedStatus === 'REVOKED') {
           props.deleteProperty('SESS_' + tokStr);
           return null;
+        }
+        if (cachedStatus !== 'ACTIVE') {
+          var sheetSess = findRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, 'Session_ID', parsed.sessionId);
+          if (sheetSess && String(sheetSess.Status || '').toUpperCase() !== 'ACTIVE') {
+            props.deleteProperty('SESS_' + tokStr);
+            if (cache) { try { cache.put(sessCacheKey, 'REVOKED', 60); } catch (e) {} }
+            return null;
+          }
+          if (cache) { try { cache.put(sessCacheKey, 'ACTIVE', 45); } catch (e) {} }
         }
       }
       return parsed;
@@ -733,13 +752,18 @@ function refreshAdminSession_(token, deviceInfo) {
 function revokeSession_(token, actor, reason) {
   if (!token) return;
   var tokStr = String(token || '').trim();
-  PropertiesService.getScriptProperties().deleteProperty('SESS_' + tokStr);
+  var props = getScriptPropsObj_ ? getScriptPropsObj_() : PropertiesService.getScriptProperties();
+  props.deleteProperty('SESS_' + tokStr);
   try {
+    var cache = CacheService.getScriptCache();
     var tokenHash = hashSessionToken_(tokStr);
     var rows = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS);
     var nowStr = nowDubai_();
     for (var i = 0; i < rows.length; i++) {
       if (String(rows[i].Token_Hash || '') === tokenHash && String(rows[i].Status || '').toUpperCase() === 'ACTIVE') {
+        if (rows[i].Session_ID) {
+          try { cache.put('SESS_OK_' + rows[i].Session_ID, 'REVOKED', 120); } catch (ce) {}
+        }
         updateRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, rows[i]._rowIndex, {
           Status: 'REVOKED',
           Revoked_At: nowStr,
@@ -770,10 +794,14 @@ function purgeSubjectSessions_(subjectId, actor, reason) {
     }
   }
   try {
+    var cache = CacheService.getScriptCache();
     var rows = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS);
     var nowStr = nowDubai_();
     for (var j = 0; j < rows.length; j++) {
       if (String(rows[j].Admin_ID || '').trim().toUpperCase() === target && String(rows[j].Status || '').toUpperCase() === 'ACTIVE') {
+        if (rows[j].Session_ID) {
+          try { cache.put('SESS_OK_' + rows[j].Session_ID, 'REVOKED', 120); } catch (ce) {}
+        }
         updateRowObj_(FLEDX_SHEETS.ADMIN_SESSIONS, rows[j]._rowIndex, {
           Status: 'REVOKED',
           Revoked_At: nowStr,
@@ -910,9 +938,37 @@ function cloneRowListFast_(rows) {
   return out;
 }
 
+var _GAS_REF_CACHE_SHEETS = {
+  Admin_Users: 60,
+  Settings: 120,
+  Projects: 300,
+  Bike_Brands: 300,
+  Bike_Owners: 300,
+  Work_Locations: 300,
+  Oil_Change_Parts: 180
+};
+
+function getSheetCacheKey_(sheetName) {
+  return 'FLEDX_SHEET_ROWS_V1_' + String(sheetName || '');
+}
+
 function invalidateReqSheetCache_(sheetName) {
   if (sheetName) {
     delete _REQ_SHEET_ROWS_CACHE[sheetName];
+    if (_GAS_REF_CACHE_SHEETS[sheetName]) {
+      try { CacheService.getScriptCache().remove(getSheetCacheKey_(sheetName)); } catch (e) {}
+    }
+    if (sheetName === FLEDX_SHEETS.SETTINGS) {
+      try { CacheService.getScriptCache().remove('FLEDX_SETTINGS_MAP_V1'); } catch (e) {}
+    }
+    if (
+      sheetName === FLEDX_SHEETS.PROJECTS ||
+      sheetName === FLEDX_SHEETS.BIKE_BRANDS ||
+      sheetName === FLEDX_SHEETS.BIKE_OWNERS ||
+      sheetName === FLEDX_SHEETS.WORK_LOCATIONS
+    ) {
+      try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
+    }
   } else {
     _REQ_SHEET_ROWS_CACHE = {};
   }
@@ -932,10 +988,28 @@ function getAllRows_(sheetName) {
   if (_REQ_SHEET_ROWS_CACHE[sheetName]) {
     return cloneRowListFast_(_REQ_SHEET_ROWS_CACHE[sheetName]);
   }
+  var refTtl = _GAS_REF_CACHE_SHEETS[sheetName] || 0;
+  var scriptCache = null;
+  if (refTtl > 0) {
+    try {
+      scriptCache = CacheService.getScriptCache();
+      var cachedJson = scriptCache.get(getSheetCacheKey_(sheetName));
+      if (cachedJson) {
+        var parsedRows = JSON.parse(cachedJson);
+        if (Array.isArray(parsedRows)) {
+          _REQ_SHEET_ROWS_CACHE[sheetName] = parsedRows;
+          return cloneRowListFast_(parsedRows);
+        }
+      }
+    } catch (e) {}
+  }
   var ss = getSpreadsheet_();
   var sheet = _REQ_ENSURED_SHEETS[sheetName] || ss.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) {
     _REQ_SHEET_ROWS_CACHE[sheetName] = [];
+    if (refTtl > 0 && scriptCache) {
+      try { scriptCache.put(getSheetCacheKey_(sheetName), '[]', refTtl); } catch (e) {}
+    }
     return [];
   }
   var values = sheet.getDataRange().getValues();
@@ -956,6 +1030,14 @@ function getAllRows_(sheetName) {
     result.push(obj);
   }
   _REQ_SHEET_ROWS_CACHE[sheetName] = result;
+  if (refTtl > 0 && scriptCache) {
+    try {
+      var serialized = JSON.stringify(result);
+      if (serialized.length < 90000) {
+        scriptCache.put(getSheetCacheKey_(sheetName), serialized, refTtl);
+      }
+    } catch (e) {}
+  }
   return cloneRowListFast_(result);
 }
 
@@ -1063,10 +1145,21 @@ function updateRowObj_(sheetName, rowIndex, updates) {
 }
 
 function getSettingsMap_() {
+  var cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get('FLEDX_SETTINGS_MAP_V1');
+    if (cached) {
+      return JSON.parse(cached);
+    }
+  } catch (e) {}
   var rows = getAllRows_(FLEDX_SHEETS.SETTINGS);
   var map = {};
   for (var i = 0; i < rows.length; i++) {
     map[rows[i].SettingKey] = rows[i].SettingValue;
+  }
+  if (cache) {
+    try { cache.put('FLEDX_SETTINGS_MAP_V1', JSON.stringify(map), 120); } catch (e) {}
   }
   return map;
 }
@@ -1439,969 +1532,10 @@ function handleGetDriveFile_(payload) {
   }
 }
 
-/****************************************
- * MODULE: SyncAudit.gs
- ****************************************/
 
-/**
- * FLEDX DELIVERY SERVICE — Google Apps Script Sync Audit & Conflict Logging
- */
 
-function appendSyncAuditGas_(entityType, recordId, action, sourceSystem, actor, status, details) {
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_AUDIT);
-    appendRowObj_(FLEDX_SHEETS.SYNC_AUDIT, {
-      Audit_ID: generateId_('SAUD'),
-      Entity_Type: String(entityType || ''),
-      Record_ID: String(recordId || ''),
-      Action: String(action || ''),
-      Source_System: String(sourceSystem || 'APPS_SCRIPT'),
-      Actor: String(actor || 'SYSTEM'),
-      Status: String(status || 'OK'),
-      Details: String(details || ''),
-      Timestamp: nowDubai_()
-    });
-  } catch (e) {}
-}
 
-function appendSyncConflictGas_(entityType, sheetTab, recordId, fieldNames, cloudUpdatedAt, sheetUpdatedAt) {
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_CONFLICTS);
-    appendRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, {
-      Conflict_ID: generateId_('CONF'),
-      Entity_Type: String(entityType || ''),
-      Sheet_Tab: String(sheetTab || entityType || ''),
-      Record_ID: String(recordId || ''),
-      Field_Names: Array.isArray(fieldNames) ? fieldNames.join(', ') : String(fieldNames || ''),
-      Cloud_Updated_At: String(cloudUpdatedAt || ''),
-      Sheet_Updated_At: String(sheetUpdatedAt || ''),
-      Status: 'PENDING',
-      Resolution: '',
-      Resolved_By: '',
-      Resolved_At: '',
-      Created_At: nowDubai_()
-    });
-  } catch (e) {}
-}
-
-/****************************************
- * MODULE: SyncQueue.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Google Apps Script Idempotent Sync Queue Helpers
- */
-
-function getProcessedIdempotencySet_() {
-  var props = PropertiesService.getScriptProperties();
-  var raw = props.getProperty(PROP_KEYS.PROCESSED_KEYS_CACHE);
-  var list = [];
-  if (raw) {
-    try {
-      var parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) list = parsed;
-    } catch (e) {}
-  }
-  var set = {};
-  for (var i = 0; i < list.length; i++) {
-    if (list[i]) set[String(list[i])] = true;
-  }
-  return { set: set, list: list };
-}
-
-function recordProcessedIdempotencyKey_(key) {
-  var k = String(key || '').trim();
-  if (!k) return;
-  var state = getProcessedIdempotencySet_();
-  if (state.set[k]) return;
-  state.list.push(k);
-  if (state.list.length > 500) {
-    state.list = state.list.slice(state.list.length - 500);
-  }
-  try {
-    PropertiesService.getScriptProperties().setProperty(PROP_KEYS.PROCESSED_KEYS_CACHE, JSON.stringify(state.list));
-  } catch (e) {}
-}
-
-function enqueueSheetSyncEvent_(entityType, sheetTab, recordId, operation, version, actor, idempotencyKey, status, details) {
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_QUEUE);
-    var nowStr = nowDubai_();
-    var evId = generateId_('SEQ');
-    var iKey = String(idempotencyKey || (sheetTab + ':' + recordId + ':' + operation + ':v' + (version || 1)));
-    appendRowObj_(FLEDX_SHEETS.SYNC_QUEUE, {
-      Event_ID: evId,
-      Entity_Type: String(entityType || sheetTab),
-      Sheet_Tab: String(sheetTab || entityType),
-      Record_ID: String(recordId || ''),
-      Operation: String(operation || 'UPDATE'),
-      Version: Number(version || 1),
-      Idempotency_Key: iKey,
-      Source_System: 'GOOGLE_SHEET',
-      Created_By: String(actor || 'GOOGLE_SHEET_USER'),
-      Created_At: nowStr,
-      Updated_At: nowStr,
-      Status: String(status || 'PENDING'),
-      Retry_Count: 0,
-      Next_Retry_At: '',
-      Last_Error: details ? String(details) : '',
-      Synced_At: status === 'SYNCED' ? nowStr : ''
-    });
-    return evId;
-  } catch (e) {
-    return '';
-  }
-}
-
-/****************************************
- * MODULE: SyncDeletion.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Google Apps Script Deletion Policy & Tombstone Tracking
- */
-
-function checkProtectedFinancialDeletionGas_(sheetTab, rowObj) {
-  if (!rowObj) return { allowed: true };
-  var tab = String(sheetTab || '').trim();
-
-  if (tab === FLEDX_SHEETS.RIDERS) {
-    var rId = String(rowObj.RiderID || '').trim().toUpperCase();
-    var active = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return String(a.AssignmentStatus || '').toUpperCase() === 'ACTIVE' && String(a.RiderID || '').trim().toUpperCase() === rId;
-    });
-    if (active.length > 0) {
-      return { allowed: false, reason: 'Rider ' + rId + ' has an active bike assignment. Complete Receiving first.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.BIKES) {
-    var bId = String(rowObj.BikeID || '').trim().toUpperCase();
-    var activeB = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return String(a.AssignmentStatus || '').toUpperCase() === 'ACTIVE' && String(a.BikeID || '').trim().toUpperCase() === bId;
-    });
-    if (activeB.length > 0 || String(rowObj.BikeStatus || '').toUpperCase() === 'ASSIGNED') {
-      return { allowed: false, reason: 'Bike ' + bId + ' is currently assigned to a rider. Complete Receiving first.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.FINE_PAYMENTS) {
-    var pv = String(rowObj.Verification_Status || '').trim().toUpperCase();
-    if (pv === 'APPROVED' || pv === 'VERIFIED') {
-      return { allowed: false, reason: 'Verified financial payment proof is protected from deletion.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.FINE_INVOICES) {
-    var fp = String(rowObj.FLEDX_Payment_Status || '').trim().toUpperCase();
-    if (fp === 'PAID' || fp === 'VERIFIED') {
-      return { allowed: false, reason: 'Verified paid fine invoice is protected from deletion.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.FINE_RECORDS) {
-    var fPay = String(rowObj.FLEDX_Payment_Status || '').trim().toUpperCase();
-    var fVer = String(rowObj.Payment_Verification_Status || '').trim().toUpperCase();
-    if (fPay === 'PAID' || fVer === 'APPROVED') {
-      return { allowed: false, reason: 'Paid or verified fine record is protected from deletion.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.OIL_CHANGE_INVOICES) {
-    var invSt = String(rowObj.Invoice_Status || '').trim().toUpperCase();
-    if (invSt === 'APPROVED' || invSt === 'VERIFIED') {
-      return { allowed: false, reason: 'Approved oil change invoice is protected from deletion.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.PENALTY_RECORDS) {
-    var penPay = String(rowObj.PaymentStatus || '').trim().toUpperCase();
-    if (penPay === 'PAID' || penPay === 'PARTIALLY_PAID') {
-      return { allowed: false, reason: 'Penalty with recorded payment is protected from deletion.' };
-    }
-  }
-
-  if (tab === FLEDX_SHEETS.ADMIN_USERS) {
-    var role = String(rowObj.Role || '').trim().toUpperCase();
-    var targetId = String(rowObj.AdminID || '').trim().toUpperCase();
-    if (role === 'SUPER_ADMIN') {
-      var remainingSuperAdmins = getAllRows_(FLEDX_SHEETS.ADMIN_USERS).filter(function (a) {
-        return String(a.Role || '').trim().toUpperCase() === 'SUPER_ADMIN' &&
-          String(a.IsActive || 'TRUE').trim().toUpperCase() === 'TRUE' &&
-          String(a.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
-          String(a.AdminID || '').trim().toUpperCase() !== targetId;
-      });
-      if (remainingSuperAdmins.length === 0) {
-        return { allowed: false, reason: 'Cannot delete the last active SUPER_ADMIN account.' };
-      }
-    }
-  }
-
-  return { allowed: true };
-}
-
-function getActiveTombstoneMapGas_() {
-  var byKey = {};
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
-    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
-    for (var i = 0; i < rows.length; i++) {
-      var r = rows[i];
-      if (String(r.Restored_At || '').trim() !== '') continue;
-      var tab = String(r.Sheet_Tab || r.Module_Name || '').trim();
-      var recId = String(r.Record_ID || '').trim().toUpperCase();
-      if (!tab || !recId) continue;
-      var key = tab + '::' + recId;
-      var existing = byKey[key];
-      if (!existing || String(r.Deleted_At || '') >= String(existing.Deleted_At || '')) {
-        byKey[key] = r;
-      }
-    }
-  } catch (e) {}
-  return byKey;
-}
-
-function isRecordTombstonedGas_(sheetTab, recordId, tombstoneMap, modeFilter) {
-  var tab = String(sheetTab || '').trim();
-  var recId = String(recordId || '').trim().toUpperCase();
-  if (!tab || !recId) return null;
-  var map = tombstoneMap || getActiveTombstoneMapGas_();
-  var entry = map[tab + '::' + recId] || null;
-  if (!entry) return null;
-  if (modeFilter && String(entry.Deletion_Mode || '').trim().toUpperCase() !== String(modeFilter).toUpperCase()) {
-    return null;
-  }
-  return entry;
-}
-
-function recordSheetDeletionTombstoneGas_(sheetTab, recordId, deletedBy, deletionMode, reason, sourceSystem) {
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
-    var tab = String(sheetTab || '').trim();
-    var recId = String(recordId || '').trim();
-    if (!tab || !recId) return null;
-    var upperId = recId.toUpperCase();
-    var nowStr = nowDubai_();
-    var mode = String(deletionMode || 'SOFT_DELETE').trim().toUpperCase();
-    var src = String(sourceSystem || 'APPS_SCRIPT').trim().toUpperCase();
-    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
-    for (var i = rows.length - 1; i >= 0; i--) {
-      var r = rows[i];
-      if (
-        String(r.Sheet_Tab || '').trim() === tab &&
-        String(r.Record_ID || '').trim().toUpperCase() === upperId &&
-        String(r.Restored_At || '').trim() === ''
-      ) {
-        var nextMode = (String(r.Deletion_Mode || '').toUpperCase() === 'HARD_DELETE' || mode === 'HARD_DELETE')
-          ? 'HARD_DELETE'
-          : mode;
-        updateRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, r._rowIndex, {
-          Deleted_By: String(deletedBy || 'SYSTEM'),
-          Source_System: src,
-          Deletion_Mode: nextMode,
-          Reason: String(reason || r.Reason || 'Deleted in Google Sheets'),
-          Deleted_At: nowStr,
-          Propagated_To_Sheets: 'TRUE',
-          Propagated_At: nowStr
-        });
-        return nextMode;
-      }
-    }
-    appendRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, {
-      Deletion_ID: generateId_('SDEL'),
-      Module_Name: tab,
-      Sheet_Tab: tab,
-      Record_ID: recId,
-      Deleted_By: String(deletedBy || 'SYSTEM'),
-      Source_System: src,
-      Deletion_Mode: mode,
-      Reason: String(reason || 'Deleted in Google Sheets'),
-      Deleted_At: nowStr,
-      Restored_At: '',
-      Restored_By: '',
-      Propagated_To_Sheets: 'TRUE',
-      Propagated_At: nowStr
-    });
-    return mode;
-  } catch (e) {
-    return null;
-  }
-}
-
-function markTombstoneRestoredGas_(sheetTab, recordId, restoredBy) {
-  try {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
-    var tab = String(sheetTab || '').trim();
-    var upperId = String(recordId || '').trim().toUpperCase();
-    var nowStr = nowDubai_();
-    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
-    for (var i = 0; i < rows.length; i++) {
-      var r = rows[i];
-      if (
-        String(r.Sheet_Tab || '').trim() === tab &&
-        String(r.Record_ID || '').trim().toUpperCase() === upperId &&
-        String(r.Restored_At || '').trim() === ''
-      ) {
-        updateRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, r._rowIndex, {
-          Restored_At: nowStr,
-          Restored_By: String(restoredBy || 'ADMIN')
-        });
-      }
-    }
-  } catch (e) {}
-}
-
-/**
- * Deletes every row matching the unique record ID strictly bottom-up (never using stale row numbers),
- * flushes Google Sheets, and re-scans to verify the record no longer exists.
- */
-function deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId) {
-  if (!sheet || !idCol || !recordId) return { deletedRows: 0, verifiedGone: false };
-  var targetUpper = String(recordId || '').trim().toUpperCase();
-  var lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return { deletedRows: 0, verifiedGone: true };
-  var values = sheet.getDataRange().getValues();
-  var headers = values[0].map(function (h) { return String(h || '').trim(); });
-  var idIdx = headers.indexOf(idCol);
-  if (idIdx === -1) return { deletedRows: 0, verifiedGone: false };
-
-  var deletedRows = 0;
-  for (var r = values.length - 1; r >= 1; r--) {
-    var cellVal = String((values[r] && values[r][idIdx]) || '').trim().toUpperCase();
-    if (cellVal === targetUpper) {
-      sheet.deleteRow(r + 1);
-      deletedRows++;
-    }
-  }
-  if (deletedRows > 0) {
-    SpreadsheetApp.flush();
-    if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheet.getName());
-    if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheet.getName(), 'DELETE');
-  }
-  // Verify deletion by re-reading Google Sheets
-  var checkLastRow = sheet.getLastRow();
-  if (checkLastRow <= 1) return { deletedRows: deletedRows, verifiedGone: true };
-  var checkValues = sheet.getDataRange().getValues();
-  var stillExists = false;
-  for (var c = 1; c < checkValues.length; c++) {
-    var checkVal = String((checkValues[c] && checkValues[c][idIdx]) || '').trim().toUpperCase();
-    if (checkVal === targetUpper) {
-      stillExists = true;
-      break;
-    }
-  }
-  return { deletedRows: deletedRows, verifiedGone: !stillExists };
-}
-
-/****************************************
- * MODULE: SyncReconciliation.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Google Apps Script Sheet Reconciliation Helper
- */
-
-function handleRunDataReconciliationGas_(payload) {
-  var email = String((payload && payload.AdminEmail) || '').trim().toLowerCase();
-  var password = String((payload && payload.Password) || '').trim();
-  if (email && password) {
-    var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
-    if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
-      return jsonErr_('Invalid Apps Script Admin email or password.');
-    }
-  } else {
-    requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  }
-
-  return withLock_(function () {
-    var allTabs = Object.keys(FLEDX_HEADERS);
-    var ensuredTabs = 0;
-    var rowCounts = {};
-    for (var i = 0; i < allTabs.length; i++) {
-      var tabName = allTabs[i];
-      var sheet = ensureSheetWithHeaders_(tabName);
-      ensuredTabs++;
-      rowCounts[tabName] = Math.max(0, sheet.getLastRow() - 1);
-    }
-    appendSyncAuditGas_('SYSTEM', 'ALL', 'RECONCILIATION_GAS', 'GOOGLE_SHEET', email || 'ADMIN', 'OK', 'Verified ' + ensuredTabs + ' tabs and headers.');
-    return jsonOk_('Apps Script reconciliation completed.', {
-      ensuredTabs: ensuredTabs,
-      rowCounts: rowCounts,
-      timestamp: nowDubai_()
-    });
-  });
-}
-
-/****************************************
- * MODULE: Sync.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Keyed Incremental Bidirectional Sync & Snapshot Sync
- */
-
-var SYNC_TAB_ID_COL_ = {
-  Riders: 'RiderID',
-  Bikes: 'BikeID',
-  Handover: 'HandoverID',
-  Receiving: 'ReceivingID',
-  Live_Assigned_Bikes: 'AssignmentID',
-  Bike_Inspections: 'InspectionID',
-  Maintenance_History: 'MaintenanceID',
-  Penalty_Records: 'PenaltyID',
-  Documents: 'DocumentID',
-  Drive_Files: 'File_ID',
-  Oil_Change: 'Request_ID',
-  Oil_Change_Parts: 'Part_ID',
-  Oil_Change_Part_Usage: 'Usage_ID',
-  Parts_Price_History: 'History_ID',
-  Rider_Part_Requests: 'Part_Req_ID',
-  Repair_Requests: 'Repair_Req_ID',
-  Other_Part_Requests: 'Other_Part_Req_ID',
-  Oil_Change_Invoices: 'Invoice_ID',
-  Oil_Baseline_KM: 'BaselineID',
-  Requests: 'RequestID',
-  Notifications: 'NotificationID',
-  Chat_Messages: 'MessageID',
-  Emergency_Alerts: 'AlertID',
-  Team_Contacts: 'ContactID',
-  Mechanics: 'MechanicID',
-  Mechanic_Assignments: 'Assignment_ID',
-  Mechanic_Attendance: 'AttendanceID',
-  Mechanic_Duty: 'Duty_ID',
-  Mechanic_Jobs: 'JobID',
-  Mechanic_Overtime: 'OvertimeID',
-  Projects: 'ProjectID',
-  Bike_Brands: 'BrandID',
-  Bike_Owners: 'OwnerID',
-  Work_Locations: 'LocationID',
-  Settings: 'SettingKey',
-  Admin_Users: 'AdminID',
-  Admin_Sessions: 'Session_ID',
-  Admin_Login_History: 'History_ID',
-  Activity_Logs: 'LogID',
-  Bulk_Import_History: 'ImportID',
-  Bulk_Export_History: 'ExportID',
-  Report_History: 'ReportID',
-  Fine_Records: 'Fine_ID',
-  Fine_Invoices: 'Invoice_ID',
-  Fine_Import_History: 'Import_ID',
-  Fine_Unmatched: 'Unmatched_ID',
-  Fine_Payments: 'Payment_ID',
-  Fine_BlackPoints: 'BP_ID',
-  Fine_Transfer_History: 'Transfer_ID',
-  Fine_Audit_Log: 'Audit_ID',
-  Rider_Account_Audit: 'Audit_ID',
-  Password_Reset_Requests: 'Reset_ID',
-  Rider_Sessions: 'Session_ID'
-};
-
-function authenticateSyncPayload_(payload) {
-  var email = String((payload && payload.AdminEmail) || '').trim().toLowerCase();
-  var password = String((payload && payload.Password) || '').trim();
-  if (email && password) {
-    var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
-    if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
-      throw new Error('Invalid Apps Script Admin email or password.');
-    }
-    if (['SUPER_ADMIN', 'ADMIN'].indexOf(String(admin.Role || '').toUpperCase()) === -1) {
-      throw new Error('Insufficient role permissions for sync.');
-    }
-    return admin;
-  }
-  return requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']).admin;
-}
-
-function handleSyncIncrementalEvents_(payload) {
-  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
-    setupFledxSystem();
-  }
-  var admin = authenticateSyncPayload_(payload);
-  var events = Array.isArray(payload && payload.events) ? payload.events : [];
-  if (events.length === 0) {
-    return jsonOk_('No incremental sync events to apply.', { appliedCount: 0, skippedDuplicates: 0 });
-  }
-
-  return withLock_(function () {
-    var ss = getSpreadsheet_();
-    var processedSet = getProcessedIdempotencySet_().set;
-    var appliedCount = 0;
-    var skippedDuplicates = 0;
-    var blockedDeletions = [];
-
-    for (var i = 0; i < events.length; i++) {
-      var ev = events[i] || {};
-      var iKey = String(ev.Idempotency_Key || ev.Event_ID || '').trim();
-      if (iKey && processedSet[iKey]) {
-        skippedDuplicates++;
-        continue;
-      }
-
-      var tab = String(ev.Sheet_Tab || ev.Entity_Type || '').trim();
-      var recordId = String(ev.Record_ID || '').trim();
-      var op = String(ev.Operation || 'UPDATE').trim().toUpperCase();
-      var idCol = SYNC_TAB_ID_COL_[tab];
-      if (!tab || !idCol || !recordId) continue;
-
-      var sheet = ensureSheetWithHeaders_(tab);
-      var rowObj = null;
-      if (ev.Payload_JSON) {
-        try {
-          rowObj = typeof ev.Payload_JSON === 'string' ? JSON.parse(ev.Payload_JSON) : ev.Payload_JSON;
-        } catch (e) {
-          rowObj = null;
-        }
-      }
-
-      // Mask sensitive credential hashes except non-scrypt Admin_Users hashes
-      if (rowObj && tab !== FLEDX_SHEETS.ADMIN_USERS) {
-        if (rowObj.PINHash !== undefined) rowObj.PINHash = '[HASHED_SERVER_SIDE]';
-        if (rowObj.PasswordHash !== undefined) rowObj.PasswordHash = '[HASHED_SERVER_SIDE]';
-      } else if (rowObj && tab === FLEDX_SHEETS.ADMIN_USERS) {
-        if (String(rowObj.PasswordHash || '').indexOf('scrypt$') === 0) rowObj.PasswordHash = '[HASHED_SERVER_SIDE]';
-        if (String(rowObj.PINHash || '').indexOf('scrypt$') === 0) rowObj.PINHash = '[HASHED_SERVER_SIDE]';
-      }
-
-      var existing = findRowObj_(tab, idCol, recordId);
-      var tombstoneMap = getActiveTombstoneMapGas_();
-
-      if (op === 'HARD_DELETE') {
-        if (existing) {
-          var guard = checkProtectedFinancialDeletionGas_(tab, existing);
-          if (!guard.allowed) {
-            blockedDeletions.push({ tab: tab, recordId: recordId, reason: guard.reason });
-            appendSyncAuditGas_(tab, recordId, 'HARD_DELETE_BLOCKED', 'CLOUD_DB', admin.AdminEmail, 'BLOCKED', guard.reason);
-            continue;
-          }
-          var delRes = deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId);
-          if (!delRes.verifiedGone) {
-            blockedDeletions.push({ tab: tab, recordId: recordId, reason: 'Deletion verification failed in Google Sheets.' });
-            continue;
-          }
-        }
-        recordSheetDeletionTombstoneGas_(tab, recordId, admin.AdminEmail, 'HARD_DELETE', (ev && ev.Reason) || 'Incremental HARD_DELETE from Cloud DB', 'CLOUD_DB');
-        if (tab === FLEDX_SHEETS.FINE_RECORDS) {
-          var unmRows = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
-          var unmSheet = ss.getSheetByName(FLEDX_SHEETS.FINE_UNMATCHED);
-          if (unmSheet) {
-            for (var ui = 0; ui < unmRows.length; ui++) {
-              if (String(unmRows[ui].Fine_ID || '').trim().toUpperCase() === recordId.toUpperCase()) {
-                deleteRowsByRecordIdVerifiedGas_(unmSheet, 'Unmatched_ID', String(unmRows[ui].Unmatched_ID || ''));
-              }
-            }
-          }
-        }
-        appliedCount++;
-        if (iKey) {
-          processedSet[iKey] = true;
-          recordProcessedIdempotencyKey_(iKey);
-        }
-        continue;
-      }
-
-      if (op === 'RESTORE') {
-        markTombstoneRestoredGas_(tab, recordId, admin.AdminEmail);
-      } else if (isRecordTombstonedGas_(tab, recordId, tombstoneMap, 'HARD_DELETE') && String(ev.Allow_Recreate || '').toUpperCase() !== 'TRUE') {
-        // Never resurrect a permanently deleted record from a stale CREATE/UPDATE event
-        if (iKey) {
-          processedSet[iKey] = true;
-          recordProcessedIdempotencyKey_(iKey);
-        }
-        continue;
-      }
-
-      if (!rowObj) rowObj = {};
-      if (!rowObj[idCol]) rowObj[idCol] = recordId;
-
-      if (existing) {
-        updateRowObj_(tab, existing._rowIndex, rowObj);
-      } else {
-        appendRowObj_(tab, rowObj);
-      }
-
-      appliedCount++;
-      if (iKey) {
-        processedSet[iKey] = true;
-        recordProcessedIdempotencyKey_(iKey);
-      }
-    }
-
-    SpreadsheetApp.flush();
-    if (appliedCount > 0 && typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('sync', 'INCREMENTAL_BATCH', String(appliedCount), admin.AdminEmail);
-    }
-
-    appendSyncAuditGas_(
-      'INCREMENTAL_BATCH',
-      String(events.length),
-      'SYNC_INCREMENTAL',
-      'CLOUD_DB',
-      admin.AdminEmail,
-      'OK',
-      'Applied ' + appliedCount + ', skipped duplicates ' + skippedDuplicates
-    );
-
-    return jsonOk_('Applied ' + appliedCount + ' incremental sync event(s).', {
-      spreadsheetUrl: ss.getUrl(),
-      appliedCount: appliedCount,
-      skippedDuplicates: skippedDuplicates,
-      blockedDeletions: blockedDeletions
-    });
-  });
-}
-
-function handleSyncFromServer_(payload) {
-  var email = String(payload.AdminEmail || '').trim().toLowerCase();
-  var password = String(payload.Password || '').trim();
-  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
-    setupFledxSystem();
-  }
-  var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
-  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
-    return jsonErr_('Invalid Apps Script Admin email or password.');
-  }
-  if (['SUPER_ADMIN', 'ADMIN'].indexOf(admin.Role) === -1) {
-    return jsonErr_('Insufficient role permissions for sync.');
-  }
-
-  var snapshot = payload.snapshot;
-  if (!snapshot || typeof snapshot !== 'object') {
-    return jsonErr_('Missing snapshot payload.');
-  }
-
-  return withLock_(function () {
-    var ss = getSpreadsheet_();
-    // Build UNION of existing Sheet Sync_Deletions + incoming snapshot Sync_Deletions
-    // so tombstones are NEVER lost or overwritten by an older snapshot!
-    var mergedTombstoneMap = getActiveTombstoneMapGas_();
-    var incomingDelRows = Array.isArray(snapshot[FLEDX_SHEETS.SYNC_DELETIONS]) ? snapshot[FLEDX_SHEETS.SYNC_DELETIONS] : [];
-    var delSheetRows = [];
-    if (incomingDelRows.length > 1) {
-      var delHdr = incomingDelRows[0];
-      var dTabIdx = delHdr.indexOf('Sheet_Tab');
-      var dIdIdx = delHdr.indexOf('Record_ID');
-      var dModeIdx = delHdr.indexOf('Deletion_Mode');
-      var dRestIdx = delHdr.indexOf('Restored_At');
-      var dDelAtIdx = delHdr.indexOf('Deleted_At');
-      for (var dr = 1; dr < incomingDelRows.length; dr++) {
-        var dRow = incomingDelRows[dr];
-        if (!dRow || (dRestIdx !== -1 && String(dRow[dRestIdx] || '').trim() !== '')) continue;
-        var dt = dTabIdx !== -1 ? String(dRow[dTabIdx] || '').trim() : '';
-        var di = dIdIdx !== -1 ? String(dRow[dIdIdx] || '').trim().toUpperCase() : '';
-        if (!dt || !di) continue;
-        var dObj = {};
-        for (var dc = 0; dc < delHdr.length; dc++) dObj[delHdr[dc]] = dRow[dc];
-        var dk = dt + '::' + di;
-        var prevD = mergedTombstoneMap[dk];
-        if (!prevD) {
-          mergedTombstoneMap[dk] = dObj;
-        } else if (
-          String(prevD.Deletion_Mode || '').toUpperCase() !== 'HARD_DELETE' &&
-          (dModeIdx !== -1 && String(dRow[dModeIdx] || '').toUpperCase() === 'HARD_DELETE')
-        ) {
-          mergedTombstoneMap[dk] = dObj;
-        } else if (dDelAtIdx !== -1 && String(dRow[dDelAtIdx] || '') > String(prevD.Deleted_At || '')) {
-          mergedTombstoneMap[dk] = dObj;
-        }
-      }
-    }
-
-    var delHeaders = FLEDX_HEADERS[FLEDX_SHEETS.SYNC_DELETIONS] || [];
-    if (delHeaders.length > 0) {
-      delSheetRows.push(delHeaders);
-      var mKeys = Object.keys(mergedTombstoneMap);
-      for (var mk = 0; mk < mKeys.length; mk++) {
-        var tObj = mergedTombstoneMap[mKeys[mk]];
-        delSheetRows.push(delHeaders.map(function (h) { return tObj[h] !== undefined && tObj[h] !== null ? String(tObj[h]) : ''; }));
-      }
-      snapshot[FLEDX_SHEETS.SYNC_DELETIONS] = delSheetRows;
-    }
-
-    var tabs = Object.keys(snapshot);
-    var syncedTabs = 0;
-    for (var i = 0; i < tabs.length; i++) {
-      var tab = tabs[i];
-      var rows = snapshot[tab];
-      if (!Array.isArray(rows) || rows.length === 0) continue;
-      var sheet = ss.getSheetByName(tab);
-      if (!sheet) sheet = ss.insertSheet(tab);
-      var hdr = rows[0];
-      var filteredRows = [hdr];
-
-      // Filter out any row with an active HARD_DELETE tombstone in the merged registry
-      var idColForTab = SYNC_TAB_ID_COL_[tab];
-      var idColIdx = (idColForTab && tab !== FLEDX_SHEETS.SYNC_DELETIONS) ? hdr.indexOf(idColForTab) : -1;
-      for (var rr = 1; rr < rows.length; rr++) {
-        if (idColIdx !== -1) {
-          var rowIdVal = String((rows[rr] && rows[rr][idColIdx]) || '').trim();
-          if (rowIdVal && isRecordTombstonedGas_(tab, rowIdVal, mergedTombstoneMap, 'HARD_DELETE')) {
-            continue;
-          }
-        }
-        filteredRows.push(rows[rr]);
-      }
-
-      if (tab === FLEDX_SHEETS.ADMIN_USERS && filteredRows.length > 1) {
-        var existingAdmRows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
-        var existingHashByEmail = {};
-        var existingPinHashByEmail = {};
-        for (var ea = 0; ea < existingAdmRows.length; ea++) {
-          var emKey = String(existingAdmRows[ea].AdminEmail || '').trim().toLowerCase();
-          var exPh = String(existingAdmRows[ea].PasswordHash || '');
-          var exPinH = String(existingAdmRows[ea].PINHash || '');
-          if (emKey && exPh && exPh !== '[HASHED_SERVER_SIDE]' && exPh.indexOf('$') !== -1) {
-            existingHashByEmail[emKey] = exPh;
-          }
-          if (emKey && exPinH && exPinH !== '[HASHED_SERVER_SIDE]' && exPinH.indexOf('$') !== -1) {
-            existingPinHashByEmail[emKey] = exPinH;
-          }
-        }
-        var emailCol = hdr.indexOf('AdminEmail');
-        var hashCol = hdr.indexOf('PasswordHash');
-        var pinCol = hdr.indexOf('PINHash');
-        if (emailCol !== -1) {
-          for (var ar = 1; ar < filteredRows.length; ar++) {
-            var rEmail = String(filteredRows[ar][emailCol] || '').trim().toLowerCase();
-            if (hashCol !== -1) {
-              var rHash = String(filteredRows[ar][hashCol] || '');
-              if (!rHash || rHash === '[HASHED_SERVER_SIDE]' || rHash.indexOf('$') === -1) {
-                filteredRows[ar][hashCol] = existingHashByEmail[rEmail] || hashSecret_('FledxAdmin@2026');
-              }
-            }
-            if (pinCol !== -1) {
-              var rPinHash = String(filteredRows[ar][pinCol] || '');
-              if (!rPinHash || rPinHash === '[HASHED_SERVER_SIDE]' || rPinHash.indexOf('$') === -1) {
-                filteredRows[ar][pinCol] = existingPinHashByEmail[rEmail] || hashSecret_('1234');
-              }
-            }
-          }
-        }
-      }
-      sheet.clearContents();
-      var cols = hdr.length;
-      sheet.getRange(1, 1, filteredRows.length, cols).setValues(filteredRows);
-      sheet.getRange(1, 1, 1, cols)
-        .setFontWeight('bold')
-        .setBackground('#102139')
-        .setFontColor('#FFFFFF');
-      sheet.setFrozenRows(1);
-      syncedTabs++;
-    }
-    SpreadsheetApp.flush();
-    try {
-      applyApprovalDropdowns_(ss);
-    } catch (e) {}
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('sync', 'FULL_SNAPSHOT_SYNC', String(syncedTabs), admin.AdminEmail);
-    }
-    return jsonOk_('All ' + syncedTabs + ' tabs synchronized to Google Sheets.', {
-      spreadsheetUrl: ss.getUrl(),
-      syncedTabs: syncedTabs
-    });
-  });
-}
-
-function handlePullAllToServer_(payload) {
-  var email = String(payload.AdminEmail || '').trim().toLowerCase();
-  var password = String(payload.Password || '').trim();
-  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
-    return jsonErr_('Spreadsheet is not provisioned yet.');
-  }
-  var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
-  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
-    return jsonErr_('Invalid Apps Script Admin email or password.');
-  }
-  if (['SUPER_ADMIN', 'ADMIN'].indexOf(admin.Role) === -1) {
-    return jsonErr_('Insufficient role permissions for pull.');
-  }
-
-  var ss = getSpreadsheet_();
-  var tombstoneMap = getActiveTombstoneMapGas_();
-  var requestedTabs = Array.isArray(payload.tabs) && payload.tabs.length > 0
-    ? payload.tabs
-    : Object.keys(FLEDX_HEADERS).filter(function (t) { return t !== FLEDX_SHEETS.DASHBOARD; });
-
-  var snapshot = {};
-  for (var i = 0; i < requestedTabs.length; i++) {
-    var tab = requestedTabs[i];
-    var sheet = ss.getSheetByName(tab);
-    if (!sheet) continue;
-    var values = sheet.getDataRange().getValues();
-    if (values && values.length > 0) {
-      var headers = values[0].map(function (c) { return String(c || '').trim(); });
-      var idColForTab = SYNC_TAB_ID_COL_[tab];
-      var idIdx = (idColForTab && tab !== FLEDX_SHEETS.SYNC_DELETIONS) ? headers.indexOf(idColForTab) : -1;
-      var outRows = [headers];
-      for (var r = 1; r < values.length; r++) {
-        if (idIdx !== -1) {
-          var rowId = String((values[r] && values[r][idIdx]) || '').trim();
-          if (rowId && isRecordTombstonedGas_(tab, rowId, tombstoneMap, 'HARD_DELETE')) {
-            continue;
-          }
-        }
-        outRows.push(values[r].map(function (cell) {
-          if (cell instanceof Date) {
-            return Utilities.formatDate(cell, 'Asia/Dubai', 'yyyy-MM-dd HH:mm:ss');
-          }
-          return cell === null || cell === undefined ? '' : String(cell);
-        }));
-      }
-      snapshot[tab] = outRows;
-    }
-  }
-  return jsonOk_('Sheet snapshot pulled.', {
-    spreadsheetUrl: ss.getUrl(),
-    snapshot: snapshot
-  });
-}
-
-function handlePullIncrementalChanges_(payload) {
-  return handlePullAllToServer_(payload);
-}
-
-/****************************************
- * MODULE: SyncTriggers.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Google Apps Script Installable Triggers (onEdit, onChange, scheduled reconciliation)
- */
-
-function notifyCloudSyncWebhook_(eventMeta) {
-  try {
-    var webhookUrl = String(getProp_(PROP_KEYS.CLOUD_WEBHOOK_URL) || '').trim();
-    if (!webhookUrl) return;
-    var endpoint = webhookUrl.replace(/\/+$/, '') + '/api/google/sync-now';
-    UrlFetchApp.fetch(endpoint, {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify(eventMeta || { source: 'APPS_SCRIPT_TRIGGER' }),
-      muteHttpExceptions: true
-    });
-  } catch (e) {}
-}
-
-function onEditTrigger_(e) {
-  try {
-    if (!e || !e.range) return;
-    var sheet = e.range.getSheet();
-    var sheetName = sheet.getName();
-    var row = e.range.getRow();
-    if (row <= 1) return;
-    var idColName = SYNC_TAB_ID_COL_[sheetName];
-    if (!idColName) return;
-    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    var idIdx = headers.indexOf(idColName);
-    if (idIdx === -1) return;
-    var rowValues = sheet.getRange(row, 1, 1, headers.length).getValues()[0];
-    var recordId = String(rowValues[idIdx] || '').trim();
-    if (!recordId) return;
-
-    var rowObj = {};
-    for (var c = 0; c < headers.length; c++) {
-      rowObj[String(headers[c] || '')] = rowValues[c];
-    }
-
-    // Check if an edit marked Is_Deleted === TRUE on a financially protected row
-    if (String(rowObj.Is_Deleted || '').toUpperCase() === 'TRUE') {
-      var guard = checkProtectedFinancialDeletionGas_(sheetName, rowObj);
-      if (!guard.allowed) {
-        var delColIdx = headers.indexOf('Is_Deleted');
-        if (delColIdx !== -1) {
-          sheet.getRange(row, delColIdx + 1).setValue('FALSE');
-        }
-        appendSyncAuditGas_(sheetName, recordId, 'SHEET_DELETE_BLOCKED', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'BLOCKED', guard.reason);
-        return;
-      }
-      recordSheetDeletionTombstoneGas_(sheetName, recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'SOFT_DELETE', 'Marked Is_Deleted in Google Sheets');
-    }
-
-    var editedCol = String(headers[e.range.getColumn() - 1] || '');
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_(sheetName.toLowerCase(), 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
-    }
-    var iKey = sheetName + ':' + recordId + ':SHEET_EDIT:' + Date.now();
-    enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);
-    appendSyncAuditGas_(sheetName, recordId, 'SHEET_ON_EDIT', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Column ' + editedCol + ' edited on row ' + row);
-
-    notifyCloudSyncWebhook_({
-      source: 'APPS_SCRIPT_ON_EDIT',
-      tab: sheetName,
-      recordId: recordId,
-      column: editedCol
-    });
-  } catch (err) {}
-}
-
-function onChangeTrigger_(e) {
-  try {
-    var changeType = e && e.changeType ? String(e.changeType) : 'OTHER';
-    if (changeType === 'REMOVE_ROW' || changeType === 'INSERT_ROW' || changeType === 'EDIT') {
-      if (typeof getOrBumpSyncVersion_ === 'function') {
-        getOrBumpSyncVersion_('spreadsheet', 'SHEET_' + changeType, 'GLOBAL', Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
-      }
-      appendSyncAuditGas_('SPREADSHEET', 'GLOBAL', 'SHEET_ON_CHANGE_' + changeType, 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Detected changeType=' + changeType);
-      notifyCloudSyncWebhook_({
-        source: 'APPS_SCRIPT_ON_CHANGE',
-        changeType: changeType
-      });
-    }
-  } catch (err) {}
-}
-
-function scheduledSyncReconciliationTrigger_() {
-  try {
-    notifyCloudSyncWebhook_({
-      source: 'APPS_SCRIPT_SCHEDULED_RECONCILIATION'
-    });
-    appendSyncAuditGas_('SYSTEM', 'SCHEDULED', 'TRIGGER_RECONCILIATION', 'APPS_SCRIPT', 'TIME_TRIGGER', 'OK', 'Scheduled 10-minute reconciliation heartbeat executed.');
-  } catch (err) {}
-}
-
-function ensureSyncTriggersInstalled_() {
-  var ss = getSpreadsheet_();
-  var triggers = ScriptApp.getProjectTriggers();
-  var hasOnEdit = false;
-  var hasOnChange = false;
-  var hasScheduled = false;
-
-  for (var i = 0; i < triggers.length; i++) {
-    var fn = triggers[i].getHandlerFunction();
-    if (fn === 'onEditTrigger_') hasOnEdit = true;
-    if (fn === 'onChangeTrigger_') hasOnChange = true;
-    if (fn === 'scheduledSyncReconciliationTrigger_') hasScheduled = true;
-  }
-
-  if (!hasOnEdit) {
-    ScriptApp.newTrigger('onEditTrigger_').forSpreadsheet(ss).onEdit().create();
-  }
-  if (!hasOnChange) {
-    ScriptApp.newTrigger('onChangeTrigger_').forSpreadsheet(ss).onChange().create();
-  }
-  if (!hasScheduled) {
-    ScriptApp.newTrigger('scheduledSyncReconciliationTrigger_').timeBased().everyMinutes(10).create();
-  }
-  if (typeof ensureDailyMulkiyaTrigger_ === 'function') {
-    ensureDailyMulkiyaTrigger_();
-  }
-  return {
-    hasOnEdit: true,
-    hasOnChange: true,
-    hasScheduled: true
-  };
-}
-
-/**
- * Run once manually from the Apps Script Editor if only updating triggers.
- */
-function setupFledxTriggers() {
-  return ensureSyncTriggersInstalled_();
-}
-
-/****************************************
- * MODULE: Setup.gs
- ****************************************/
-
+// === Setup.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Idempotent System Setup Script
  * Run setupFledxSystem() once from the Apps Script Editor to provision all 27 Sheets tabs & private Drive folders.
@@ -3018,4310 +2152,272 @@ function applySafeRowBanding_(sheet, lastRow, lastCol) {
   }
 }
 
-/****************************************
- * MODULE: Auth.gs
- ****************************************/
 
+
+
+// === AdminAccess.gs ===
 /**
- * FLEDX DELIVERY SERVICE — Authentication Actions (Rider & Admin)
+ * FLEDX DELIVERY SERVICE — Central Drive Structure, Individual Gmail Sharing & Real-Time Version Sync
+ * Uses DriveApp, SpreadsheetApp, LockService, CacheService, and Asia/Dubai timezone.
  */
 
-var RIDER_SIM_TYPE_OPTS_ = ['COMPANY SIM', 'NOON FOOD SIM', 'PERSONAL SIM', 'OTHER'];
-var RIDER_BOX_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'WHITE', 'OTHER'];
-var RIDER_HELMET_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'BLACK', 'OTHER'];
+var FLEDX_CENTRAL_DRIVE_ROOT_NAME = 'FLEDX Master Fleet System';
+var FLEDX_CENTRAL_DRIVE_SUBFOLDERS = [
+  'Riders',
+  'Rider Documents',
+  'Rider Photos',
+  'Bikes',
+  'Bike Photos',
+  'Mechanics',
+  'Mechanic Documents',
+  'Invoices',
+  'Maintenance',
+  'Oil Changes',
+  'Other Attachments',
+  'Archived Files'
+];
 
-var RIDER_LEGACY_SIM_MAP_ = {
-  'COMPANY': 'COMPANY SIM',
-  'COMPANY SIM': 'COMPANY SIM',
-  'NOON FOOD': 'NOON FOOD SIM',
-  'NOON FOOD SIM': 'NOON FOOD SIM',
-  'PERSONAL': 'PERSONAL SIM',
-  'PERSONAL SIM': 'PERSONAL SIM',
-  'OTHER': 'OTHER'
-};
-var RIDER_LEGACY_BOX_MAP_ = { 'LULU WHITE': 'LULU', 'NOON': 'NOON FOOD' };
-var RIDER_LEGACY_HELMET_MAP_ = { 'NOON': 'NOON FOOD' };
-
-function normalizeBrandingChoiceGas_(rawVal, allowed, aliasMap) {
-  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
-  if (!trimmed) return '';
-  var upper = trimmed.toUpperCase();
-  if (aliasMap && aliasMap[upper]) return aliasMap[upper];
-  for (var i = 0; i < allowed.length; i++) {
-    if (allowed[i].toUpperCase() === upper) return allowed[i];
-  }
-  return trimmed;
-}
-
-function validateOptionalPhoneGas_(rawVal, label) {
-  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
-  if (!trimmed) return { ok: true, value: '' };
-  if (!/^[+\d\s\-()]+$/.test(trimmed)) {
-    return { ok: false, error: label + ' can only contain digits, +, spaces, dashes, or parentheses.' };
-  }
-  var digits = trimmed.replace(/\D/g, '');
-  if (digits.length < 6 || digits.length > 18) {
-    return { ok: false, error: label + ' must contain between 6 and 18 digits.' };
-  }
-  return { ok: true, value: trimmed };
-}
-
-function normalizeRiderEquipmentGas_(payload, existing) {
-  var rawCompanyNum = payload.Company_Number !== undefined
-    ? payload.Company_Number
-    : (existing ? existing.Company_Number : '');
-  var companyNumCheck = validateOptionalPhoneGas_(rawCompanyNum, 'Company Number');
-  if (!companyNumCheck.ok) return { ok: false, error: companyNumCheck.error };
-
-  var rawPersonalNum = payload.Personal_Number !== undefined
-    ? payload.Personal_Number
-    : (existing ? existing.Personal_Number : '');
-  var personalNumCheck = validateOptionalPhoneGas_(rawPersonalNum, 'Personal Number');
-  if (!personalNumCheck.ok) return { ok: false, error: personalNumCheck.error };
-
-  var specs = [
-    { newKey: 'SIM_Type', newOtherKey: 'SIM_Type_Other', legacyKey: 'SIM_Company', legacyOtherKey: 'SIM_Company_Other', label: 'SIM Type', allowed: RIDER_SIM_TYPE_OPTS_, aliasMap: RIDER_LEGACY_SIM_MAP_ },
-    { newKey: 'Box_Brand', newOtherKey: 'Box_Brand_Other', legacyKey: 'Box_Branding', legacyOtherKey: 'Box_Branding_Other', label: 'Box Brand', allowed: RIDER_BOX_BRAND_OPTS_, aliasMap: RIDER_LEGACY_BOX_MAP_ },
-    { newKey: 'Helmet_Brand', newOtherKey: 'Helmet_Brand_Other', legacyKey: 'Helmet_Branding', legacyOtherKey: 'Helmet_Branding_Other', label: 'Helmet Brand', allowed: RIDER_HELMET_BRAND_OPTS_, aliasMap: RIDER_LEGACY_HELMET_MAP_ }
-  ];
-  var fields = {
-    SIM_Type: '',
-    SIM_Type_Other: '',
-    Company_Number: companyNumCheck.value,
-    Personal_Number: personalNumCheck.value,
-    Box_Brand: '',
-    Box_Brand_Other: '',
-    Helmet_Brand: '',
-    Helmet_Brand_Other: '',
-    Helmet_Branding: '',
-    Helmet_Branding_Other: '',
-    Box_Branding: '',
-    Box_Branding_Other: '',
-    SIM_Company: '',
-    SIM_Company_Other: ''
+function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
+  var props = PropertiesService.getScriptProperties();
+  var cache = null;
+  try { cache = CacheService.getScriptCache(); } catch (e) {}
+  var nowMs = new Date().getTime();
+  var cachedPrev = cache ? Number(cache.get('FLEDX_DB_VERSION') || 0) : 0;
+  var propPrev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
+  var prev = Math.max(cachedPrev, propPrev);
+  var next = Math.max(prev + 1, nowMs);
+  var meta = {
+    version: next,
+    updatedAt: nowDubai_(),
+    module: String(moduleName || 'general'),
+    action: String(actionName || 'UPDATE'),
+    recordId: String(recordId || ''),
+    actor: String(actorEmail || '')
   };
-  for (var i = 0; i < specs.length; i++) {
-    var spec = specs[i];
-    var primaryProvided = payload[spec.newKey] !== undefined || payload[spec.legacyKey] !== undefined;
-    var rawPrimary;
-    if (payload[spec.newKey] !== undefined) rawPrimary = payload[spec.newKey];
-    else if (payload[spec.legacyKey] !== undefined) rawPrimary = payload[spec.legacyKey];
-    else if (existing && String(existing[spec.newKey] || '').trim() !== '') rawPrimary = existing[spec.newKey];
-    else rawPrimary = existing ? existing[spec.legacyKey] : '';
-
-    var normalizedPrimary = normalizeBrandingChoiceGas_(rawPrimary, spec.allowed, spec.aliasMap);
-    if (normalizedPrimary) {
-      var foundAllowed = false;
-      for (var j = 0; j < spec.allowed.length; j++) {
-        if (spec.allowed[j].toUpperCase() === normalizedPrimary.toUpperCase()) {
-          foundAllowed = true;
-          break;
-        }
-      }
-      if (!foundAllowed) {
-        return { ok: false, error: 'Invalid ' + spec.label + ' selection "' + normalizedPrimary + '".' };
-      }
-    }
-    var otherVal = '';
-    if (normalizedPrimary === 'OTHER') {
-      var rawOther;
-      if (payload[spec.newOtherKey] !== undefined) rawOther = payload[spec.newOtherKey];
-      else if (payload[spec.legacyOtherKey] !== undefined) rawOther = payload[spec.legacyOtherKey];
-      else if (primaryProvided) rawOther = '';
-      else if (existing && String(existing[spec.newOtherKey] || '').trim() !== '') rawOther = existing[spec.newOtherKey];
-      else rawOther = existing ? existing[spec.legacyOtherKey] : '';
-
-      otherVal = String(rawOther === undefined || rawOther === null ? '' : rawOther).trim();
-      if (!otherVal) {
-        return { ok: false, error: 'Please enter a custom value for Other ' + spec.label + '.' };
-      }
-    }
-    fields[spec.newKey] = normalizedPrimary;
-    fields[spec.newOtherKey] = otherVal;
-    fields[spec.legacyKey] = normalizedPrimary;
-    fields[spec.legacyOtherKey] = otherVal;
-  }
-  return { ok: true, fields: fields };
-}
-
-function handleRegisterRider_(payload) {
-  var fullName = String(payload.FullName || '').trim();
-  var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
-  var mobile = String(payload.Mobile || '').trim();
-  var email = String(payload.Email || '').trim();
-  var project = String(payload.Project || '').trim();
-  var bikeBrand = String(payload.BikeBrand || '').trim();
-  var bikeOwner = String(payload.BikeOwner || '').trim();
-  var workLocation = String(payload.WorkLocation || '').trim();
-  var pin = String(payload.PIN || '').trim();
-  var confirmPin = String(payload.ConfirmPIN || '').trim();
-
-  if (!fullName || !riderId || !mobile || !pin) {
-    return jsonErr_('Full Name, Rider ID, Mobile Number, and PIN are required.');
-  }
-  if (pin.length < 4 || !/^\d+$/.test(pin)) {
-    return jsonErr_('PIN must be at least 4 numeric digits.');
-  }
-  if (pin !== confirmPin) {
-    return jsonErr_('PIN and Confirm PIN do not match.');
-  }
-  var equip = normalizeRiderEquipmentGas_(payload, null);
-  if (!equip.ok) {
-    return jsonErr_(equip.error);
-  }
-
-  return withLock_(function () {
-    var existing = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
-    if (existing) {
-      return jsonErr_('Rider ID "' + riderId + '" is already registered.');
-    }
-
-    var profilePhotoFileId = '';
-    if (payload.PhotoBase64 && payload.PhotoMimeType) {
-      var mime = String(payload.PhotoMimeType);
-      if (mime.indexOf('image/') !== 0) {
-        return jsonErr_('Profile photo must be an image file.');
-      }
-      var cleanB64 = String(payload.PhotoBase64);
-      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
-      var folderKey = getProp_(PROP_KEYS.RIDER_PROFILE_FOLDER_ID) ? PROP_KEYS.RIDER_PROFILE_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
-      try {
-        profilePhotoFileId = savePrivateDriveFile_(
-          folderKey,
-          riderId,
-          riderId + '_PROFILE_' + (payload.PhotoFileName || 'photo.jpg'),
-          mime,
-          cleanB64
-        );
-      } catch (photoErr) {
-        Logger.log('Optional profile photo upload skipped during registration for ' + riderId + ': ' + photoErr);
-      }
-    }
-
-    var now = nowDubai_();
-    appendRowObj_(FLEDX_SHEETS.RIDERS, {
-      RiderID: riderId,
-      FullName: fullName,
-      Mobile: mobile,
-      Email: email,
-      Project: project,
-      BikeBrand: bikeBrand,
-      BikeOwner: bikeOwner,
-      WorkLocation: workLocation,
-      SIM_Type: equip.fields.SIM_Type,
-      SIM_Type_Other: equip.fields.SIM_Type_Other,
-      Company_Number: equip.fields.Company_Number,
-      Personal_Number: equip.fields.Personal_Number,
-      Box_Brand: equip.fields.Box_Brand,
-      Box_Brand_Other: equip.fields.Box_Brand_Other,
-      Helmet_Brand: equip.fields.Helmet_Brand,
-      Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
-      Helmet_Branding: equip.fields.Helmet_Branding,
-      Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
-      Box_Branding: equip.fields.Box_Branding,
-      Box_Branding_Other: equip.fields.Box_Branding_Other,
-      SIM_Company: equip.fields.SIM_Company,
-      SIM_Company_Other: equip.fields.SIM_Company_Other,
-      ProfilePhotoFileID: profilePhotoFileId,
-      PINHash: hashSecret_(pin),
-      Status: 'PENDING',
-      RegistrationDate: now,
-      ApprovedBy: '',
-      ApprovalDate: '',
-      RejectionReason: '',
-      LastLogin: '',
-      CreatedAt: now,
-      UpdatedAt: now,
-      ProfileLocked: 'FALSE',
-      ProfileUpdatedOnceAt: ''
-    });
-    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval).');
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('riders', 'REGISTER_RIDER', riderId, riderId);
-    }
-    return jsonOk_('Registration submitted! Please wait for Admin approval before logging in.', {
-      RiderID: riderId,
-      Status: 'PENDING',
-      ProfilePhotoFileID: profilePhotoFileId
-    });
-  });
-}
-
-function handleLoginRider_(payload) {
-  var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
-  var pin = String(payload.PIN || '').trim();
-  if (!riderId || !pin) {
-    return jsonErr_('Rider ID and PIN are required.');
-  }
-  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
-  if (!rider) {
-    return jsonErr_('Invalid Rider ID or PIN.');
-  }
-  if (!verifySecret_(pin, rider.PINHash)) {
-    return jsonErr_('Invalid Rider ID or PIN.');
-  }
-  var riderStatus = String(rider.Status || '').trim().toUpperCase();
-  if (riderStatus === 'PENDING') {
-    return jsonErr_('Your registration is awaiting Admin approval.', { status: 'PENDING' });
-  }
-  if (riderStatus === 'REJECTED') {
-    return jsonErr_(
-      'Registration rejected' + (rider.RejectionReason ? ': ' + rider.RejectionReason : '.'),
-      { status: 'REJECTED' }
-    );
-  }
-  if (riderStatus === 'SUSPENDED') {
-    return jsonErr_('Your account has been suspended. Please contact FLEDX Admin.', { status: 'SUSPENDED' });
-  }
-  if (riderStatus !== 'APPROVED') {
-    return jsonErr_('Account status does not permit login.');
-  }
-
-  var session = createSession_('RIDER', rider.RiderID, { fullName: rider.FullName });
-  var now = nowDubai_();
-  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { LastLogin: now, UpdatedAt: now });
-  logActivity_('RIDER', rider.RiderID, 'LOGIN', 'Rider logged in successfully.');
-
-  return jsonOk_('Login successful.', {
-    token: session.token,
-    expiresAt: session.expiresAt,
-    rider: sanitizeRider_(rider)
-  });
-}
-
-function handleValidateSession_(payload) {
-  var ctx = requireRiderSession_(payload);
-  return jsonOk_('Session valid.', { rider: sanitizeRider_(ctx.rider) });
-}
-
-function handleLogoutRider_(payload) {
-  if (payload && payload.token) {
-    revokeSession_(payload.token);
-  }
-  return jsonOk_('Logged out successfully.', null);
-}
-
-function handleAdminLogin_(payload) {
-  var identifier = String(payload.AdminIdentifier || payload.AdminName || payload.AdminEmail || '').trim();
-  var pin = String(payload.PIN || '').trim();
-  var password = String(payload.Password || '').trim();
-  var authMode = String(payload.AuthMode || (pin && !password ? 'PIN' : 'PASSWORD')).trim().toUpperCase();
-  var deviceInfo = String(payload.DeviceInfo || 'Admin Web').trim();
-
-  if (!identifier) {
-    return jsonErr_('Admin Name, ID, or Email is required.');
-  }
-  if (authMode === 'PIN') {
-    if (!/^\d{4}$/.test(pin)) {
-      return jsonErr_('A valid 4-digit numeric PIN is required.');
-    }
-  } else if (!password && !pin) {
-    return jsonErr_('Password or 4-digit PIN is required.');
-  }
-
-  var admin = findAdminAccountByIdentifier_(identifier);
-  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE') {
-    recordAdminLoginHistory_(
-      admin || { AdminID: '', AdminName: identifier, AdminEmail: identifier },
-      'LOGIN_FAILED',
-      authMode,
-      deviceInfo,
-      admin ? 'Admin account inactive' : 'Unknown admin identifier'
-    );
-    return jsonErr_('Invalid admin credentials or inactive account.');
-  }
-
-  var verified = false;
-  if (authMode === 'PIN' || (pin && !password)) {
-    verified = Boolean(admin.PINHash && verifySecret_(pin, admin.PINHash));
-  } else {
-    verified = Boolean(admin.PasswordHash && verifySecret_(password, admin.PasswordHash));
-  }
-
-  if (!verified) {
-    recordAdminLoginHistory_(admin, 'LOGIN_FAILED', authMode, deviceInfo, 'Invalid ' + (authMode === 'PIN' ? 'PIN' : 'password'));
-    return jsonErr_(authMode === 'PIN' ? 'Invalid Admin Name or 4-digit PIN.' : 'Invalid admin email or password.');
-  }
-
-  var session = createSession_('ADMIN', admin.AdminID, {
-    role: admin.Role,
-    email: admin.AdminEmail,
-    adminName: admin.AdminName,
-    deviceInfo: deviceInfo
-  });
-  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', authMode, deviceInfo, 'Session ' + session.sessionId + ' created');
-  logActivity_('ADMIN', admin.AdminID, 'ADMIN_LOGIN', 'Admin ' + admin.AdminEmail + ' logged in (' + authMode + ').');
-  return jsonOk_('Admin login successful.', {
-    token: session.token,
-    expiresAt: session.expiresAt,
-    sessionId: session.sessionId,
-    admin: {
-      AdminID: admin.AdminID,
-      AdminName: admin.AdminName,
-      AdminEmail: admin.AdminEmail,
-      Role: admin.Role,
-      Permissions_JSON: admin.Permissions_JSON || ''
-    }
-  });
-}
-
-function verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken) {
-  var oauthTok = String(idToken || '').trim();
-  var fbTok = String(firebaseIdToken || '').trim();
-  var expectedSenderPrefix = '524978838755-';
-  var expectedClientId = String(
-    PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID') || ''
-  ).trim();
-
-  if (oauthTok && oauthTok.split('.').length === 3) {
+  var metaStr = JSON.stringify(meta);
+  if (cache) {
     try {
-      var res = UrlFetchApp.fetch(
-        'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(oauthTok),
-        { muteHttpExceptions: true }
-      );
-      if (res.getResponseCode() === 200) {
-        var data = JSON.parse(res.getContentText() || '{}');
-        var iss = String(data.iss || '');
-        var expSec = Number(data.exp || 0);
-        var email = String(data.email || '').trim().toLowerCase();
-        var emailVerified = String(data.email_verified || '').toLowerCase() === 'true';
-        var aud = String(data.aud || '').trim();
-        var audOk = expectedClientId
-          ? aud === expectedClientId
-          : (!aud || aud.indexOf(expectedSenderPrefix) === 0);
-        if (
-          (iss === 'https://accounts.google.com' || iss === 'accounts.google.com') &&
-          expSec * 1000 > Date.now() &&
-          email &&
-          emailVerified &&
-          audOk
-        ) {
-          return {
-            ok: true,
-            email: email,
-            name: String(data.name || email.split('@')[0]),
-            uid: String(data.sub || '')
-          };
-        }
-      }
+      cache.put('FLEDX_DB_VERSION', String(next), 300);
+      cache.put('FLEDX_DB_VERSION_META', metaStr, 300);
     } catch (e) {}
   }
-
-  var fbApiKey = String(
-    PropertiesService.getScriptProperties().getProperty('FIREBASE_WEB_API_KEY') || ''
-  ).trim();
-  if (fbTok && fbApiKey) {
-    try {
-      var fbRes = UrlFetchApp.fetch(
-        'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(fbApiKey),
-        {
-          method: 'post',
-          contentType: 'application/json',
-          payload: JSON.stringify({ idToken: fbTok }),
-          muteHttpExceptions: true
-        }
-      );
-      if (fbRes.getResponseCode() === 200) {
-        var fbData = JSON.parse(fbRes.getContentText() || '{}');
-        var user = fbData.users && fbData.users[0];
-        if (user && !user.disabled && user.emailVerified && user.email) {
-          return {
-            ok: true,
-            email: String(user.email).trim().toLowerCase(),
-            name: String(user.displayName || String(user.email).split('@')[0]),
-            uid: String(user.localId || '')
-          };
-        }
-      }
-    } catch (e2) {}
-  }
-
-  return {
-    ok: false,
-    error: 'Google authentication token could not be verified. Please sign in with Google again.'
-  };
+  props.setProperty('FLEDX_DB_VERSION', String(next));
+  props.setProperty('FLEDX_DB_VERSION_META', metaStr);
+  return meta;
 }
 
-function handleAdminGoogleSignIn_(payload) {
-  var idToken = String((payload && payload.idToken) || '').trim();
-  var firebaseIdToken = String((payload && payload.firebaseIdToken) || '').trim();
-  var deviceInfo = String((payload && payload.DeviceInfo) || 'Admin Web Browser').trim();
-
-  var verified = verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken);
-  if (!verified.ok || !verified.email) {
-    return jsonErr_(verified.error || 'Google authentication failed.');
-  }
-
-  var email = verified.email;
-  var rows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
-  var admin = null;
-  for (var i = 0; i < rows.length; i++) {
-    var row = rows[i];
-    if (String(row.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
-    if (String(row.AdminEmail || '').trim().toLowerCase() === email) {
-      admin = row;
-      break;
-    }
-  }
-
-  if (!admin) {
-    recordAdminLoginHistory_(
-      { AdminID: '', AdminName: verified.name || email, AdminEmail: email },
-      'LOGIN_FAILED',
-      'GOOGLE_OAUTH',
-      deviceInfo,
-      'Gmail not registered in Admin_Users'
-    );
-    return jsonErr_(
-      'Gmail account "' + email + '" is not authorized in FLEDX Admin_Users. Ask Super Admin to add and approve your account.'
-    );
-  }
-
-  var accStatus = String(admin.Account_Status || '').trim().toUpperCase();
-  var isActive = String(admin.IsActive || '').trim().toUpperCase();
-  if ((accStatus && accStatus !== 'APPROVED' && accStatus !== 'ACTIVE') || isActive !== 'TRUE') {
-    recordAdminLoginHistory_(
-      admin,
-      'LOGIN_FAILED',
-      'GOOGLE_OAUTH',
-      deviceInfo,
-      'Account status is ' + (accStatus || 'INACTIVE')
-    );
-    return jsonErr_(
-      'Your Admin account is currently ' + (accStatus || 'inactive').toLowerCase() + '. Contact Super Admin.'
-    );
-  }
-
-  var now = nowDubai_();
-  try {
-    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, admin._rowIndex, {
-      Last_Login: now,
-      Last_Activity: now,
-      Google_UID: verified.uid || admin.Google_UID || '',
-      Updated_At: now
-    });
-  } catch (updErr) {}
-
-  var session = createSession_('ADMIN', admin.AdminID, {
-    role: admin.Role,
-    email: admin.AdminEmail,
-    adminName: admin.AdminName,
-    deviceInfo: deviceInfo
-  });
-  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', 'GOOGLE_OAUTH', deviceInfo, 'Session ' + session.sessionId + ' created');
-  logActivity_('ADMIN', admin.AdminID, 'LOGIN_GOOGLE', 'Signed in with verified Gmail ' + email);
-
-  return jsonOk_('Signed in as ' + admin.AdminName + ' (' + email + ').', {
-    token: session.token,
-    expiresAt: session.expiresAt,
-    sessionId: session.sessionId,
-    admin: {
-      AdminID: admin.AdminID,
-      AdminName: admin.AdminName,
-      AdminEmail: admin.AdminEmail,
-      Role: admin.Role,
-      Permissions_JSON: admin.Permissions_JSON || ''
-    }
-  });
-}
-
-function handleValidateAdminSession_(payload) {
-  var ctx = requireAdminSession_(payload);
-  return jsonOk_('Admin session valid.', {
-    sessionId: ctx.session.sessionId || '',
-    expiresAt: ctx.session.expiresAt,
-    admin: {
-      AdminID: ctx.admin.AdminID,
-      AdminName: ctx.admin.AdminName,
-      AdminEmail: ctx.admin.AdminEmail,
-      Role: ctx.admin.Role
-    }
-  });
-}
-
-function handleRefreshAdminSession_(payload) {
-  var ctx = requireAdminSession_(payload);
-  var refreshed = refreshAdminSession_(payload && payload.token, payload && payload.DeviceInfo);
-  if (!refreshed) {
-    return jsonErr_('UNAUTHORIZED: Invalid or expired admin session.');
-  }
-  return jsonOk_('Admin session refreshed.', {
-    token: refreshed.token,
-    expiresAt: refreshed.expiresAt,
-    sessionId: refreshed.sessionId,
-    admin: {
-      AdminID: ctx.admin.AdminID,
-      AdminName: ctx.admin.AdminName,
-      AdminEmail: ctx.admin.AdminEmail,
-      Role: ctx.admin.Role
-    }
-  });
-}
-
-function handleAdminLogout_(payload) {
-  var token = payload && payload.token ? String(payload.token).trim() : '';
-  var sess = getSession_(token);
-  if (token) {
-    revokeSession_(token, sess && sess.extra ? sess.extra.email : 'ADMIN', 'Admin signed out');
-  }
-  if (sess && sess.type === 'ADMIN') {
-    recordAdminLoginHistory_(
-      { AdminID: sess.subjectId, AdminName: sess.extra && sess.extra.adminName, AdminEmail: sess.extra && sess.extra.email },
-      'LOGOUT',
-      'SESSION',
-      (payload && payload.DeviceInfo) || 'Admin Web',
-      'Signed out session ' + (sess.sessionId || '')
-    );
-  }
-  return jsonOk_('Admin signed out successfully.', null);
-}
-
-function handleAdminLogoutAllDevices_(payload) {
-  var ctx = requireAdminSession_(payload);
-  var targetId = String((payload && payload.TargetAdminID) || ctx.admin.AdminID).trim();
-  if (targetId.toUpperCase() !== String(ctx.admin.AdminID || '').toUpperCase() && String(ctx.admin.Role || '').toUpperCase() !== 'SUPER_ADMIN') {
-    return jsonErr_('FORBIDDEN: Only Super Admin can revoke other admins sessions.');
-  }
-  var revokedCount = purgeSubjectSessions_(targetId, ctx.admin.AdminEmail, 'Logout all devices requested');
-  recordAdminLoginHistory_(
-    ctx.admin,
-    'LOGOUT_ALL_DEVICES',
-    'SESSION',
-    (payload && payload.DeviceInfo) || 'Admin Web',
-    'Revoked ' + revokedCount + ' session(s) for ' + targetId
-  );
-  logActivity_('ADMIN', ctx.admin.AdminID, 'LOGOUT_ALL_DEVICES', 'Revoked ' + revokedCount + ' session(s) for ' + targetId);
-  return jsonOk_('Revoked ' + revokedCount + ' active admin session(s).', { revokedCount: revokedCount });
-}
-
-function handleAdminGetSessionAudit_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  ensureSheetWithHeaders_(FLEDX_SHEETS.ADMIN_SESSIONS);
-  ensureSheetWithHeaders_(FLEDX_SHEETS.ADMIN_LOGIN_HISTORY);
-  var sessions = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS).map(function (s) {
-    var copy = {};
-    var keys = Object.keys(s);
-    for (var i = 0; i < keys.length; i++) {
-      if (keys[i] !== 'Token_Hash' && keys[i] !== '_rowIndex') copy[keys[i]] = s[keys[i]];
-    }
-    return copy;
-  }).reverse();
-  var history = getAllRows_(FLEDX_SHEETS.ADMIN_LOGIN_HISTORY).slice(-200).reverse();
-  return jsonOk_('Admin session & login audit loaded.', {
-    sessions: sessions,
-    loginHistory: history
-  });
-}
-
-/****************************************
- * MODULE: Rider.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Rider Dashboard, Profile, Requests & Notifications
- */
-
-function handleGetDropdownData_() {
+function handleGetSyncVersion_() {
   var cache = null;
   try {
     cache = CacheService.getScriptCache();
-    var cached = cache.get('FLEDX_DROPDOWNS_V1');
+    var cached = cache.get('FLEDX_DB_VERSION_META');
     if (cached) {
-      return jsonOk_('Dropdowns loaded.', JSON.parse(cached));
+      return jsonOk_('Sync version ready.', JSON.parse(cached));
     }
   } catch (e) {}
-
-  var activeOnly = function (sheetName, nameCol) {
-    return getAllRows_(sheetName).filter(function (r) {
-      return String(r.IsActive).toUpperCase() === 'TRUE';
-    }).map(function (r) {
-      return r[nameCol];
-    });
-  };
-  var data = {
-    projects: activeOnly(FLEDX_SHEETS.PROJECTS, 'ProjectName'),
-    bikeBrands: activeOnly(FLEDX_SHEETS.BIKE_BRANDS, 'BrandName'),
-    bikeOwners: activeOnly(FLEDX_SHEETS.BIKE_OWNERS, 'OwnerName'),
-    workLocations: activeOnly(FLEDX_SHEETS.WORK_LOCATIONS, 'LocationName')
+  var props = PropertiesService.getScriptProperties();
+  var raw = props.getProperty('FLEDX_DB_VERSION_META');
+  if (raw) {
+    try {
+      if (cache) cache.put('FLEDX_DB_VERSION_META', raw, 300);
+      return jsonOk_('Sync version ready.', JSON.parse(raw));
+    } catch (e) {}
+  }
+  var fallbackMeta = {
+    version: Number(props.getProperty('FLEDX_DB_VERSION') || Date.now()),
+    updatedAt: nowDubai_(),
+    module: 'system',
+    action: 'READY',
+    recordId: '',
+    actor: ''
   };
   if (cache) {
-    try { cache.put('FLEDX_DROPDOWNS_V1', JSON.stringify(data), 300); } catch (e) {}
+    try { cache.put('FLEDX_DB_VERSION_META', JSON.stringify(fallbackMeta), 300); } catch (e) {}
   }
-  return jsonOk_('Dropdowns loaded.', data);
+  return jsonOk_('Sync version ready.', fallbackMeta);
 }
 
-function roundAedGas_(v) {
-  var n = Number(v || 0);
-  if (!isFinite(n)) return 0;
-  return Math.round(n * 100) / 100;
-}
-
-function isPenaltyNotDeletedGas_(row) {
-  return String(row.Is_Deleted || '').trim().toUpperCase() !== 'TRUE';
-}
-
-function normalizePenaltyRecordGas_(rawRow) {
-  var created = String(rawRow.CreatedAt || '');
-  var penaltyDate = String(rawRow.PenaltyDate || created.slice(0, 10) || '');
-  var rawApproval = String(rawRow.ApprovalStatus || 'PENDING').trim().toUpperCase();
-  var approvalStatus = rawApproval === 'PENDING_ADMIN_APPROVAL' ? 'PENDING' : (rawApproval || 'PENDING');
-  var proposedAmount = roundAedGas_(rawRow.ProposedAmount !== undefined && rawRow.ProposedAmount !== '' ? rawRow.ProposedAmount : rawRow.FinalAmount);
-  var finalAmount = roundAedGas_(rawRow.FinalAmount !== undefined && rawRow.FinalAmount !== '' ? rawRow.FinalAmount : rawRow.ProposedAmount);
-  var isPayableState = approvalStatus === 'APPROVED' || approvalStatus === 'DISPUTED';
-
-  var rawPayStatus = String(rawRow.PaymentStatus || '').trim().toUpperCase();
-  var paidAmount = 0;
-  if (isPayableState) {
-    if (rawRow.PaidAmount !== undefined && rawRow.PaidAmount !== '' && rawRow.PaidAmount !== null) {
-      paidAmount = Math.min(finalAmount, Math.max(0, roundAedGas_(rawRow.PaidAmount)));
-    } else if (rawPayStatus === 'PAID') {
-      paidAmount = finalAmount;
-    }
-  }
-  var outstandingBalance = isPayableState ? roundAedGas_(Math.max(0, finalAmount - paidAmount)) : 0;
-
-  var paymentStatus = 'N/A';
-  if (approvalStatus === 'CANCELLED') {
-    paymentStatus = 'CANCELLED';
-  } else if (isPayableState) {
-    if (finalAmount > 0 && paidAmount >= finalAmount) paymentStatus = 'PAID';
-    else if (paidAmount > 0) paymentStatus = 'PARTIALLY_PAID';
-    else paymentStatus = 'UNPAID';
-  }
-
-  var displayApprovalStatus = approvalStatus === 'PENDING' ? 'PENDING ADMIN APPROVAL' : approvalStatus;
-  var displayStatus = displayApprovalStatus;
-  if (approvalStatus === 'APPROVED') {
-    displayStatus = paymentStatus === 'PAID' ? 'PAID' : (paymentStatus === 'PARTIALLY_PAID' ? 'PARTIALLY PAID' : 'UNPAID');
-  }
-  var rejectionReason = String(rawRow.RejectionReason || '').trim() || (approvalStatus === 'REJECTED' ? String(rawRow.AdminRemarks || '').trim() : '');
-
-  var copy = {};
-  for (var k in rawRow) {
-    if (Object.prototype.hasOwnProperty.call(rawRow, k)) copy[k] = rawRow[k];
-  }
-  copy.PenaltyID = String(rawRow.PenaltyID || '');
-  copy.PenaltyDate = penaltyDate;
-  copy.Source = String(rawRow.Source || 'ADMIN_MANUAL');
-  copy.ReferenceID = String(rawRow.ReferenceID || '');
-  copy.RiderID = String(rawRow.RiderID || '').trim().toUpperCase();
-  copy.RiderName = String(rawRow.RiderName || rawRow.RiderID || '');
-  copy.BikeID = String(rawRow.BikeID || '').trim().toUpperCase();
-  copy.RegistrationNumber = String(rawRow.RegistrationNumber || '').trim().toUpperCase();
-  copy.ProposedAmount = proposedAmount;
-  copy.FinalAmount = finalAmount;
-  copy.Amount = finalAmount;
-  copy.PaidAmount = paidAmount;
-  copy.OutstandingBalance = outstandingBalance;
-  copy.PaymentStatus = paymentStatus;
-  copy.Reason = String(rawRow.Reason || '');
-  copy.Description = String(rawRow.Description || '');
-  copy.ApprovalStatus = approvalStatus;
-  copy.DisplayApprovalStatus = displayApprovalStatus;
-  copy.DisplayStatus = displayStatus;
-  copy.RejectionReason = rejectionReason;
-  copy.AdminRemarks = String(rawRow.AdminRemarks || '');
-  copy.ProposedBy = String(rawRow.ProposedBy || '');
-  copy.ReviewedBy = String(rawRow.ReviewedBy || '');
-  copy.ReviewedAt = String(rawRow.ReviewedAt || '');
-  copy.PaidAt = String(rawRow.PaidAt || '');
-  copy.CreatedAt = created;
-  copy.UpdatedAt = String(rawRow.UpdatedAt || rawRow.ReviewedAt || created);
-  return copy;
-}
-
-function computeRiderPenaltySummaryGas_(records) {
-  var seen = {};
-  var summary = {
-    totalCount: 0,
-    pendingCount: 0,
-    pendingAmountAED: 0,
-    approvedCount: 0,
-    approvedAmountAED: 0,
-    unpaidBalanceAED: 0,
-    paidAmountAED: 0,
-    rejectedCount: 0,
-    cancelledCount: 0,
-    disputedCount: 0,
-    paidCount: 0,
-    unpaidCount: 0,
-    partiallyPaidCount: 0
-  };
-  for (var i = 0; i < records.length; i++) {
-    var raw = records[i];
-    if (!isPenaltyNotDeletedGas_(raw)) continue;
-    var pen = normalizePenaltyRecordGas_(raw);
-    if (pen.PenaltyID) {
-      if (seen[pen.PenaltyID]) continue;
-      seen[pen.PenaltyID] = true;
-    }
-    summary.totalCount += 1;
-    var appStatus = pen.ApprovalStatus;
-    var payStatus = pen.PaymentStatus;
-    if (appStatus === 'PENDING') {
-      summary.pendingCount += 1;
-      summary.pendingAmountAED = roundAedGas_(summary.pendingAmountAED + Number(pen.ProposedAmount || pen.FinalAmount));
-    } else if (appStatus === 'REJECTED') {
-      summary.rejectedCount += 1;
-    } else if (appStatus === 'CANCELLED') {
-      summary.cancelledCount += 1;
-    } else if (appStatus === 'APPROVED' || appStatus === 'DISPUTED') {
-      if (appStatus === 'APPROVED') {
-        summary.approvedCount += 1;
-        summary.approvedAmountAED = roundAedGas_(summary.approvedAmountAED + Number(pen.FinalAmount || 0));
-      } else {
-        summary.disputedCount += 1;
+function ensureCentralFledxDriveFolders_() {
+  return withLock_(function () {
+    var props = PropertiesService.getScriptProperties();
+    var rootId =
+      props.getProperty('CENTRAL_DRIVE_FOLDER_ID') ||
+      props.getProperty(PROP_KEYS.ROOT_FOLDER_ID) ||
+      '';
+    var rootFolder = null;
+    if (rootId) {
+      try {
+        rootFolder = DriveApp.getFolderById(rootId);
+        if (rootFolder.isTrashed()) rootFolder = null;
+      } catch (e) {
+        rootFolder = null;
       }
-      summary.paidAmountAED = roundAedGas_(summary.paidAmountAED + Number(pen.PaidAmount || 0));
-      summary.unpaidBalanceAED = roundAedGas_(summary.unpaidBalanceAED + Number(pen.OutstandingBalance || 0));
-      if (payStatus === 'PAID') summary.paidCount += 1;
-      else if (payStatus === 'PARTIALLY_PAID') summary.partiallyPaidCount += 1;
-      else summary.unpaidCount += 1;
     }
-  }
-  return summary;
-}
+    if (!rootFolder) {
+      var found = DriveApp.getFoldersByName(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
+      rootFolder = found.hasNext() ? found.next() : null;
+      if (!rootFolder) {
+        var foundLegacy = DriveApp.getFoldersByName('FLEDX');
+        rootFolder = foundLegacy.hasNext() ? foundLegacy.next() : DriveApp.createFolder(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
+      }
+    }
+    var verifiedRootId = rootFolder.getId();
+    props.setProperty('CENTRAL_DRIVE_FOLDER_ID', verifiedRootId);
+    props.setProperty(PROP_KEYS.ROOT_FOLDER_ID, verifiedRootId);
+    try { rootFolder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE); } catch (e) {}
 
-function handleGetRiderDashboard_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderId = ctx.rider.RiderID;
-  var riderIdUpper = String(riderId || '').trim().toUpperCase();
-  var assignedBike = getActiveBikeForRider_(riderId);
-  var unreadNotifs = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS).filter(function (n) {
-    return n.RiderID === riderId && String(n.IsRead).toUpperCase() !== 'TRUE';
-  }).length;
-  var unreadChat = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
-    return m.RiderID === riderId && m.SenderType === 'ADMIN' && String(m.IsRead).toUpperCase() !== 'TRUE';
-  }).length;
-  var riderPenalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS).filter(function (p) {
-    return isPenaltyNotDeletedGas_(p) && String(p.RiderID || '').trim().toUpperCase() === riderIdUpper;
-  });
+    var map = {};
+    for (var i = 0; i < FLEDX_CENTRAL_DRIVE_SUBFOLDERS.length; i++) {
+      var name = FLEDX_CENTRAL_DRIVE_SUBFOLDERS[i];
+      var subIt = rootFolder.getFoldersByName(name);
+      var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(name);
+      map[name] = subFolder.getId();
+    }
+    props.setProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON', JSON.stringify(map));
 
-  return jsonOk_('Dashboard loaded.', {
-    rider: sanitizeRider_(ctx.rider),
-    assignedBike: assignedBike,
-    unreadNotifications: unreadNotifs,
-    unreadChatCount: unreadChat,
-    penaltySummary: computeRiderPenaltySummaryGas_(riderPenalties)
-  });
-}
-
-function handleGetMyPenalties_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderIdUpper = String(ctx.rider.RiderID || '').trim().toUpperCase();
-  var seen = {};
-  var rows = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS)
-    .filter(function (p) {
-      return isPenaltyNotDeletedGas_(p) && String(p.RiderID || '').trim().toUpperCase() === riderIdUpper;
-    })
-    .map(normalizePenaltyRecordGas_)
-    .filter(function (p) {
-      if (!p.PenaltyID) return true;
-      if (seen[p.PenaltyID]) return false;
-      seen[p.PenaltyID] = true;
-      return true;
-    })
-    .sort(function (a, b) {
-      var da = String(a.PenaltyDate || a.CreatedAt || '');
-      var db = String(b.PenaltyDate || b.CreatedAt || '');
-      return db.localeCompare(da) || String(b.CreatedAt || '').localeCompare(String(a.CreatedAt || ''));
-    });
-
-  return jsonOk_('Rider penalties loaded.', {
-    riderId: riderIdUpper,
-    penalties: rows,
-    summary: computeRiderPenaltySummaryGas_(rows)
+    return {
+      rootFolderId: verifiedRootId,
+      rootFolderUrl: rootFolder.getUrl(),
+      subfolders: map
+    };
   });
 }
 
-function handleGetRiderProfile_(payload) {
-  var ctx = requireRiderSession_(payload);
-  return jsonOk_('Profile loaded.', sanitizeRider_(ctx.rider));
-}
-
-function handleUpdateRiderProfile_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var rider = ctx.rider;
-  if (String(rider.ProfileLocked || '').trim().toUpperCase() === 'TRUE') {
-    return jsonErr_('Your profile is locked after your one-time update. Please contact Admin for any further changes.');
-  }
-  var equip = normalizeRiderEquipmentGas_(payload, rider);
-  if (!equip.ok) {
-    return jsonErr_(equip.error);
-  }
-  var now = nowDubai_();
-  // RiderID and Status cannot be edited by the rider
-  var updates = {
-    FullName: payload.FullName !== undefined ? String(payload.FullName).trim() : rider.FullName,
-    Mobile: payload.Mobile !== undefined ? String(payload.Mobile).trim() : rider.Mobile,
-    Email: payload.Email !== undefined ? String(payload.Email).trim() : (rider.Email || ''),
-    Project: payload.Project !== undefined ? String(payload.Project).trim() : rider.Project,
-    BikeBrand: payload.BikeBrand !== undefined ? String(payload.BikeBrand).trim() : rider.BikeBrand,
-    BikeOwner: payload.BikeOwner !== undefined ? String(payload.BikeOwner).trim() : rider.BikeOwner,
-    WorkLocation: payload.WorkLocation !== undefined ? String(payload.WorkLocation).trim() : rider.WorkLocation,
-    SIM_Type: equip.fields.SIM_Type,
-    SIM_Type_Other: equip.fields.SIM_Type_Other,
-    Company_Number: equip.fields.Company_Number,
-    Personal_Number: equip.fields.Personal_Number,
-    Box_Brand: equip.fields.Box_Brand,
-    Box_Brand_Other: equip.fields.Box_Brand_Other,
-    Helmet_Brand: equip.fields.Helmet_Brand,
-    Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
-    Helmet_Branding: equip.fields.Helmet_Branding,
-    Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
-    Box_Branding: equip.fields.Box_Branding,
-    Box_Branding_Other: equip.fields.Box_Branding_Other,
-    SIM_Company: equip.fields.SIM_Company,
-    SIM_Company_Other: equip.fields.SIM_Company_Other,
-    ProfileLocked: 'TRUE',
-    ProfileUpdatedOnceAt: now,
-    UpdatedAt: now
+function shareCentralAccessForAdmin_(targetEmail, role, allowDirectDriveShare) {
+  var email = String(targetEmail || '').trim().toLowerCase();
+  var roleUp = String(role || '').toUpperCase();
+  var result = {
+    driveStatus: 'NOT_SHARED',
+    driveError: '',
+    sheetStatus: 'NOT_SHARED',
+    sheetError: ''
   };
-  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, updates);
-  logActivity_('RIDER', rider.RiderID, 'PROFILE_UPDATE', 'Rider updated profile fields (profile locked after one-time edit).');
-  var refreshed = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', rider.RiderID);
-  return jsonOk_('Profile updated and locked. Contact Admin for any further changes.', sanitizeRider_(refreshed));
-}
 
-function handleUploadProfilePhoto_(payload) {
-  var ctx = requireRiderSession_(payload);
-  if (String(ctx.rider.ProfileLocked || '').trim().toUpperCase() === 'TRUE') {
-    return jsonErr_('Profile photo cannot be edited because your profile is locked. Please contact Admin for any further changes.');
+  if (!email) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = 'Missing Gmail address.';
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = 'Missing Gmail address.';
+    return result;
   }
-  var mimeType = String(payload.MimeType || '');
-  var base64Data = String(payload.Base64Data || '');
-  if (!base64Data || mimeType.indexOf('image/') !== 0) {
-    return jsonErr_('Please upload a valid image file.');
+
+  // SECURITY SAFEGUARD: Never automatically share the owner's central Google Drive folder
+  // or Master Spreadsheet with regular workers, ADMIN, or VIEWER Gmail accounts.
+  // Workers access only authorized records through the FLEDX app backend proxy.
+  if (allowDirectDriveShare !== true || roleUp !== 'SUPER_ADMIN') {
+    result.driveStatus = 'NOT_SHARED';
+    result.driveError = 'Direct Google Drive sharing is locked to the owner/Super Admin account. Workers access authorized files securely inside FLEDX apps.';
+    result.sheetStatus = 'NOT_SHARED';
+    result.sheetError = 'Direct Google Sheet sharing is locked to the owner/Super Admin account.';
+    return result;
   }
-  var cleanBase64 = base64Data.indexOf(',') !== -1 ? base64Data.split(',')[1] : base64Data;
-  var folderKey = getProp_(PROP_KEYS.RIDER_PROFILE_FOLDER_ID) ? PROP_KEYS.RIDER_PROFILE_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
-  var fileId = savePrivateDriveFile_(
-    folderKey,
-    ctx.rider.RiderID,
-    ctx.rider.RiderID + '_PROFILE_' + (payload.FileName || 'photo.jpg'),
-    mimeType,
-    cleanBase64
-  );
-  updateRowObj_(FLEDX_SHEETS.RIDERS, ctx.rider._rowIndex, {
-    ProfilePhotoFileID: fileId,
-    UpdatedAt: nowDubai_()
-  });
-  var refreshed = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', ctx.rider.RiderID);
-  return jsonOk_('Profile photo uploaded.', { ProfilePhotoFileID: fileId, rider: sanitizeRider_(refreshed) });
-}
 
-function handleSubmitRequest_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var reqType = String(payload.RequestType || '').trim();
-  var desc = String(payload.Description || '').trim();
-  if (!reqType || !desc) {
-    return jsonErr_('Request Type and Description are required.');
-  }
-  var now = nowDubai_();
-  var reqId = generateId_('REQ');
-  appendRowObj_(FLEDX_SHEETS.REQUESTS, {
-    RequestID: reqId,
-    RiderID: ctx.rider.RiderID,
-    RequestType: reqType,
-    Description: desc,
-    RequestDate: now,
-    Status: 'PENDING',
-    AdminRemarks: '',
-    UpdatedAt: now
-  });
-  logActivity_('RIDER', ctx.rider.RiderID, 'SUBMIT_REQUEST', 'Submitted request ' + reqId + ' (' + reqType + ').');
-  return jsonOk_('Request submitted successfully.', { RequestID: reqId });
-}
+  var isViewer = roleUp === 'VIEWER';
 
-function handleGetMyRequests_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var rows = getAllRows_(FLEDX_SHEETS.REQUESTS).filter(function (r) {
-    return r.RiderID === ctx.rider.RiderID;
-  }).reverse();
-  return jsonOk_('Requests loaded.', rows);
-}
-
-function handleGetMyNotifications_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS).filter(function (n) {
-    return n.RiderID === ctx.rider.RiderID;
-  }).reverse();
-  return jsonOk_('Notifications loaded.', rows);
-}
-
-function handleMarkNotificationRead_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var notifId = String(payload.NotificationID || '').trim();
-  var notif = findRowObj_(FLEDX_SHEETS.NOTIFICATIONS, 'NotificationID', notifId);
-  if (!notif || notif.RiderID !== ctx.rider.RiderID) {
-    return jsonErr_('Notification not found.');
-  }
-  updateRowObj_(FLEDX_SHEETS.NOTIFICATIONS, notif._rowIndex, { IsRead: 'TRUE' });
-  return jsonOk_('Notification marked as read.', null);
-}
-
-/****************************************
- * MODULE: Bike.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Bike Assignment, Mulkiya Access & History
- */
-
-function getActiveBikeForRider_(riderId) {
-  var targetRid = String(riderId || '').trim().toUpperCase();
-  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
-  var active = null;
-  for (var i = 0; i < assignments.length; i++) {
-    if (
-      String(assignments[i].RiderID || '').trim().toUpperCase() === targetRid &&
-      String(assignments[i].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
-    ) {
-      active = assignments[i];
-      break;
-    }
-  }
-  if (!active) return null;
-  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', active.BikeID);
-  if (!bike) return null;
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
-  return {
-    AssignmentID: active.AssignmentID,
-    AssignedDate: active.AssignedDate,
-    AssignmentStatus: active.AssignmentStatus,
-    BikeID: bike.BikeID,
-    BikeBrand: bike.BikeBrand,
-    BikeModel: bike.BikeModel,
-    RegistrationNumber: bike.RegistrationNumber,
-    BikeOwner: bike.BikeOwner,
-    WorkLocation: bike.WorkLocation,
-    CurrentKM: Number(bike.CurrentKM || 0),
-    BikeStatus: bike.BikeStatus,
-    HasMulkiya: Boolean(bike.MulkiyaFileID),
-    MulkiyaExpiry: bike.MulkiyaExpiry || '',
-    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
-    Mulkiya_Status: info.Mulkiya_Status,
-    Days_To_Expiry: info.Days_To_Expiry,
-    Indicator_Color: info.Indicator_Color
-  };
-}
-
-function handleGetCurrentAssignedBike_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var bike = getActiveBikeForRider_(ctx.rider.RiderID);
-  return jsonOk_('Assigned bike loaded.', bike);
-}
-
-function handleGetBikeMulkiya_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var activeBike = getActiveBikeForRider_(ctx.rider.RiderID);
-  if (!activeBike) {
-    return jsonErr_('No active bike assigned. Mulkiya access is restricted.');
-  }
-  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
-  if (!bike || !bike.MulkiyaFileID) {
-    return jsonErr_('Mulkiya has not been uploaded for this bike yet.');
-  }
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
-  var file = DriveApp.getFileById(bike.MulkiyaFileID);
-  var blob = file.getBlob();
-  return jsonOk_('Mulkiya loaded securely.', {
-    BikeID: bike.BikeID,
-    RegistrationNumber: bike.RegistrationNumber,
-    MulkiyaExpiry: bike.MulkiyaExpiry,
-    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
-    Mulkiya_Status: info.Mulkiya_Status,
-    Days_To_Expiry: info.Days_To_Expiry,
-    Indicator_Color: info.Indicator_Color,
-    FileName: file.getName(),
-    MimeType: blob.getContentType(),
-    Base64Data: Utilities.base64Encode(blob.getBytes())
-  });
-}
-
-function handleGetBikeHistory_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderId = ctx.rider.RiderID;
-  var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER).filter(function (h) {
-    return h.RiderID === riderId;
-  });
-  var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING).filter(function (r) {
-    return r.RiderID === riderId;
-  });
-  return jsonOk_('Bike history loaded.', {
-    handovers: handovers.reverse(),
-    receivings: receivings.reverse()
-  });
-}
-
-function handleGetCompleteBikeInventory_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var tombMap = getActiveTombstoneMapGas_();
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
-    return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
-      !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE');
-  });
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
-  var riderById = {};
-  for (var r = 0; r < riders.length; r++) {
-    riderById[String(riders[r].RiderID || '').trim().toUpperCase()] = riders[r];
-  }
-  var activeByBike = {};
-  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
-  for (var a = 0; a < assignments.length; a++) {
-    if (String(assignments[a].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE') {
-      activeByBike[String(assignments[a].BikeID || '').trim().toUpperCase()] = assignments[a];
-    }
-  }
-  var damages = [];
+  // Share Central Drive Folder (Super Admin only when explicitly enabled)
   try {
-    damages = getAllRows_(FLEDX_SHEETS.BIKE_DAMAGE).filter(function (d) {
-      return String(d.Is_Deleted || '').trim().toUpperCase() !== 'TRUE';
-    });
-  } catch (e) {}
-  var oilRows = [];
-  try { oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE); } catch (e) {}
-  var maintRows = [];
-  try { maintRows = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY); } catch (e) {}
-  var historyRows = [];
-  try { historyRows = getAllRows_(FLEDX_SHEETS.BIKE_HISTORY); } catch (e) {}
-  var transferRows = [];
-  try { transferRows = getAllRows_(FLEDX_SHEETS.PARKING_TRANSFERS); } catch (e) {}
-
-  var allItems = [];
-  for (var i = 0; i < bikes.length; i++) {
-    var b = bikes[i];
-    var bid = String(b.BikeID || '').trim().toUpperCase();
-    var active = activeByBike[bid] || null;
-    var rId = active ? String(active.RiderID || '').trim().toUpperCase() : '';
-    var rider = rId ? (riderById[rId] || null) : null;
-    var bikeDamages = damages.filter(function (d) {
-      return String(d.BikeID || '').trim().toUpperCase() === bid;
-    });
-    var openDamages = bikeDamages.filter(function (d) {
-      return String(d.Status || 'OPEN').trim().toUpperCase() !== 'RESOLVED';
-    });
-    var damageStatus = openDamages.length > 0 ? 'OPEN_DAMAGE' : (bikeDamages.length > 0 ? 'RESOLVED' : 'NONE');
-    var latestMaint = null;
-    for (var m = maintRows.length - 1; m >= 0; m--) {
-      if (String(maintRows[m].BikeID || '').trim().toUpperCase() === bid) {
-        latestMaint = maintRows[m];
-        break;
-      }
-    }
-    var latestOil = null;
-    for (var o = oilRows.length - 1; o >= 0; o--) {
-      if (String(oilRows[o].BikeID || '').trim().toUpperCase() === bid) {
-        latestOil = oilRows[o];
-        break;
-      }
-    }
-    var bHist = historyRows.filter(function (h) {
-      return String(h.BikeID || '').trim().toUpperCase() === bid;
-    }).reverse();
-    var bTrans = transferRows.filter(function (t) {
-      return String(t.BikeID || '').trim().toUpperCase() === bid;
-    }).reverse();
-
-    allItems.push({
-      BikeID: String(b.BikeID || ''),
-      RegistrationNumber: String(b.RegistrationNumber || ''),
-      BikeBrand: String(b.BikeBrand || ''),
-      BikeModel: String(b.BikeModel || ''),
-      BikeOwner: String(b.BikeOwner || ''),
-      WorkLocation: String(b.WorkLocation || ''),
-      ParkingLocation: String(b.ParkingLocation || ''),
-      BikeStatus: String(b.BikeStatus || 'AVAILABLE').toUpperCase(),
-      CurrentKM: Number(b.CurrentKM || 0),
-      CurrentRiderID: rId,
-      CurrentRiderName: String((active && active.RiderName) || (rider && rider.FullName) || ''),
-      CurrentRiderMobile: String((rider && rider.Mobile) || ''),
-      Project: String((rider && rider.Project) || ''),
-      DamageStatus: damageStatus,
-      DamageCount: openDamages.length,
-      CurrentMechanicName: String((latestMaint && (latestMaint.MechanicName || latestMaint.Mechanic_Name)) || ''),
-      CurrentRepairWork: String((latestMaint && (latestMaint.WorkDone || latestMaint.IssueDescription)) || ''),
-      LastServiceDate: String((latestOil && (latestOil.ServiceDate || latestOil.RequestDate)) || (latestMaint && latestMaint.ServiceDate) || ''),
-      LastServiceKM: (latestOil && latestOil.OdometerKM !== '') ? Number(latestOil.OdometerKM) : null,
-      MulkiyaExpiry: String(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date || ''),
-      Damages: bikeDamages,
-      Transfers: bTrans,
-      History: bHist
-    });
-  }
-
-  var filters = (payload && payload.filters) || {};
-  var q = String(filters.search || '').trim().toLowerCase();
-  var filtered = allItems.filter(function (item) {
-    if (filters.location && filters.location !== 'all' && String(item.WorkLocation).toUpperCase() !== String(filters.location).toUpperCase()) return false;
-    if (filters.parking && filters.parking !== 'all' && String(item.ParkingLocation).toUpperCase() !== String(filters.parking).toUpperCase()) return false;
-    if (filters.project && filters.project !== 'all' && String(item.Project).toUpperCase() !== String(filters.project).toUpperCase()) return false;
-    if (filters.brand && filters.brand !== 'all' && String(item.BikeBrand).toUpperCase() !== String(filters.brand).toUpperCase()) return false;
-    if (filters.owner && filters.owner !== 'all' && String(item.BikeOwner).toUpperCase() !== String(filters.owner).toUpperCase()) return false;
-    if (filters.bikeStatus && filters.bikeStatus !== 'all' && String(item.BikeStatus).toUpperCase() !== String(filters.bikeStatus).toUpperCase()) return false;
-    if (filters.damageStatus && filters.damageStatus !== 'all' && String(item.DamageStatus).toUpperCase() !== String(filters.damageStatus).toUpperCase()) return false;
-    if (filters.mechanic && String(item.CurrentMechanicName).toLowerCase().indexOf(String(filters.mechanic).toLowerCase()) === -1) return false;
-    if (q) {
-      var hay = [item.BikeID, item.RegistrationNumber, item.BikeBrand, item.BikeOwner, item.WorkLocation, item.ParkingLocation, item.CurrentRiderID, item.CurrentRiderName, item.Project, item.CurrentMechanicName].join(' ').toLowerCase();
-      if (hay.indexOf(q) === -1) return false;
-    }
-    return true;
-  });
-
-  var uniq = function (arr) {
-    var seen = {};
-    var out = [];
-    for (var k = 0; k < arr.length; k++) {
-      var v = String(arr[k] || '').trim();
-      if (v && !seen[v]) { seen[v] = true; out.push(v); }
-    }
-    return out.sort();
-  };
-
-  return jsonOk_('Complete bike inventory loaded.', {
-    items: filtered,
-    totalCount: allItems.length,
-    filteredCount: filtered.length,
-    facets: {
-      locations: uniq(allItems.map(function (i) { return i.WorkLocation; })),
-      parkings: uniq(allItems.map(function (i) { return i.ParkingLocation; })),
-      projects: uniq(allItems.map(function (i) { return i.Project; })),
-      brands: uniq(allItems.map(function (i) { return i.BikeBrand; })),
-      owners: uniq(allItems.map(function (i) { return i.BikeOwner; })),
-      statuses: uniq(allItems.map(function (i) { return i.BikeStatus; })),
-      mechanics: uniq(allItems.map(function (i) { return i.CurrentMechanicName; }))
-    }
-  });
-}
-
-function handleSubmitParkingTransfer_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
-    var toParking = String(payload.ToParking || '').trim().toUpperCase();
-    var toLocation = String(payload.ToLocation || toParking).trim().toUpperCase();
-    if (!bikeId) return jsonErr_('Please select a bike.');
-    if (!toParking) return jsonErr_('Destination parking location is required.');
-    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
-    if (!bike) return jsonErr_('Bike not found.');
-
-    var fromParking = String(bike.ParkingLocation || '').trim();
-    var fromLocation = String(bike.WorkLocation || '').trim();
-    var fromStatus = String(bike.BikeStatus || '');
-    var transferId = generateId_('PTR');
-    var now = nowDubai_();
-    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
-    var rec = {
-      Transfer_ID: transferId,
-      BikeID: String(bike.BikeID),
-      RegistrationNumber: String(bike.RegistrationNumber || ''),
-      From_Parking: fromParking,
-      To_Parking: toParking,
-      From_Location: fromLocation,
-      To_Location: toLocation,
-      Transfer_Date: String(payload.TransferDate || todayDubai_()),
-      Transfer_Time: String(payload.TransferTime || now.slice(11, 16)),
-      Reason: String(payload.Reason || '').trim(),
-      Condition_Notes: String(payload.ConditionNotes || '').trim(),
-      PhotoFileIDs: '',
-      Transferred_By: actor,
-      created_at: now,
-      updated_at: now,
-      updated_by: actor
-    };
-    ensureSheetWithHeaders_(FLEDX_SHEETS.PARKING_TRANSFERS);
-    appendRowObj_(FLEDX_SHEETS.PARKING_TRANSFERS, rec);
-
-    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
-    })[0];
-    var nextStatus = fromStatus;
-    if (!activeAsn && fromStatus.toUpperCase() !== 'MAINTENANCE' && fromStatus.toUpperCase() !== 'DAMAGED') {
-      nextStatus = 'PARKING';
-    }
-    updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, {
-      ParkingLocation: toParking,
-      WorkLocation: toLocation,
-      BikeStatus: nextStatus,
-      UpdatedAt: now
-    });
-    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_HISTORY);
-    appendRowObj_(FLEDX_SHEETS.BIKE_HISTORY, {
-      History_ID: generateId_('BHIS'),
-      BikeID: String(bike.BikeID),
-      RegistrationNumber: String(bike.RegistrationNumber || ''),
-      Event_Type: 'PARKING_TRANSFER',
-      Event_Date: rec.Transfer_Date,
-      Reference_ID: transferId,
-      RiderID: '',
-      RiderName: '',
-      Mechanic_ID: '',
-      Mechanic_Name: '',
-      From_Location: fromParking || fromLocation,
-      To_Location: toParking,
-      From_Status: fromStatus,
-      To_Status: nextStatus,
-      Odometer_KM: bike.CurrentKM || '',
-      Summary: 'Parking transfer: ' + (fromParking || fromLocation || '—') + ' -> ' + toParking,
-      Details: [rec.Reason, rec.Condition_Notes].filter(Boolean).join(' · '),
-      PhotoFileIDs: '',
-      created_at: now,
-      updated_at: now,
-      updated_by: actor
-    });
-    logActivity_('ADMIN', actor, 'PARKING_TRANSFER', bike.BikeID + ': ' + (fromParking || '—') + ' -> ' + toParking);
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'PARKING_TRANSFER', transferId, actor);
-    }
-    return jsonOk_('Bike ' + bike.RegistrationNumber + ' transferred to ' + toParking + '.', rec);
-  });
-}
-
-function handleSubmitBikeDamageReport_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
-    if (!bikeId) return jsonErr_('Please select a bike.');
-    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
-    if (!bike) return jsonErr_('Bike not found.');
-
-    var areas = Array.isArray(payload.DamageAreas) ? payload.DamageAreas.join(', ') : String(payload.DamageAreas || '').trim();
-    var description = String(payload.Description || '').trim();
-    if (!areas && !description) return jsonErr_('Please select damage areas or describe the damage.');
-
-    var damageId = generateId_('DMG');
-    var now = nowDubai_();
-    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
-    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
-    })[0];
-    var nextRaw = String(payload.NextBikeStatus || '').trim().toUpperCase();
-    var nextStatus = ['DAMAGED', 'MAINTENANCE', 'PARKING', 'AVAILABLE'].indexOf(nextRaw) !== -1 ? nextRaw : '';
-    var prevStatus = String(bike.BikeStatus || '');
-
-    var rec = {
-      Damage_ID: damageId,
-      BikeID: String(bike.BikeID),
-      RegistrationNumber: String(bike.RegistrationNumber || ''),
-      RiderID: String(payload.RiderID || (activeAsn && activeAsn.RiderID) || ''),
-      RiderName: String(payload.RiderName || (activeAsn && activeAsn.RiderName) || ''),
-      Damage_Date: String(payload.DamageDate || todayDubai_()),
-      Severity: String(payload.Severity || 'Minor').trim(),
-      Damage_Areas: areas,
-      Description: description,
-      Action_Required: String(payload.ActionRequired || 'Workshop Review').trim(),
-      NextBikeStatus: nextStatus || prevStatus,
-      PhotoFileIDs: '',
-      Status: 'OPEN',
-      Reported_By: actor,
-      Resolved_By: '',
-      Resolved_At: '',
-      created_at: now,
-      updated_at: now,
-      updated_by: actor,
-      Is_Deleted: 'FALSE'
-    };
-    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_DAMAGE);
-    appendRowObj_(FLEDX_SHEETS.BIKE_DAMAGE, rec);
-    if (nextStatus) {
-      updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, { BikeStatus: nextStatus, UpdatedAt: now });
-    }
-    logActivity_('ADMIN', actor, 'BIKE_DAMAGE', bike.BikeID + ' (' + rec.Severity + '): ' + areas);
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'BIKE_DAMAGE', damageId, actor);
-    }
-    return jsonOk_('Damage report ' + damageId + ' recorded for ' + bike.RegistrationNumber + '.', rec);
-  });
-}
-
-/****************************************
- * MODULE: Documents.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Private Document Upload & Secure Retrieval
- */
-
-function handleUploadDocument_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var docType = String(payload.DocumentType || '').trim().toUpperCase();
-  var fileName = String(payload.FileName || 'document.jpg').trim();
-  var mimeType = String(payload.MimeType || '').trim();
-  var base64Data = String(payload.Base64Data || '').trim();
-  var expiryDate = String(payload.ExpiryDate || '').trim();
-
-  if (['EMIRATES_ID', 'DRIVING_LICENCE'].indexOf(docType) === -1) {
-    return jsonErr_('Riders may only upload EMIRATES_ID or DRIVING_LICENCE.');
-  }
-  if (!base64Data || !mimeType) {
-    return jsonErr_('File payload and MIME type are required.');
-  }
-
-  var now = nowDubai_();
-  var docId = generateId_('DOC');
-  var uploaded = savePrivateDriveFileWithMeta_(
-    PROP_KEYS.DOCS_FOLDER_ID,
-    ctx.rider.RiderID,
-    ctx.rider.RiderID + '_' + docType + '_' + fileName,
-    mimeType,
-    base64Data,
-    {
-      fileType: docType,
-      relatedRecordId: docId,
-      relatedRiderId: ctx.rider.RiderID,
-      uploadedBy: ctx.rider.RiderID,
-      documentStatus: 'PENDING'
-    }
-  );
-
-  appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
-    DocumentID: docId,
-    RiderID: ctx.rider.RiderID,
-    BikeID: '',
-    DocumentType: docType,
-    DriveFileID: uploaded.fileId,
-    File_ID: uploaded.fileId,
-    Drive_View_Link: uploaded.driveViewLink,
-    Drive_Download_Link: uploaded.driveDownloadLink,
-    FileName: fileName,
-    UploadDate: now,
-    ExpiryDate: expiryDate,
-    ReviewStatus: 'PENDING',
-    Document_Status: 'PENDING',
-    IsReplaced: 'FALSE',
-    PreviousDocumentID: '',
-    ReplacedByDocID: '',
-    ReplacedBy: '',
-    ReplacedAt: '',
-    AdminRemarks: '',
-    ReviewedBy: '',
-    ReviewedAt: ''
-  });
-
-  logActivity_('RIDER', ctx.rider.RiderID, 'DOCUMENT_UPLOAD', 'Uploaded ' + docType + ' (' + docId + ').');
-  return jsonOk_('Document uploaded securely and queued for Admin review.', {
-    DocumentID: docId,
-    File_ID: uploaded.fileId,
-    Drive_View_Link: uploaded.driveViewLink,
-    ReviewStatus: 'PENDING'
-  });
-}
-
-function handleGetMyDocuments_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var docs = getAllRows_(FLEDX_SHEETS.DOCUMENTS).filter(function (d) {
-    return d.RiderID === ctx.rider.RiderID && d.DocumentType !== 'MULKIYA' && String(d.IsReplaced || '').toUpperCase() !== 'TRUE';
-  }).reverse();
-  return jsonOk_('Documents loaded.', docs);
-}
-
-function handleGetDocumentSecurely_(payload) {
-  var sess = getSession_(payload && payload.token);
-  if (!sess) return jsonErr_('UNAUTHORIZED');
-  var docId = String(payload.DocumentID || '').trim();
-  var doc = findRowObj_(FLEDX_SHEETS.DOCUMENTS, 'DocumentID', docId);
-  if (!doc) return jsonErr_('Document not found.');
-
-  if (sess.type === 'RIDER') {
-    if (doc.DocumentType === 'MULKIYA') {
-      var activeBike = getActiveBikeForRider_(sess.subjectId);
-      if (!activeBike || activeBike.BikeID !== doc.BikeID) {
-        return jsonErr_('FORBIDDEN: You do not have active assignment access to this Mulkiya.');
-      }
-    } else if (doc.RiderID !== sess.subjectId) {
-      return jsonErr_('FORBIDDEN: You may only access your own documents.');
-    }
-  } else if (sess.type !== 'ADMIN') {
-    return jsonErr_('UNAUTHORIZED');
-  }
-
-  var file = DriveApp.getFileById(doc.DriveFileID);
-  var blob = file.getBlob();
-  return jsonOk_('Document retrieved securely.', {
-    DocumentID: doc.DocumentID,
-    FileName: doc.FileName || file.getName(),
-    MimeType: blob.getContentType(),
-    Base64Data: Utilities.base64Encode(blob.getBytes())
-  });
-}
-
-/****************************************
- * MODULE: OilChange.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — 3-Stage Request & Approval Oil Change Workflow (Apps Script)
- * Stage 1: Rider submits Current KM -> PENDING_ADMIN_APPROVAL -> Admin ACCEPT/REJECT -> APPROVED_WAITING_MECHANIC / REJECTED
- * Stage 2: Oil Change Mechanic accepts -> MECHANIC_ACCEPTED -> starts -> SERVICE_IN_PROGRESS -> completes with invoice -> COMPLETED_PENDING_ADMIN_VERIFICATION
- * Stage 3: Admin Final Verification -> COMPLETED (updates Last Approved KM) / RETURNED_FOR_CORRECTION
- */
-
-var ACTIVE_OIL_STATUSES_ = {
-  PENDING_ADMIN_APPROVAL: true,
-  APPROVED_WAITING_MECHANIC: true,
-  MECHANIC_ACCEPTED: true,
-  SERVICE_IN_PROGRESS: true,
-  COMPLETED_PENDING_ADMIN_VERIFICATION: true,
-  RETURNED_FOR_CORRECTION: true
-};
-
-function normalizePlate_(val) {
-  return String(val || '').replace(/\s+/g, '').toUpperCase();
-}
-
-function mapLegacyOilStatus_(raw) {
-  var s = String(raw || '').trim().toUpperCase();
-  if (s === 'PENDING') return 'PENDING_ADMIN_APPROVAL';
-  if (s === 'APPROVED') return 'COMPLETED';
-  return s || 'PENDING_ADMIN_APPROVAL';
-}
-
-function findOilRowById_(reqId) {
-  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
-  var target = String(reqId || '').trim();
-  for (var i = 0; i < rows.length; i++) {
-    var id = String(rows[i].Request_ID || rows[i].RequestID || '').trim();
-    if (id === target) return rows[i];
-  }
-  return null;
-}
-
-function enrichOilChangeRow_(raw) {
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
-  var mechs = getAllRows_(FLEDX_SHEETS.MECHANICS);
-
-  var reqId = String(raw.Request_ID || raw.RequestID || '').trim();
-  var riderId = String(raw.Rider_ID || raw.RiderID || '').trim();
-  var bikeId = String(raw.Bike_ID || raw.BikeID || '').trim();
-  var wf = mapLegacyOilStatus_(raw.Workflow_Status || raw.RequestStatus);
-  var mechId = String(raw.Mechanic_ID || '').trim().toUpperCase();
-
-  var rider = riders.filter(function (r) { return String(r.RiderID).toUpperCase() === riderId.toUpperCase(); })[0] || {};
-  var bike = bikes.filter(function (b) { return String(b.BikeID).toUpperCase() === bikeId.toUpperCase(); })[0] || {};
-  var mech = mechId ? (mechs.filter(function (m) { return String(m.MechanicID).toUpperCase() === mechId; })[0] || {}) : {};
-
-  var submittedKm = Number(raw.Submitted_Current_KM !== undefined && raw.Submitted_Current_KM !== '' ? raw.Submitted_Current_KM : (raw.SubmittedKM || 0));
-  var lastApprovedKm = Number(raw.Last_Approved_Service_KM !== undefined && raw.Last_Approved_Service_KM !== '' ? raw.Last_Approved_Service_KM : (raw.PreviousServiceKM || 0));
-  var diffKm = Number(raw.KM_Difference !== undefined && raw.KM_Difference !== '' ? raw.KM_Difference : Math.max(0, submittedKm - lastApprovedKm));
-  var oilLimitRaw = Number(raw.Oil_Interval_Limit_KM || 1500);
-  var oilLimitKm = (isFinite(oilLimitRaw) && oilLimitRaw > 0) ? Math.round(oilLimitRaw) : 1500;
-  var actualKmVal = raw.Actual_Service_KM !== undefined && raw.Actual_Service_KM !== '' ? Number(raw.Actual_Service_KM) : '';
-  var nextBaseKm = (actualKmVal !== '' && Number(actualKmVal) > 0) ? Number(actualKmVal) : submittedKm;
-  var nextOilChangeKm = nextBaseKm + oilLimitKm;
-  var invoiceFileId = String(raw.Invoice_Drive_File_ID || raw.InvoiceDriveFileID || '');
-
-  return {
-    Request_ID: reqId,
-    RequestID: reqId,
-    Rider_ID: riderId,
-    RiderID: riderId,
-    Rider_Name: String(raw.Rider_Name || raw.RiderName || rider.FullName || riderId),
-    RiderName: String(raw.Rider_Name || raw.RiderName || rider.FullName || riderId),
-    Bike_ID: bikeId,
-    BikeID: bikeId,
-    Registration_Number: String(raw.Registration_Number || raw.RegistrationNumber || bike.RegistrationNumber || ''),
-    RegistrationNumber: String(raw.Registration_Number || raw.RegistrationNumber || bike.RegistrationNumber || ''),
-    Submitted_Current_KM: submittedKm,
-    SubmittedKM: submittedKm,
-    Last_Approved_Service_KM: lastApprovedKm,
-    PreviousServiceKM: lastApprovedKm,
-    KM_Difference: diffKm,
-    DrivenKM: diffKm,
-    Oil_Interval_Limit_KM: oilLimitKm,
-    Next_Oil_Change_KM: nextOilChangeKm,
-    NextServiceKM: nextOilChangeKm,
-    Request_Date: String(raw.Request_Date || ''),
-    Request_Time: String(raw.Request_Time || ''),
-    RequestDate: String(raw.Request_Date ? (raw.Request_Date + ' ' + (raw.Request_Time || '')) : (raw.RequestDate || '')),
-    Admin_Status: String(raw.Admin_Status || (wf === 'PENDING_ADMIN_APPROVAL' ? 'PENDING' : (wf === 'REJECTED' ? 'REJECTED' : 'APPROVED'))),
-    Admin_ID: String(raw.Admin_ID || raw.ApprovedBy || ''),
-    Admin_Approval_Date: String(raw.Admin_Approval_Date || raw.ApprovalDate || ''),
-    Rejection_Reason: String(raw.Rejection_Reason || ''),
-    Mechanic_ID: mechId,
-    Mechanic_Name: String(raw.Mechanic_Name || mech.FullName || ''),
-    Mechanic_Assigned_Date: String(raw.Mechanic_Assigned_Date || ''),
-    Service_Start_Time: String(raw.Service_Start_Time || ''),
-    Actual_Service_KM: raw.Actual_Service_KM !== undefined && raw.Actual_Service_KM !== '' ? Number(raw.Actual_Service_KM) : '',
-    Service_Completion_Date: String(raw.Service_Completion_Date || ''),
-    Oil_Type: String(raw.Oil_Type || ''),
-    Oil_Quantity: String(raw.Oil_Quantity || ''),
-    Service_Remarks: String(raw.Service_Remarks || ''),
-    Invoice_Drive_File_ID: invoiceFileId,
-    InvoiceDriveFileID: invoiceFileId,
-    Final_Admin_Status: String(raw.Final_Admin_Status || (wf === 'COMPLETED' ? 'APPROVED' : (wf === 'RETURNED_FOR_CORRECTION' ? 'REJECTED' : 'PENDING'))),
-    Final_Admin_ID: String(raw.Final_Admin_ID || ''),
-    Final_Approval_Date: String(raw.Final_Approval_Date || ''),
-    Final_Rejection_Reason: String(raw.Final_Rejection_Reason || ''),
-    Updated_At: String(raw.Updated_At || ''),
-    Workflow_Status: wf,
-    RequestStatus: wf,
-    InvoiceNumber: String(raw.Invoice_Number || raw.InvoiceNumber || ''),
-    Invoice_Number: String(raw.Invoice_Number || raw.InvoiceNumber || ''),
-    Invoice_ID: String(raw.Invoice_ID || ''),
-    Parts_Total_AED: Number(raw.Parts_Total_AED || 0),
-    Labour_Charge_AED: Number(raw.Labour_Charge_AED || 0),
-    Additional_Charges_AED: Number(raw.Additional_Charges_AED || 0),
-    Discount_AED: Number(raw.Discount_AED || 0),
-    Grand_Total_AED: Number(raw.Grand_Total_AED || 0),
-    PartUsage: getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (u) {
-      return String(u.Request_ID || '').trim() === reqId;
-    }),
-    InvoiceRecord: getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (inv) {
-      return String(inv.Request_ID || '').trim() === reqId;
-    })[0] || null,
-    OtherPartRequests: getAllRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS).filter(function (op) {
-      return String(op.Request_ID || '').trim() === reqId;
-    }),
-    RiderFullName: rider.FullName || raw.Rider_Name || riderId,
-    RiderMobile: rider.Mobile || '',
-    RiderProject: rider.Project || '',
-    RiderLocation: rider.WorkLocation || '',
-    RiderPhotoFileID: rider.ProfilePhotoFileID || '',
-    BikeBrand: bike.BikeBrand || '',
-    BikeModel: bike.BikeModel || '',
-    BikeOwner: bike.BikeOwner || '',
-    BikeLocation: bike.WorkLocation || '',
-    BikeRegistration: bike.RegistrationNumber || raw.Registration_Number || '',
-    MechanicName: mech.FullName || raw.Mechanic_Name || '',
-    MechanicMobile: mech.Mobile || '',
-    MechanicWorkshop: mech.Workshop || ''
-  };
-}
-
-function resolveLatestBaseline_(bikeId, registrationNumber, currentBikeKm) {
-  var targetPlate = normalizePlate_(registrationNumber);
-  var candidates = [];
-
-  var baselineRows = getAllRows_(FLEDX_SHEETS.OIL_BASELINE_KM);
-  for (var i = 0; i < baselineRows.length; i++) {
-    var entry = baselineRows[i];
-    var matches = (targetPlate && normalizePlate_(entry.RegistrationNumber) === targetPlate) || (bikeId && entry.BikeID === bikeId);
-    if (!matches) continue;
-    var dStr = String(entry.ServiceDate || entry.CreatedAt || todayDubai_()).slice(0, 10);
-    candidates.push({
-      km: Number(entry.OldKM || 0),
-      dateOnly: dStr,
-      timestamp: String(entry.CreatedAt || dStr + ' 00:00:00'),
-      source: 'BASELINE_SHEET',
-      notes: String(entry.Notes || '')
-    });
-  }
-
-  var oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
-  for (var j = 0; j < oilRows.length; j++) {
-    var row = oilRows[j];
-    var wf = mapLegacyOilStatus_(row.Workflow_Status || row.RequestStatus);
-    if (wf !== 'COMPLETED') continue; // Strictly ONLY final-verified COMPLETED records
-    var rowPlate = normalizePlate_(row.Registration_Number || row.RegistrationNumber);
-    var matchesOil = (targetPlate && rowPlate === targetPlate) || (bikeId && String(row.Bike_ID || row.BikeID) === bikeId);
-    if (!matchesOil) continue;
-    var verifiedKm = Number(row.Actual_Service_KM || row.Submitted_Current_KM || row.SubmittedKM || 0);
-    var tsStr = String(row.Final_Approval_Date || row.Service_Completion_Date || row.ApprovalDate || nowDubai_());
-    candidates.push({
-      km: verifiedKm,
-      dateOnly: tsStr.slice(0, 10),
-      timestamp: tsStr,
-      source: 'APPROVED_OIL',
-      notes: 'Verified service ' + (row.Request_ID || row.RequestID)
-    });
-  }
-
-  if (candidates.length === 0) {
-    return { km: Number(currentBikeKm || 0), date: todayDubai_(), source: 'BIKE_DEFAULT', notes: 'Bike default odometer' };
-  }
-
-  candidates.sort(function (a, b) {
-    if (a.dateOnly !== b.dateOnly) return b.dateOnly.localeCompare(a.dateOnly);
-    if (a.timestamp !== b.timestamp) return b.timestamp.localeCompare(a.timestamp);
-    return b.km - a.km;
-  });
-
-  var latest = candidates[0];
-  return { km: latest.km, date: latest.dateOnly, source: latest.source, notes: latest.notes };
-}
-
-function computeOilThresholds_(bikeId, registrationNumber, currentBikeKm) {
-  var settings = getSettingsMap_();
-  var allowDuplicate = String(settings.ALLOW_DUPLICATE_OIL_REQUESTS || 'FALSE').toUpperCase() === 'TRUE';
-  var baseline = resolveLatestBaseline_(bikeId, registrationNumber, currentBikeKm);
-  var targetPlate = normalizePlate_(registrationNumber);
-
-  var oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE).filter(function (r) {
-    var rBikeId = String(r.Bike_ID || r.BikeID || '');
-    var rPlate = normalizePlate_(r.Registration_Number || r.RegistrationNumber);
-    return rBikeId === bikeId || (targetPlate && rPlate === targetPlate);
-  });
-
-  var activeRow = null;
-  for (var i = oilRows.length - 1; i >= 0; i--) {
-    var wf = mapLegacyOilStatus_(oilRows[i].Workflow_Status || oilRows[i].RequestStatus);
-    if (ACTIVE_OIL_STATUSES_[wf]) {
-      activeRow = oilRows[i];
-      break;
-    }
-  }
-
-  var oilIntervalRaw = Number(settings.OIL_SERVICE_INTERVAL || 1500);
-  var oilIntervalKm = (isFinite(oilIntervalRaw) && oilIntervalRaw > 0) ? Math.round(oilIntervalRaw) : 1500;
-  return {
-    lastApprovedKm: baseline.km,
-    lastApprovedDate: baseline.date,
-    baselineSource: baseline.source,
-    baselineNotes: baseline.notes,
-    oilIntervalKm: oilIntervalKm,
-    allowDuplicateRequests: allowDuplicate,
-    hasActiveRequest: Boolean(activeRow),
-    hasPendingRequest: Boolean(activeRow),
-    activeRequest: activeRow ? enrichOilChangeRow_(activeRow) : null,
-    currency: settings.CURRENCY || 'AED'
-  };
-}
-
-function handleGetOilChangeStatus_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var bike = getActiveBikeForRider_(ctx.rider.RiderID);
-  if (!bike) {
-    return jsonOk_('No active bike assigned.', { hasBike: false, rider: sanitizeRider_(ctx.rider) });
-  }
-  var rules = computeOilThresholds_(bike.BikeID, bike.RegistrationNumber, bike.CurrentKM);
-  // Hide Old KM before the rider submits a request to Admin
-  var riderRules = {
-    oilIntervalKm: rules.oilIntervalKm,
-    allowDuplicateRequests: rules.allowDuplicateRequests,
-    hasActiveRequest: rules.hasActiveRequest,
-    hasPendingRequest: rules.hasPendingRequest,
-    activeRequest: rules.activeRequest,
-    currency: rules.currency
-  };
-  return jsonOk_('Oil change status loaded.', {
-    hasBike: true,
-    rider: sanitizeRider_(ctx.rider),
-    bike: bike,
-    rules: riderRules
-  });
-}
-
-function handleSubmitOilChangeRequest_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var rawKm = payload.Submitted_Current_KM !== undefined ? payload.Submitted_Current_KM : payload.SubmittedKM;
-  var submittedKm = Number(rawKm);
-  if (rawKm === '' || rawKm === undefined || rawKm === null || isNaN(submittedKm) || submittedKm < 0) {
-    return jsonErr_('Please enter a valid numeric current KM.');
-  }
-
-  return withLock_(function () {
-    var bike = getActiveBikeForRider_(ctx.rider.RiderID);
-    if (!bike) {
-      return jsonErr_('No active bike assigned to your account.');
-    }
-    if (payload.BikeID && String(payload.BikeID).trim().toUpperCase() !== String(bike.BikeID).toUpperCase()) {
-      return jsonErr_('FORBIDDEN: You can only request an oil change for your currently assigned bike.');
-    }
-    var rules = computeOilThresholds_(bike.BikeID, bike.RegistrationNumber, bike.CurrentKM);
-    if (rules.hasActiveRequest && !rules.allowDuplicateRequests) {
-      return jsonErr_('An active oil change request already exists for this bike.');
-    }
-    if (submittedKm < rules.lastApprovedKm) {
-      return jsonErr_('Current KM appears lower than the last verified service reading. Please check your odometer and try again.');
-    }
-
-    var delta = submittedKm - rules.lastApprovedKm;
-    var oilLimitKm = Number(rules.oilIntervalKm || 1500) || 1500;
-    var nextOilChangeKm = submittedKm + oilLimitKm;
-    var now = nowDubai_();
-    var reqDate = now.slice(0, 10);
-    var reqTime = now.slice(11, 19);
-    var reqId = generateId_('OIL');
-
-    appendRowObj_(FLEDX_SHEETS.OIL_CHANGE, {
-      Request_ID: reqId,
-      Rider_ID: ctx.rider.RiderID,
-      Bike_ID: bike.BikeID,
-      Submitted_Current_KM: submittedKm,
-      Last_Approved_Service_KM: rules.lastApprovedKm,
-      KM_Difference: delta,
-      Oil_Interval_Limit_KM: oilLimitKm,
-      Next_Oil_Change_KM: nextOilChangeKm,
-      NextServiceKM: nextOilChangeKm,
-      Request_Date: reqDate,
-      Request_Time: reqTime,
-      Admin_Status: 'PENDING',
-      Admin_ID: '',
-      Admin_Approval_Date: '',
-      Rejection_Reason: '',
-      Mechanic_ID: '',
-      Mechanic_Assigned_Date: '',
-      Service_Start_Time: '',
-      Actual_Service_KM: '',
-      Service_Completion_Date: '',
-      Oil_Type: '',
-      Oil_Quantity: '',
-      Service_Remarks: '',
-      Invoice_Drive_File_ID: '',
-      Final_Admin_Status: 'PENDING',
-      Final_Admin_ID: '',
-      Final_Approval_Date: '',
-      Final_Rejection_Reason: '',
-      Updated_At: now,
-      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
-      Rider_Name: ctx.rider.FullName,
-      Registration_Number: bike.RegistrationNumber,
-      Mechanic_Name: '',
-      Invoice_Number: ''
-    });
-
-    createNotification_('ADMIN', 'New Oil Change Request', ctx.rider.FullName + ' (' + ctx.rider.RiderID + ') requested oil change for ' + bike.RegistrationNumber + ' at ' + submittedKm + ' KM.', 'ADMIN_OIL_REQUEST');
-    logActivity_('RIDER', ctx.rider.RiderID, 'OIL_CHANGE_REQUEST', 'Submitted ' + reqId + ' at ' + submittedKm + ' KM (PENDING_ADMIN_APPROVAL).');
-    return jsonOk_('Oil change approval request sent to Admin.', {
-      Request_ID: reqId,
-      Workflow_Status: 'PENDING_ADMIN_APPROVAL'
-    });
-  });
-}
-
-function handleGetMyOilChangeRequests_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderUpper = String(ctx.rider.RiderID).toUpperCase();
-  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
-    .filter(function (r) {
-      return String(r.Rider_ID || r.RiderID || '').toUpperCase() === riderUpper;
-    })
-    .map(enrichOilChangeRow_)
-    .reverse();
-  return jsonOk_('Oil change requests loaded.', rows);
-}
-
-function handleGetMechanicOilRequests_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
-    .filter(function (r) {
-      var wf = mapLegacyOilStatus_(r.Workflow_Status || r.RequestStatus);
-      if (wf === 'PENDING_ADMIN_APPROVAL' || wf === 'REJECTED') return false;
-      return String(r.Mechanic_ID || '').trim().toUpperCase() === mechId;
-    })
-    .map(function (r) {
-      return sanitizeOilChangeForMechanic_(enrichOilChangeRow_(r));
-    })
-    .reverse();
-  return jsonOk_('Assigned oil change jobs loaded.', rows);
-}
-
-function handleMechanicAcceptOilJob_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  return withLock_(function () {
-    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
-    if (!oilRow) return jsonErr_('Oil change request not found.');
-    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
-    if (wf !== 'APPROVED_WAITING_MECHANIC') {
-      return jsonErr_('Job cannot be accepted in status ' + wf + '.');
-    }
-    var existingMech = String(oilRow.Mechanic_ID || '').trim().toUpperCase();
-    if (existingMech !== mechId) {
-      return jsonErr_('FORBIDDEN: Only the assigned mechanic can accept this oil change job.');
-    }
-    var now = nowDubai_();
-    var reqId = oilRow.Request_ID || oilRow.RequestID;
-    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
-      Mechanic_ID: mechId,
-      Mechanic_Name: ctx.mechanic.FullName || mechId,
-      Mechanic_Assigned_Date: String(oilRow.Mechanic_Assigned_Date || now),
-      Workflow_Status: 'MECHANIC_ACCEPTED',
-      Updated_At: now
-    });
-    upsertOilMechanicAssignment_({
-      requestId: reqId,
-      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
-      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
-      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
-      mechId: mechId,
-      mechName: ctx.mechanic.FullName || mechId,
-      assignedBy: oilRow.Admin_ID || 'ADMIN',
-      assignmentStatus: 'ACCEPTED'
-    });
-    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Mechanic Accepted Oil Service', 'Mechanic ' + ctx.mechanic.FullName + ' accepted your oil change request (' + reqId + ').', 'OIL_MECHANIC_ACCEPTED');
-    logActivity_(ctx.session.type, mechId, 'OIL_ACCEPT_JOB', 'Accepted oil job ' + reqId);
-    return jsonOk_('Oil change job accepted.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
-  });
-}
-
-function handleMechanicStartOilService_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  return withLock_(function () {
-    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
-    if (!oilRow) return jsonErr_('Oil change request not found.');
-    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
-      return jsonErr_('FORBIDDEN: Only the assigned mechanic can start this service.');
-    }
-    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
-    if (wf !== 'MECHANIC_ACCEPTED' && wf !== 'RETURNED_FOR_CORRECTION') {
-      return jsonErr_('Service cannot be started from status ' + wf + '.');
-    }
-    var now = nowDubai_();
-    var reqId = oilRow.Request_ID || oilRow.RequestID;
-    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
-      Service_Start_Time: String(oilRow.Service_Start_Time || now),
-      Workflow_Status: 'SERVICE_IN_PROGRESS',
-      Updated_At: now
-    });
-    upsertOilMechanicAssignment_({
-      requestId: reqId,
-      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
-      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
-      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
-      mechId: mechId,
-      mechName: ctx.mechanic.FullName || mechId,
-      assignedBy: oilRow.Admin_ID || 'ADMIN',
-      assignmentStatus: 'IN_PROGRESS'
-    });
-    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Oil Change Service Started', 'Mechanic ' + ctx.mechanic.FullName + ' started oil service.', 'OIL_SERVICE_STARTED');
-    logActivity_(ctx.session.type, mechId, 'OIL_START_SERVICE', 'Started oil service ' + reqId);
-    return jsonOk_('Oil service started.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
-  });
-}
-
-function handleMechanicCompleteOilService_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  return withLock_(function () {
-    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
-    if (!oilRow) return jsonErr_('Oil change request not found.');
-    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
-      return jsonErr_('FORBIDDEN: Only the assigned mechanic can complete this service.');
-    }
-    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
-    if (wf !== 'SERVICE_IN_PROGRESS' && wf !== 'RETURNED_FOR_CORRECTION') {
-      return jsonErr_('Service must be started before completion (current: ' + wf + ').');
-    }
-
-    var rawActual = payload.Actual_Service_KM !== undefined ? payload.Actual_Service_KM : payload.ActualServiceKM;
-    var actualKm = Number(rawActual);
-    var lastApprovedKm = Number(oilRow.Last_Approved_Service_KM || oilRow.PreviousServiceKM || 0);
-    if (rawActual === '' || rawActual === undefined || isNaN(actualKm) || actualKm <= 0) {
-      return jsonErr_('Actual Service KM is required.');
-    }
-    if (actualKm < lastApprovedKm) {
-      return jsonErr_('Actual Service KM (' + actualKm + ') cannot be lower than Last Approved Service KM (' + lastApprovedKm + ').');
-    }
-
-    var completionDate = String(payload.Service_Completion_Date || payload.ServiceCompletionDate || todayDubai_()).slice(0, 10);
-    var oilType = String(payload.Oil_Type || payload.OilType || '').trim();
-    var oilQty = String(payload.Oil_Quantity || payload.OilQuantity || '').trim();
-    var remarks = String(payload.Service_Remarks || payload.ServiceRemarks || '').trim();
-    if (!oilType) return jsonErr_('Oil type/grade is required.');
-    if (!remarks) return jsonErr_('Service remarks are required.');
-
-    var rawPartsUsed = Array.isArray(payload.PartsUsed)
-      ? payload.PartsUsed
-      : (Array.isArray(payload.Parts_Used) ? payload.Parts_Used : []);
-    var labourCharge = Math.max(0, roundAed_(payload.Labour_Charge_AED !== undefined ? payload.Labour_Charge_AED : payload.LabourChargeAED));
-    var additionalCharges = Math.max(0, roundAed_(payload.Additional_Charges_AED !== undefined ? payload.Additional_Charges_AED : payload.AdditionalChargesAED));
-    var discountAmount = Math.max(0, roundAed_(payload.Discount_AED !== undefined ? payload.Discount_AED : payload.DiscountAED));
-
-    var reqId = String(oilRow.Request_ID || oilRow.RequestID);
-    var allParts = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS);
-    var existingUsage = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (u) {
-      return String(u.Request_ID || '').trim() === reqId;
-    });
-
-    var newUsageRows = [];
-    var partsTotalAed = 0;
-    for (var pi = 0; pi < rawPartsUsed.length; pi++) {
-      var item = rawPartsUsed[pi] || {};
-      var pId = String(item.Part_ID || item.PartID || '').trim();
-      var qty = Number(item.Quantity !== undefined ? item.Quantity : 0);
-      if (!pId || isNaN(qty) || qty <= 0) continue;
-
-      var catPart = null;
-      for (var ci = 0; ci < allParts.length; ci++) {
-        if (String(allParts[ci].Part_ID).trim() === pId) {
-          catPart = allParts[ci];
-          break;
-        }
-      }
-      if (!catPart) return jsonErr_('Invalid part selected (' + pId + '). Only Admin-approved official parts may be billed.');
-      var wasSnapshotted = existingUsage.some(function (u) { return String(u.Part_ID) === pId; });
-      if (String(catPart.Active_Status || '').toUpperCase() !== 'ACTIVE' && !wasSnapshotted) {
-        return jsonErr_('Part "' + catPart.Part_Name + '" (' + pId + ') is inactive in the official catalogue.');
-      }
-      var unitPrice = roundAed_(catPart.Unit_Price_AED);
-      var lineTotal = roundAed_(qty * unitPrice);
-      partsTotalAed = roundAed_(partsTotalAed + lineTotal);
-
-      newUsageRows.push({
-        Usage_ID: generateId_('USG'),
-        Request_ID: reqId,
-        Invoice_ID: '',
-        Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
-        Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
-        Mechanic_ID: mechId,
-        Part_ID: String(catPart.Part_ID),
-        Part_Name_Snapshot: String(catPart.Part_Name),
-        Category_Snapshot: String(catPart.Category || 'General'),
-        Quantity: qty,
-        Unit_Price_Snapshot_AED: unitPrice,
-        Line_Total_AED: lineTotal,
-        Is_Approved_Item: 'PENDING',
-        Created_At: nowDubai_()
-      });
-    }
-
-    var grandTotalAed = roundAed_(Math.max(0, partsTotalAed + labourCharge + additionalCharges - discountAmount));
-
-    var invoiceFileId = String(oilRow.Invoice_Drive_File_ID || oilRow.InvoiceDriveFileID || '');
-    if (payload.InvoiceBase64 && payload.InvoiceMimeType) {
-      var cleanB64 = String(payload.InvoiceBase64);
-      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
-      invoiceFileId = savePrivateDriveFile_(
-        PROP_KEYS.OIL_CHANGE_INVOICES_FOLDER_ID || PROP_KEYS.INVOICES_FOLDER_ID,
-        String(oilRow.Bike_ID || oilRow.BikeID || 'BIKE'),
-        reqId + '_INVOICE_' + (payload.InvoiceFileName || 'receipt.jpg'),
-        String(payload.InvoiceMimeType),
-        cleanB64
-      );
-    }
-    if (!invoiceFileId) {
-      return jsonErr_('Invoice or receipt upload is required.');
-    }
-
-    var now = nowDubai_();
-    var invoiceNo = String(oilRow.Invoice_Number || oilRow.InvoiceNumber || ('INV-' + Utilities.formatDate(new Date(), 'Asia/Dubai', 'yyyyMMdd') + '-' + Math.floor(1000 + Math.random() * 9000)));
-    var existingInv = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, 'Request_ID', reqId);
-    var invoiceId = String((existingInv && existingInv.Invoice_ID) || oilRow.Invoice_ID || generateId_('INV'));
-
-    var snapshotArr = newUsageRows.map(function (u) {
-      u.Invoice_ID = invoiceId;
-      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE, u);
-      return {
-        Part_ID: u.Part_ID,
-        Part_Name_Snapshot: u.Part_Name_Snapshot,
-        Category_Snapshot: u.Category_Snapshot,
-        Quantity: u.Quantity,
-        Unit_Price_Snapshot_AED: u.Unit_Price_Snapshot_AED,
-        Line_Total_AED: u.Line_Total_AED
-      };
-    });
-
-    var oilLimitCompleteRaw = Number(oilRow.Oil_Interval_Limit_KM || getSettingsMap_().OIL_SERVICE_INTERVAL || 1500);
-    var oilLimitCompleteKm = (isFinite(oilLimitCompleteRaw) && oilLimitCompleteRaw > 0) ? Math.round(oilLimitCompleteRaw) : 1500;
-    var nextOilCompleteKm = actualKm + oilLimitCompleteKm;
-
-    if (existingInv) {
-      updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, existingInv._rowIndex, {
-        Invoice_Number: invoiceNo,
-        Mechanic_ID: mechId,
-        Mechanic_Name: ctx.mechanic.FullName || mechId,
-        Service_Date: completionDate,
-        Actual_Service_KM: actualKm,
-        Oil_Interval_Limit_KM: oilLimitCompleteKm,
-        Next_Oil_Change_KM: nextOilCompleteKm,
-        Parts_Total_AED: partsTotalAed,
-        Labour_Charge_AED: labourCharge,
-        Additional_Charges_AED: additionalCharges,
-        Discount_AED: discountAmount,
-        Grand_Total_AED: grandTotalAed,
-        Parts_Snapshot_JSON: JSON.stringify(snapshotArr),
-        Invoice_Status: 'PENDING_ADMIN_VERIFICATION',
-        Drive_File_ID: invoiceFileId,
-        Remarks: remarks,
-        Updated_At: now
-      });
+    var folders = ensureCentralFledxDriveFolders_();
+    var folder = DriveApp.getFolderById(folders.rootFolderId);
+    if (isViewer) {
+      try { folder.removeEditor(email); } catch (e) {}
+      folder.addViewer(email);
     } else {
-      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, {
-        Invoice_ID: invoiceId,
-        Invoice_Number: invoiceNo,
-        Request_ID: reqId,
-        Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
-        Rider_Name: String(oilRow.Rider_Name || oilRow.RiderID),
-        Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
-        Registration_Number: String(oilRow.Registration_Number || oilRow.RegistrationNumber || ''),
-        Mechanic_ID: mechId,
-        Mechanic_Name: ctx.mechanic.FullName || mechId,
-        Service_Date: completionDate,
-        Actual_Service_KM: actualKm,
-        Oil_Interval_Limit_KM: oilLimitCompleteKm,
-        Next_Oil_Change_KM: nextOilCompleteKm,
-        Parts_Total_AED: partsTotalAed,
-        Labour_Charge_AED: labourCharge,
-        Additional_Charges_AED: additionalCharges,
-        Discount_AED: discountAmount,
-        Grand_Total_AED: grandTotalAed,
-        Parts_Snapshot_JSON: JSON.stringify(snapshotArr),
-        Invoice_Status: 'PENDING_ADMIN_VERIFICATION',
-        Drive_File_ID: invoiceFileId,
-        Verified_By: '',
-        Verified_At: '',
-        Remarks: remarks,
-        Created_At: now,
-        Updated_At: now
-      });
+      try { folder.removeViewer(email); } catch (e) {}
+      folder.addEditor(email);
     }
-
-    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
-      Actual_Service_KM: actualKm,
-      Oil_Interval_Limit_KM: oilLimitCompleteKm,
-      Next_Oil_Change_KM: nextOilCompleteKm,
-      NextServiceKM: nextOilCompleteKm,
-      Service_Completion_Date: completionDate,
-      Oil_Type: oilType,
-      Oil_Quantity: oilQty,
-      Service_Remarks: remarks,
-      Invoice_Drive_File_ID: invoiceFileId,
-      Invoice_ID: invoiceId,
-      Invoice_Number: invoiceNo,
-      Parts_Total_AED: partsTotalAed,
-      Labour_Charge_AED: labourCharge,
-      Additional_Charges_AED: additionalCharges,
-      Discount_AED: discountAmount,
-      Grand_Total_AED: grandTotalAed,
-      Final_Admin_Status: 'PENDING',
-      Final_Rejection_Reason: '',
-      Workflow_Status: 'COMPLETED_PENDING_ADMIN_VERIFICATION',
-      Updated_At: now
-    });
-    upsertOilMechanicAssignment_({
-      requestId: reqId,
-      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
-      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
-      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
-      mechId: mechId,
-      mechName: ctx.mechanic.FullName || mechId,
-      assignedBy: oilRow.Admin_ID || 'ADMIN',
-      assignmentStatus: 'PENDING_VERIFICATION'
-    });
-
-    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Oil Service Completed — Pending Admin Verification', 'Mechanic ' + ctx.mechanic.FullName + ' completed service at ' + actualKm + ' KM (Total: ' + grandTotalAed + ' AED). Waiting for final Admin verification.', 'OIL_PENDING_FINAL_VERIFICATION');
-    logActivity_(ctx.session.type, mechId, 'OIL_COMPLETE_SERVICE', 'Completed service ' + reqId + ' at ' + actualKm + ' KM · Grand Total ' + grandTotalAed + ' AED.');
-    return jsonOk_('Service completion and itemized invoice (' + grandTotalAed + ' AED) sent for Final Admin Verification.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
-  });
-}
-
-/****************************************
- * MODULE: Parts.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Parts Catalogue, Rider Part/Repair Requests,
- * Mechanic Unlisted Part Requests, Itemized Invoices & Reports (Apps Script)
- */
-
-function roundAed_(val) {
-  var n = Number(val || 0);
-  if (isNaN(n)) return 0;
-  return Math.round(n * 100) / 100;
-}
-
-function anySession_(payload) {
-  var tok = payload && payload.token;
-  return getSession_(tok);
-}
-
-function normalizeBikeBrandKey_(raw) {
-  var s = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  if (!s || s === 'all' || s === 'all bikes' || s === 'all_bikes' || s === 'universal') return 'ALL_BIKES';
-  if (s === 'sanya' || s === 'saniya') return 'saniya';
-  if (
-    s === 'honda 150' ||
-    s === 'honda150' ||
-    s === 'honda 150 unicorn' ||
-    s === 'honda unicorn 150' ||
-    s === 'honda unicorn' ||
-    s === 'unicorn 150'
-  ) {
-    return 'honda 150';
-  }
-  return s;
-}
-
-function formatCanonicalBikeBrand_(raw) {
-  var s = String(raw || '').trim();
-  var key = normalizeBikeBrandKey_(s);
-  if (key === 'ALL_BIKES') return 'All Bikes';
-  if (key === 'saniya') return 'Saniya';
-  if (key === 'honda 150') return 'Honda 150';
-  return s;
-}
-
-function doesPartMatchBikeBrand_(part, targetBrand, allowUniversal) {
-  var targetKey = normalizeBikeBrandKey_(targetBrand);
-  if (!targetBrand || targetKey === 'ALL_BIKES') return false;
-  var partKey = normalizeBikeBrandKey_(part.Bike_Brand || part.BikeBrand || part.Compatibility || '');
-  if (partKey === 'ALL_BIKES') return allowUniversal !== false;
-  return partKey === targetKey;
-}
-
-function stripPartPricesForRider_(row) {
-  var out = {};
-  var blocked = {
-    Unit_Price_AED: true,
-    UnitPriceAED: true,
-    Approved_Official_Price_AED: true,
-    Approved_Price_AED: true,
-    Proposed_Price_AED: true
-  };
-  for (var k in row) {
-    if (Object.prototype.hasOwnProperty.call(row, k) && !blocked[k]) {
-      out[k] = row[k];
-    }
-  }
-  return out;
-}
-
-function handleGetPartsCatalogue_(payload) {
-  var sess = anySession_(payload);
-  if (!sess) return jsonErr_('UNAUTHORIZED: Please log in to view parts catalogue.');
-  var parts = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS);
-  if (sess.type === 'ADMIN') {
-    var history = getAllRows_(FLEDX_SHEETS.PARTS_PRICE_HISTORY);
-    return jsonOk_('Official parts catalogue loaded.', {
-      parts: parts.reverse(),
-      priceHistory: history.reverse()
-    });
-  }
-  var active = parts.filter(function (p) {
-    return String(p.Active_Status || '').toUpperCase() === 'ACTIVE';
-  });
-  var assignedBikeBrand = '';
-  if (sess.type === 'RIDER') {
-    var riderBike = getActiveBikeForRider_(String(sess.subjectId));
-    assignedBikeBrand = riderBike ? String(riderBike.BikeBrand || '').trim() : '';
-    active = assignedBikeBrand
-      ? active
-          .filter(function (p) { return doesPartMatchBikeBrand_(p, assignedBikeBrand, false); })
-          .map(stripPartPricesForRider_)
-      : [];
-  } else if (payload && payload.Bike_Brand) {
-    var reqBrand = String(payload.Bike_Brand || '').trim();
-    if (reqBrand && normalizeBikeBrandKey_(reqBrand) !== 'ALL_BIKES') {
-      active = active.filter(function (p) { return doesPartMatchBikeBrand_(p, reqBrand, true); });
-    }
-  }
-  return jsonOk_('Approved parts catalogue loaded.', {
-    parts: active,
-    priceHistory: [],
-    assignedBikeBrand: assignedBikeBrand
-  });
-}
-
-function handleGetPartsPriceHistory_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var partId = String(payload.Part_ID || payload.PartID || '').trim();
-  var rows = getAllRows_(FLEDX_SHEETS.PARTS_PRICE_HISTORY).filter(function (h) {
-    return !partId || String(h.Part_ID) === partId;
-  });
-  return jsonOk_('Parts price history loaded.', rows.reverse());
-}
-
-function handleAdminSavePart_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var partId = String(payload.Part_ID || payload.PartID || '').trim();
-    var partName = String(payload.Part_Name || payload.PartName || '').trim();
-    var partCode = String(payload.Part_Code || payload.PartCode || '').trim().toUpperCase();
-    var category = String(payload.Category || 'General').trim();
-    var bikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || payload.Compatibility || 'All Bikes');
-    var description = String(payload.Description || '').trim();
-    var rawPrice = payload.Unit_Price_AED !== undefined ? payload.Unit_Price_AED : payload.UnitPriceAED;
-    var unitPrice = roundAed_(rawPrice);
-    var activeStatus = String(payload.Active_Status || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    var reason = String(payload.Reason || payload.PriceChangeReason || '').trim();
-
-    if (!partName) return jsonErr_('Part Name is required.');
-    if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || unitPrice < 0) {
-      return jsonErr_('Valid official price in AED (>= 0) is required.');
-    }
-
-    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
-    var ts = nowDubai_();
-
-    if (partId) {
-      var existing = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId);
-      if (!existing) return jsonErr_('Part ' + partId + ' not found.');
-      var prevPrice = roundAed_(existing.Unit_Price_AED);
-      updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, existing._rowIndex, {
-        Part_Name: partName,
-        Part_Code: partCode,
-        Category: category,
-        Bike_Brand: bikeBrand,
-        Description: description,
-        Unit_Price_AED: unitPrice,
-        Active_Status: activeStatus,
-        Updated_By: adminId,
-        Updated_At: ts
-      });
-      if (prevPrice !== unitPrice) {
-        appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
-          History_ID: generateId_('PPH'),
-          Part_ID: partId,
-          Part_Name: partName,
-          Previous_Price_AED: prevPrice,
-          New_Price_AED: unitPrice,
-          Reason: reason || 'Admin official price update',
-          Changed_By: adminId,
-          Changed_At: ts
-        });
-      }
-      logActivity_('ADMIN', ctx.admin.AdminID, 'UPDATE_PART', 'Updated part ' + partId + ' (' + partName + ' · ' + bikeBrand + ' · ' + unitPrice + ' AED)');
-      return jsonOk_('Part ' + partName + ' updated (' + unitPrice + ' AED). Historical invoices remain unchanged.', findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId));
-    }
-
-    var newId = generateId_('PRT');
-    var rec = {
-      Part_ID: newId,
-      Part_Name: partName,
-      Part_Code: partCode,
-      Category: category,
-      Bike_Brand: bikeBrand,
-      Description: description,
-      Unit_Price_AED: unitPrice,
-      Active_Status: activeStatus,
-      Created_By: adminId,
-      Created_At: ts,
-      Updated_By: adminId,
-      Updated_At: ts
-    };
-    appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, rec);
-    appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
-      History_ID: generateId_('PPH'),
-      Part_ID: newId,
-      Part_Name: partName,
-      Previous_Price_AED: 0,
-      New_Price_AED: unitPrice,
-      Reason: reason || 'Initial official catalogue price',
-      Changed_By: adminId,
-      Changed_At: ts
-    });
-    logActivity_('ADMIN', ctx.admin.AdminID, 'CREATE_PART', 'Added official part ' + newId + ' (' + partName + ' · ' + bikeBrand + ' · ' + unitPrice + ' AED)');
-    return jsonOk_('Official part "' + partName + '" added at ' + unitPrice + ' AED.', rec);
-  });
-}
-
-function handleAdminTogglePartStatus_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var partId = String(payload.Part_ID || payload.PartID || '').trim();
-    var part = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId);
-    if (!part) return jsonErr_('Part not found.');
-    var nextStatus = payload.Active_Status !== undefined
-      ? (String(payload.Active_Status).toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE')
-      : (String(part.Active_Status).toUpperCase() === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE');
-    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, part._rowIndex, {
-      Active_Status: nextStatus,
-      Updated_By: String(ctx.admin.AdminEmail || ctx.admin.AdminID),
-      Updated_At: nowDubai_()
-    });
-    logActivity_('ADMIN', ctx.admin.AdminID, 'TOGGLE_PART_STATUS', 'Part ' + partId + ' -> ' + nextStatus);
-    return jsonOk_('Part "' + part.Part_Name + '" is now ' + nextStatus + '.', findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId));
-  });
-}
-
-function handleRiderSubmitPartRequest_(payload) {
-  var ctx = requireRiderSession_(payload);
-  return withLock_(function () {
-    var riderId = String(ctx.rider.RiderID);
-    var bike = getActiveBikeForRider_(riderId);
-    if (!bike) return jsonErr_('No active bike assigned to your account. Only riders with an assigned bike can submit part requests.');
-
-    var requestType = String(payload.Request_Type || 'CATALOGUE_PART').trim().toUpperCase() === 'NEW_PART_PROPOSAL'
-      ? 'NEW_PART_PROPOSAL'
-      : 'CATALOGUE_PART';
-    var problemDescription = String(payload.Problem_Description || payload.Description || '').trim();
-    if (!problemDescription) return jsonErr_('Problem description is required.');
-
-    var bikeBrand = formatCanonicalBikeBrand_(bike.BikeBrand || '');
-    var requestedItems = [];
-
-    if (requestType === 'CATALOGUE_PART') {
-      var rawMulti = payload.Selected_Parts && payload.Selected_Parts.length ? payload.Selected_Parts : [];
-      var idList = [];
-      var i;
-      if (rawMulti.length > 0) {
-        for (i = 0; i < rawMulti.length; i++) {
-          var item = rawMulti[i] || {};
-          var pId = String(item.Part_ID || item.PartID || '').trim();
-          if (pId) idList.push({ partId: pId, qty: Math.max(1, Math.min(50, Math.round(Number(item.Quantity || 1)))) });
-        }
-      } else {
-        var singleId = String(payload.Catalogue_Part_ID || payload.Part_ID || '').trim();
-        if (singleId) idList.push({ partId: singleId, qty: Math.max(1, Math.min(50, Math.round(Number(payload.Quantity || 1)))) });
-      }
-      if (idList.length === 0) return jsonErr_('Please select or add at least one part from your bike parts list.');
-
-      for (i = 0; i < idList.length; i++) {
-        var catPart = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', idList[i].partId);
-        if (!catPart || String(catPart.Active_Status || '').toUpperCase() !== 'ACTIVE') {
-          return jsonErr_('Please select active parts from your bike catalogue.');
-        }
-        if (bike.BikeBrand && !doesPartMatchBikeBrand_(catPart, bike.BikeBrand, false)) {
-          return jsonErr_('Selected part "' + catPart.Part_Name + '" is not compatible with your assigned bike (' + bike.BikeBrand + ').');
-        }
-        requestedItems.push({
-          cataloguePartId: idList[i].partId,
-          proposedPartName: String(catPart.Part_Name),
-          proposedCategory: String(catPart.Category || 'General'),
-          quantity: idList[i].qty
-        });
-      }
-    } else {
-      var proposedPartName = String(payload.Proposed_Part_Name || '').trim();
-      var proposedCategory = String(payload.Proposed_Category || payload.Category || 'General').trim();
-      if (!proposedPartName) return jsonErr_('Proposed part name is required for a new part request.');
-      requestedItems.push({
-        cataloguePartId: '',
-        proposedPartName: proposedPartName,
-        proposedCategory: proposedCategory,
-        quantity: Math.max(1, Math.min(50, Math.round(Number(payload.Quantity || 1))))
-      });
-    }
-
-    var photoFileId = '';
-    if (payload.PhotoBase64 && payload.PhotoMimeType) {
-      var cleanB64 = String(payload.PhotoBase64);
-      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
-      photoFileId = savePrivateDriveFile_(
-        PROP_KEYS.PARTS_REQUEST_PHOTOS_FOLDER_ID,
-        riderId,
-        riderId + '_PART_' + (payload.PhotoFileName || 'part_request.jpg'),
-        String(payload.PhotoMimeType),
-        cleanB64
-      );
-    }
-
-    var ts = nowDubai_();
-    var createdRecords = [];
-    var names = [];
-    for (var idx = 0; idx < requestedItems.length; idx++) {
-      var reqItem = requestedItems[idx];
-      var partReqId = generateId_('PREQ');
-      var descWithQty = reqItem.quantity > 1 ? '[Qty: ' + reqItem.quantity + '] ' + problemDescription : problemDescription;
-      var rec = {
-        Part_Req_ID: partReqId,
-        Rider_ID: riderId,
-        Rider_Name: String(ctx.rider.FullName || riderId),
-        Bike_ID: String(bike.BikeID),
-        Bike_Brand: bikeBrand,
-        Registration_Number: String(bike.RegistrationNumber),
-        Request_Type: requestType,
-        Catalogue_Part_ID: reqItem.cataloguePartId,
-        Proposed_Part_Name: reqItem.proposedPartName,
-        Proposed_Category: reqItem.proposedCategory,
-        Quantity: reqItem.quantity,
-        Problem_Description: descWithQty,
-        Photo_File_ID: photoFileId,
-        Workflow_Status: 'PENDING_ADMIN_APPROVAL',
-        Admin_ID: '',
-        Admin_Decision_Date: '',
-        Approved_Part_ID: '',
-        Approved_Official_Price_AED: '',
-        Rejection_Reason: '',
-        Created_At: ts,
-        Updated_At: ts
-      };
-      appendRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, rec);
-
-      appendRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, {
-        Repair_Req_ID: generateId_('RPR'),
-        Rider_ID: riderId,
-        Rider_Name: String(ctx.rider.FullName || riderId),
-        Bike_ID: String(bike.BikeID),
-        Bike_Brand: bikeBrand,
-        Registration_Number: String(bike.RegistrationNumber),
-        Category: reqItem.proposedCategory,
-        Issue_Summary: requestType === 'NEW_PART_PROPOSAL'
-          ? 'New Part Proposal: ' + reqItem.proposedPartName
-          : 'Part Change (' + reqItem.quantity + 'x): ' + reqItem.proposedPartName,
-        Description: descWithQty,
-        Photo_File_ID: photoFileId,
-        Part_Req_ID: partReqId,
-        Workflow_Status: 'PENDING_ADMIN_APPROVAL',
-        Admin_ID: '',
-        Admin_Notes: '',
-        Assigned_Mechanic_ID: '',
-        Created_At: ts,
-        Updated_At: ts
-      });
-      createdRecords.push(stripPartPricesForRider_(rec));
-      names.push(reqItem.quantity > 1 ? reqItem.proposedPartName + ' x' + reqItem.quantity : reqItem.proposedPartName);
-    }
-
-    createNotification_('ADMIN', requestType === 'NEW_PART_PROPOSAL' ? 'New Part Proposal Pending Approval' : 'New Rider Part Request (' + requestedItems.length + ')', ctx.rider.FullName + ' (' + riderId + ') · ' + bike.RegistrationNumber + ' (' + bikeBrand + ') requested: ' + names.join(', ') + '.', 'PART_REQUEST_SUBMITTED');
-    logActivity_('RIDER', riderId, 'SUBMIT_PART_REQUEST', requestType + ': ' + names.join(', '));
-    return jsonOk_(
-      requestType === 'NEW_PART_PROPOSAL'
-        ? 'New part added and sent for Admin approval.'
-        : requestedItems.length + ' part request(s) submitted for Admin approval.',
-      createdRecords.length === 1 ? createdRecords[0] : createdRecords
-    );
-  });
-}
-
-function handleRiderSubmitRepairRequest_(payload) {
-  var ctx = requireRiderSession_(payload);
-  return withLock_(function () {
-    var riderId = String(ctx.rider.RiderID);
-    var bike = getActiveBikeForRider_(riderId);
-    if (!bike) return jsonErr_('No active bike assigned to your account.');
-    var category = String(payload.Category || 'General Repair').trim();
-    var summary = String(payload.Issue_Summary || payload.IssueSummary || '').trim();
-    var description = String(payload.Description || '').trim();
-    if (!summary || !description) return jsonErr_('Issue summary and description are required.');
-
-    var photoFileId = '';
-    if (payload.PhotoBase64 && payload.PhotoMimeType) {
-      var cleanB64 = String(payload.PhotoBase64);
-      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
-      photoFileId = savePrivateDriveFile_(
-        PROP_KEYS.REPAIR_REQUEST_PHOTOS_FOLDER_ID,
-        riderId,
-        riderId + '_REPAIR_' + (payload.PhotoFileName || 'repair.jpg'),
-        String(payload.PhotoMimeType),
-        cleanB64
-      );
-    }
-
-    var ts = nowDubai_();
-    var repairReqId = generateId_('RPR');
-    var rec = {
-      Repair_Req_ID: repairReqId,
-      Rider_ID: riderId,
-      Rider_Name: String(ctx.rider.FullName || riderId),
-      Bike_ID: String(bike.BikeID),
-      Registration_Number: String(bike.RegistrationNumber),
-      Category: category,
-      Issue_Summary: summary,
-      Description: description,
-      Photo_File_ID: photoFileId,
-      Part_Req_ID: '',
-      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
-      Admin_ID: '',
-      Admin_Notes: '',
-      Assigned_Mechanic_ID: '',
-      Created_At: ts,
-      Updated_At: ts
-    };
-    appendRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, rec);
-    createNotification_('ADMIN', 'New Repair Request', ctx.rider.FullName + ' (' + riderId + ') · ' + bike.RegistrationNumber + ': ' + summary, 'REPAIR_REQUEST_SUBMITTED');
-    logActivity_('RIDER', riderId, 'SUBMIT_REPAIR_REQUEST', repairReqId + ': ' + summary);
-    return jsonOk_('Repair request submitted to Admin.', rec);
-  });
-}
-
-function handleGetMyPartsAndRepairRequests_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderUpper = String(ctx.rider.RiderID).toUpperCase();
-  var bike = getActiveBikeForRider_(String(ctx.rider.RiderID));
-  var bikeBrand = bike ? String(bike.BikeBrand || '').trim() : '';
-  var partRequests = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).filter(function (r) {
-    return String(r.Rider_ID || '').toUpperCase() === riderUpper;
-  }).reverse().map(stripPartPricesForRider_);
-  var repairRequests = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).filter(function (r) {
-    return String(r.Rider_ID || '').toUpperCase() === riderUpper;
-  }).reverse();
-  var activeParts = bikeBrand
-    ? getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS)
-        .filter(function (p) {
-          return String(p.Active_Status || '').toUpperCase() === 'ACTIVE' && doesPartMatchBikeBrand_(p, bikeBrand, false);
-        })
-        .map(stripPartPricesForRider_)
-    : [];
-  var approvedInvoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (inv) {
-    return String(inv.Rider_ID || '').toUpperCase() === riderUpper && String(inv.Invoice_Status || '').toUpperCase() === 'APPROVED';
-  }).reverse();
-  return jsonOk_('Parts and repair requests loaded.', {
-    partRequests: partRequests,
-    repairRequests: repairRequests,
-    catalogue: activeParts,
-    assignedBikeBrand: bikeBrand,
-    approvedInvoices: approvedInvoices
-  });
-}
-
-function handleAdminGetPartsAndRepairRequests_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  return jsonOk_('Admin parts and repair requests loaded.', {
-    partRequests: getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).reverse(),
-    repairRequests: getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).reverse(),
-    otherPartRequests: getAllRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS).reverse()
-  });
-}
-
-function handleAdminReviewRiderPartRequest_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var reqId = String(payload.Part_Req_ID || payload.PartReqID || '').trim();
-    var decision = String(payload.Decision || '').trim().toUpperCase();
-    if (['APPROVE', 'REJECT'].indexOf(decision) === -1) return jsonErr_('Decision must be APPROVE or REJECT.');
-
-    var reqRow = findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId);
-    if (!reqRow) return jsonErr_('Rider part request not found.');
-    if (String(reqRow.Workflow_Status) !== 'PENDING_ADMIN_APPROVAL') {
-      return jsonErr_('Part request is already ' + reqRow.Workflow_Status + '.');
-    }
-
-    var ts = nowDubai_();
-    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
-    var linkedRepair = findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Part_Req_ID', reqId);
-
-    if (decision === 'REJECT') {
-      var reason = String(payload.Rejection_Reason || payload.RejectionReason || '').trim();
-      if (!reason) return jsonErr_('Rejection reason is required.');
-      updateRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, reqRow._rowIndex, {
-        Workflow_Status: 'REJECTED',
-        Admin_ID: adminId,
-        Admin_Decision_Date: ts,
-        Rejection_Reason: reason,
-        Updated_At: ts
-      });
-      if (linkedRepair) {
-        updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, linkedRepair._rowIndex, {
-          Workflow_Status: 'REJECTED',
-          Admin_ID: adminId,
-          Admin_Notes: reason,
-          Updated_At: ts
-        });
-      }
-      createNotification_(String(reqRow.Rider_ID), 'Part Request Rejected', 'Your request for "' + reqRow.Proposed_Part_Name + '" (' + reqId + ') was rejected: ' + reason, 'PART_REQUEST_REJECTED');
-      logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_PART_REQUEST', reqId + ': ' + reason);
-      return jsonOk_('Part request rejected.', findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId));
-    }
-
-    var approvedPartId = String(reqRow.Catalogue_Part_ID || '');
-    var approvedPrice = 0;
-    var officialName = String(payload.Official_Part_Name || reqRow.Proposed_Part_Name || '').trim();
-    var officialCat = String(payload.Official_Category || reqRow.Proposed_Category || 'General').trim();
-
-    if (String(reqRow.Request_Type) === 'NEW_PART_PROPOSAL') {
-      var officialCode = String(payload.Part_Code || '').trim().toUpperCase();
-      var rawPrice = payload.Official_Price_AED !== undefined ? payload.Official_Price_AED : payload.Unit_Price_AED;
-      approvedPrice = roundAed_(rawPrice);
-      if (!officialName) return jsonErr_('Official part name is required.');
-      if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || approvedPrice < 0) {
-        return jsonErr_('Admin must set an official price in AED (>= 0) when approving a new part proposal.');
-      }
-      approvedPartId = generateId_('PRT');
-      var reqBike = reqRow.Bike_ID ? findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', String(reqRow.Bike_ID)) : null;
-      var partBikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || (reqBike && reqBike.BikeBrand) || 'All Bikes');
-      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, {
-        Part_ID: approvedPartId,
-        Part_Name: officialName,
-        Part_Code: officialCode,
-        Category: officialCat,
-        Bike_Brand: partBikeBrand,
-        Description: String(payload.Description || reqRow.Problem_Description || '').trim(),
-        Unit_Price_AED: approvedPrice,
-        Active_Status: 'ACTIVE',
-        Created_By: adminId,
-        Created_At: ts,
-        Updated_By: adminId,
-        Updated_At: ts
-      });
-      appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
-        History_ID: generateId_('PPH'),
-        Part_ID: approvedPartId,
-        Part_Name: officialName,
-        Previous_Price_AED: 0,
-        New_Price_AED: approvedPrice,
-        Reason: 'Approved from rider new part proposal (' + reqId + ')',
-        Changed_By: adminId,
-        Changed_At: ts
-      });
-    } else {
-      var catPart = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', approvedPartId);
-      approvedPrice = catPart ? roundAed_(catPart.Unit_Price_AED) : 0;
-    }
-
-    updateRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, reqRow._rowIndex, {
-      Proposed_Part_Name: officialName,
-      Proposed_Category: officialCat,
-      Workflow_Status: 'APPROVED',
-      Admin_ID: adminId,
-      Admin_Decision_Date: ts,
-      Approved_Part_ID: approvedPartId,
-      Approved_Official_Price_AED: approvedPrice,
-      Rejection_Reason: '',
-      Updated_At: ts
-    });
-    if (linkedRepair) {
-      updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, linkedRepair._rowIndex, {
-        Workflow_Status: 'APPROVED',
-        Admin_ID: adminId,
-        Admin_Notes: String(payload.Admin_Notes || ('Approved (' + approvedPartId + ' · ' + approvedPrice + ' AED)')).trim(),
-        Updated_At: ts
-      });
-    }
-
-    createNotification_(
-      String(reqRow.Rider_ID),
-      'Part Request Approved',
-      String(reqRow.Request_Type) === 'NEW_PART_PROPOSAL'
-        ? ('Your proposed part "' + officialName + '" was approved and added to the official catalogue.')
-        : ('Your part replacement request (' + reqId + ') for "' + officialName + '" was approved by Admin.'),
-      'PART_REQUEST_APPROVED'
-    );
-    logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_PART_REQUEST', 'Approved ' + reqId + ' (' + approvedPartId + ' · ' + approvedPrice + ' AED)');
-    return jsonOk_('Part request approved.', findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId));
-  });
-}
-
-function handleAdminReviewRepairRequest_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var repairReqId = String(payload.Repair_Req_ID || payload.RepairReqID || '').trim();
-    var nextStatus = String(payload.Workflow_Status || payload.Status || '').trim().toUpperCase();
-    if (['APPROVED', 'IN_PROGRESS', 'COMPLETED', 'REJECTED'].indexOf(nextStatus) === -1) {
-      return jsonErr_('Invalid repair request status.');
-    }
-    var rec = findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Repair_Req_ID', repairReqId);
-    if (!rec) return jsonErr_('Repair request not found.');
-    var notes = String(payload.Admin_Notes || payload.AdminNotes || '').trim();
-    if (nextStatus === 'REJECTED' && !notes) return jsonErr_('Rejection reason/notes are required.');
-
-    var upd = {
-      Workflow_Status: nextStatus,
-      Admin_ID: String(ctx.admin.AdminEmail || ctx.admin.AdminID),
-      Updated_At: nowDubai_()
-    };
-    if (notes) upd.Admin_Notes = notes;
-    if (payload.Assigned_Mechanic_ID !== undefined) {
-      upd.Assigned_Mechanic_ID = String(payload.Assigned_Mechanic_ID || '').trim().toUpperCase();
-    }
-    updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, rec._rowIndex, upd);
-    createNotification_(
-      String(rec.Rider_ID),
-      'Repair Request ' + nextStatus.replace(/_/g, ' '),
-      'Your repair request (' + repairReqId + ': ' + rec.Issue_Summary + ') status is now ' + nextStatus + (notes ? (' — ' + notes) : '.'),
-      'REPAIR_' + nextStatus
-    );
-    logActivity_('ADMIN', ctx.admin.AdminID, 'REVIEW_REPAIR_REQUEST', repairReqId + ' -> ' + nextStatus);
-    return jsonOk_('Repair request updated to ' + nextStatus + '.', findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Repair_Req_ID', repairReqId));
-  });
-}
-
-function handleMechanicSubmitOtherPartRequest_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  return withLock_(function () {
-    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
-    if (!oilRow) return jsonErr_('Oil change job not found.');
-    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
-      return jsonErr_('FORBIDDEN: Only the assigned mechanic can request unlisted parts for this job.');
-    }
-    var proposedName = String(payload.Proposed_Part_Name || '').trim();
-    var category = String(payload.Category || 'General').trim();
-    var qty = Number(payload.Quantity !== undefined ? payload.Quantity : 1);
-    var proposedPrice = payload.Proposed_Price_AED !== undefined && payload.Proposed_Price_AED !== ''
-      ? roundAed_(payload.Proposed_Price_AED)
-      : '';
-    var justification = String(payload.Justification || '').trim();
-    if (!proposedName) return jsonErr_('Proposed part name is required.');
-    if (isNaN(qty) || qty <= 0) return jsonErr_('Quantity must be greater than 0.');
-    if (!justification) return jsonErr_('Justification explaining why this unlisted part is needed is required.');
-
-    var ts = nowDubai_();
-    var opId = generateId_('OPR');
-    var rec = {
-      Other_Part_Req_ID: opId,
-      Request_ID: String(oilRow.Request_ID || oilRow.RequestID),
-      Mechanic_ID: mechId,
-      Mechanic_Name: String(ctx.mechanic.FullName || mechId),
-      Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
-      Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
-      Proposed_Part_Name: proposedName,
-      Category: category,
-      Quantity: qty,
-      Proposed_Price_AED: proposedPrice,
-      Justification: justification,
-      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
-      Admin_ID: '',
-      Approved_Part_ID: '',
-      Approved_Price_AED: '',
-      Rejection_Reason: '',
-      Admin_Decision_Date: '',
-      Created_At: ts,
-      Updated_At: ts
-    };
-    appendRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, rec);
-    createNotification_('ADMIN', 'Mechanic Unlisted Part Request', 'Mechanic ' + ctx.mechanic.FullName + ' (' + mechId + ') requested unlisted part "' + proposedName + '" (qty ' + qty + ') for ' + rec.Request_ID + '.', 'OTHER_PART_REQUEST');
-    logActivity_(ctx.session.type, mechId, 'SUBMIT_OTHER_PART_REQUEST', opId + ' for ' + rec.Request_ID + ': ' + proposedName);
-    return jsonOk_('Unlisted part request submitted for Admin approval.', rec);
-  });
-}
-
-function handleAdminReviewOtherPartRequest_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var opId = String(payload.Other_Part_Req_ID || '').trim();
-    var decision = String(payload.Decision || '').trim().toUpperCase();
-    if (['APPROVE', 'REJECT'].indexOf(decision) === -1) return jsonErr_('Decision must be APPROVE or REJECT.');
-
-    var row = findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId);
-    if (!row) return jsonErr_('Other part request not found.');
-    if (String(row.Workflow_Status) !== 'PENDING_ADMIN_APPROVAL') {
-      return jsonErr_('Request is already ' + row.Workflow_Status + '.');
-    }
-
-    var ts = nowDubai_();
-    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
-    if (decision === 'REJECT') {
-      var reason = String(payload.Rejection_Reason || '').trim();
-      if (!reason) return jsonErr_('Rejection reason is required.');
-      updateRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, row._rowIndex, {
-        Workflow_Status: 'REJECTED',
-        Admin_ID: adminId,
-        Rejection_Reason: reason,
-        Admin_Decision_Date: ts,
-        Updated_At: ts
-      });
-      createNotification_(String(row.Mechanic_ID).toUpperCase(), 'Unlisted Part Request Rejected', 'Request "' + row.Proposed_Part_Name + '" (' + opId + ') for ' + row.Request_ID + ' was rejected: ' + reason, 'OTHER_PART_REJECTED');
-      logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_OTHER_PART', opId + ': ' + reason);
-      return jsonOk_('Unlisted part request rejected.', findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId));
-    }
-
-    var rawPrice = payload.Approved_Price_AED !== undefined ? payload.Approved_Price_AED : payload.Official_Price_AED;
-    var approvedPrice = roundAed_(rawPrice);
-    if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || approvedPrice < 0) {
-      return jsonErr_('Approved official price in AED (>= 0) is required.');
-    }
-    var officialName = String(payload.Official_Part_Name || row.Proposed_Part_Name || '').trim();
-    var officialCategory = String(payload.Official_Category || row.Category || 'General').trim();
-    var addToCatalogue = String(payload.AddToCatalogue !== undefined ? payload.AddToCatalogue : 'TRUE').toUpperCase() !== 'FALSE';
-
-    var approvedPartId = '';
-    if (addToCatalogue) {
-      approvedPartId = generateId_('PRT');
-      var opBike = row.Bike_ID ? findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', String(row.Bike_ID)) : null;
-      var opBikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || (opBike && opBike.BikeBrand) || 'All Bikes');
-      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, {
-        Part_ID: approvedPartId,
-        Part_Name: officialName,
-        Part_Code: String(payload.Part_Code || '').trim().toUpperCase(),
-        Category: officialCategory,
-        Bike_Brand: opBikeBrand,
-        Description: String(row.Justification || '').trim(),
-        Unit_Price_AED: approvedPrice,
-        Active_Status: 'ACTIVE',
-        Created_By: adminId,
-        Created_At: ts,
-        Updated_By: adminId,
-        Updated_At: ts
-      });
-      appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
-        History_ID: generateId_('PPH'),
-        Part_ID: approvedPartId,
-        Part_Name: officialName,
-        Previous_Price_AED: 0,
-        New_Price_AED: approvedPrice,
-        Reason: 'Approved from mechanic unlisted part request (' + opId + ')',
-        Changed_By: adminId,
-        Changed_At: ts
-      });
-    }
-
-    updateRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, row._rowIndex, {
-      Workflow_Status: 'APPROVED',
-      Admin_ID: adminId,
-      Approved_Part_ID: approvedPartId,
-      Approved_Price_AED: approvedPrice,
-      Admin_Decision_Date: ts,
-      Updated_At: ts
-    });
-    createNotification_(String(row.Mechanic_ID).toUpperCase(), 'Unlisted Part Approved', '"' + officialName + '" approved at ' + approvedPrice + ' AED for ' + row.Request_ID + '.' + (addToCatalogue ? ' Now available in your official Parts Catalogue.' : ''), 'OTHER_PART_APPROVED');
-    logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_OTHER_PART', opId + ' approved at ' + approvedPrice + ' AED (' + (approvedPartId || 'one-off') + ')');
-    return jsonOk_('Unlisted part "' + officialName + '" approved at ' + approvedPrice + ' AED.', findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId));
-  });
-}
-
-function handleGetOilChangeInvoices_(payload) {
-  var sess = anySession_(payload);
-  if (!sess) return jsonErr_('UNAUTHORIZED: Please log in.');
-  var invoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES);
-  if (sess.type === 'ADMIN') {
-    return jsonOk_('Oil change invoices loaded.', invoices.reverse());
-  }
-  if (sess.type === 'RIDER') {
-    var rid = String(sess.subjectId).toUpperCase();
-    return jsonOk_('Approved oil change invoices loaded.', invoices.filter(function (inv) {
-      return String(inv.Rider_ID || '').toUpperCase() === rid && String(inv.Invoice_Status || '').toUpperCase() === 'APPROVED';
-    }).reverse());
-  }
-  if (sess.type === 'OIL_MECHANIC' || sess.type === 'MECHANIC') {
-    var mid = String(sess.subjectId).toUpperCase();
-    return jsonOk_('Mechanic oil change invoices loaded.', invoices.filter(function (inv) {
-      return String(inv.Mechanic_ID || '').toUpperCase() === mid;
-    }).reverse());
-  }
-  return jsonErr_('FORBIDDEN');
-}
-
-function handleGetAdminReports_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var fromDate = String(payload.fromDate || '').trim();
-  var toDate = String(payload.toDate || '').trim();
-  var inRange = function (raw) {
-    var d = String(raw || '').slice(0, 10);
-    if (!d) return !fromDate && !toDate;
-    if (fromDate && d < fromDate) return false;
-    if (toDate && d > toDate) return false;
-    return true;
-  };
-
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).map(sanitizeRider_);
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
-  var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER).filter(function (r) { return inRange(r.HandoverDate || r.CreatedAt); });
-  var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING).filter(function (r) { return inRange(r.ReceivingDate || r.CreatedAt); });
-  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
-  var inspections = getAllRows_(FLEDX_SHEETS.BIKE_INSPECTIONS).filter(function (r) { return inRange(r.InspectionDate || r.CreatedAt); });
-  var maintenance = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY).filter(function (r) { return inRange(r.CreatedAt); });
-  var penalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS).filter(function (r) { return inRange(r.CreatedAt); });
-  var oilChanges = getAllRows_(FLEDX_SHEETS.OIL_CHANGE).filter(function (r) { return inRange(r.Request_Date || r.Updated_At); }).map(enrichOilChangeRow_);
-  var oilInvoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (r) { return inRange(r.Service_Date || r.Created_At); });
-  var partUsage = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (r) { return inRange(r.Created_At); });
-  var repairReqs = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).filter(function (r) { return inRange(r.Created_At); });
-  var riderPartReqs = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).filter(function (r) { return inRange(r.Created_At); });
-  var mechanics = getAllRows_(FLEDX_SHEETS.MECHANICS).map(sanitizeMechanic_);
-
-  var approvedInvoices = oilInvoices.filter(function (i) { return String(i.Invoice_Status || '').toUpperCase() === 'APPROVED'; });
-  var totalRevenue = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Grand_Total_AED || 0)); }, 0);
-  var totalPartsCost = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Parts_Total_AED || 0)); }, 0);
-  var totalLabourCost = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Labour_Charge_AED || 0)); }, 0);
-
-  return jsonOk_('Admin operational reports generated.', {
-    dateRange: { fromDate: fromDate || null, toDate: toDate || null },
-    summary: {
-      totalRiders: riders.length,
-      totalBikes: bikes.length,
-      totalHandovers: handovers.length,
-      totalReceivings: receivings.length,
-      totalOilChanges: oilChanges.length,
-      completedOilChanges: oilChanges.filter(function (o) { return o.Workflow_Status === 'COMPLETED'; }).length,
-      verifiedPartsCostAED: totalPartsCost,
-      verifiedLabourCostAED: totalLabourCost,
-      verifiedGrandTotalAED: totalRevenue,
-      totalRepairRequests: repairReqs.length,
-      totalPartRequests: riderPartReqs.length
-    },
-    reports: {
-      riders: riders,
-      bikes: bikes,
-      handovers: handovers.reverse(),
-      receivings: receivings.reverse(),
-      assignments: assignments.reverse(),
-      inspections: inspections.reverse(),
-      maintenance: maintenance.reverse(),
-      penalties: penalties.reverse(),
-      oilChanges: oilChanges.reverse(),
-      oilInvoices: oilInvoices.reverse(),
-      partUsage: partUsage.reverse(),
-      repairRequests: repairReqs.reverse(),
-      riderPartRequests: riderPartReqs.reverse(),
-      mechanicPerformance: mechanics
-    }
-  });
-}
-
-/****************************************
- * MODULE: Mechanic.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Mechanic & Team Contacts Apps Script Module
- * Saves and queries all data in the single Central Google Spreadsheet with dedicated tabs:
- * - Mechanics
- * - Mechanic_Attendance
- * - Mechanic_Jobs
- * - Mechanic_Overtime
- * - Team_Contacts
- * - Emergency_Alerts
- */
-
-function handleRegisterMechanic_(payload) {
-  return withLock_(function () {
-    var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
-    var fullName = String(payload.FullName || '').trim();
-    var mobile = String(payload.Mobile || '').trim();
-    var pin = String(payload.PIN || '').trim();
-
-    if (!mechanicId || !fullName || !mobile || !pin) {
-      return jsonErr_('Mechanic ID, Full Name, Mobile, and PIN are required.');
-    }
-    if (findMechanicById_(mechanicId)) {
-      return jsonErr_('Mechanic ID "' + mechanicId + '" is already registered.');
-    }
-
-    var ts = nowDubai_();
-    appendRowObj_(FLEDX_SHEETS.MECHANICS, {
-      MechanicID: mechanicId,
-      FullName: fullName,
-      Mobile: mobile,
-      Email: String(payload.Email || '').trim(),
-      Workshop: String(payload.Workshop || 'Main Workshop').trim(),
-      Specialization: String(payload.Specialization || 'General Repair').trim(),
-      Role: 'WORKSHOP_MECHANIC',
-      PIN: '',
-      PasswordHash: hashSecret_(pin),
-      Status: 'PENDING',
-      IsActive: 'FALSE',
-      CreatedBy: 'SELF_REGISTER',
-      LastLogin: '',
-      ResetAt: '',
-      CreatedAt: ts,
-      UpdatedAt: ts
-    });
-    logActivity_('MECHANIC', mechanicId, 'REGISTER', 'Workshop mechanic registered (pending Admin approval): ' + fullName);
-    return jsonOk_('Mechanic registered! Wait for Admin approval.', { MechanicID: mechanicId, Status: 'PENDING' });
-  });
-}
-
-function handleLoginMechanic_(payload) {
-  var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
-  var pin = String(payload.PIN || '').trim();
-  if (!mechanicId || !pin) return jsonErr_('Mechanic ID and PIN are required.');
-
-  var mech = findMechanicById_(mechanicId);
-  var validPass = mech && (verifySecret_(pin, mech.PasswordHash) || (mech.PIN && String(mech.PIN) === pin));
-  if (!validPass) {
-    return jsonErr_('Invalid Mechanic ID or PIN.');
-  }
-  var st = String(mech.Status || '').toUpperCase();
-  if (st !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
-    return jsonErr_('Mechanic account is not approved or active.');
+    result.driveStatus = 'SHARED_SUCCESSFULLY';
+  } catch (err) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = String(err && err.message ? err.message : err);
   }
 
-  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, { LastLogin: nowDubai_() });
-  var session = createSession_('MECHANIC', String(mech.MechanicID).toUpperCase(), { fullName: mech.FullName });
-  return jsonOk_('Mechanic login successful.', {
-    token: session.token,
-    expiresAt: session.expiresAt,
-    mechanic: sanitizeMechanic_(mech)
-  });
-}
-
-function handleLoginOilChangeMechanic_(payload) {
-  var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
-  var password = String(payload.Password || '');
-  if (!mechanicId || !password) return jsonErr_('Mechanic ID and Password are required.');
-
-  var mech = findMechanicById_(mechanicId);
-  if (!mech || !verifySecret_(password, mech.PasswordHash)) {
-    return jsonErr_('Invalid Mechanic ID or Password.');
-  }
-  if (String(mech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
-    return jsonErr_('FORBIDDEN: This account is not an Oil Change Mechanic account.');
-  }
-  var st = String(mech.Status || '').toUpperCase();
-  if (st !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
-    return jsonErr_('Account is deactivated or inactive. Contact FLEDX Admin.');
-  }
-  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, { LastLogin: nowDubai_() });
-  var session = createSession_('OIL_MECHANIC', String(mech.MechanicID).toUpperCase(), { fullName: mech.FullName });
-  logActivity_('OIL_MECHANIC', mechanicId, 'OIL_MECHANIC_LOGIN', 'Oil Change Mechanic logged in.');
-  return jsonOk_('Oil Change Mechanic login successful.', {
-    token: session.token,
-    expiresAt: session.expiresAt,
-    mechanic: sanitizeMechanic_(mech)
-  });
-}
-
-function handleValidateOilMechanicSession_(payload) {
-  var ctx = requireOilMechanicSession_(payload);
-  return jsonOk_('Session valid.', { mechanic: ctx.mechanic });
-}
-
-function handleLogoutOilMechanic_(payload) {
-  if (payload && payload.token) revokeSession_(payload.token);
-  return jsonOk_('Logged out successfully.', null);
-}
-
-function handleGetOilMechanicDashboard_(payload) {
-  var ctx = requireOilMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  var assignedJobs = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
-    .filter(function (o) {
-      return String(o.Mechanic_ID || '').trim().toUpperCase() === mechId;
-    })
-    .map(function (o) {
-      return sanitizeOilChangeForMechanic_(enrichOilChangeRow_(o));
-    })
-    .reverse();
-
-  var unreadNotifications = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS)
-    .filter(function (n) {
-      return String(n.RiderID || '').toUpperCase() === mechId && String(n.IsRead || '').toUpperCase() !== 'TRUE';
-    })
-    .reverse();
-
-  return jsonOk_('Oil Change Mechanic dashboard loaded.', {
-    mechanic: ctx.mechanic,
-    jobs: assignedJobs,
-    counts: {
-      newAssigned: assignedJobs.filter(function (j) { return j.Workflow_Status === 'APPROVED_WAITING_MECHANIC'; }).length,
-      accepted: assignedJobs.filter(function (j) { return j.Workflow_Status === 'MECHANIC_ACCEPTED'; }).length,
-      inProgress: assignedJobs.filter(function (j) { return j.Workflow_Status === 'SERVICE_IN_PROGRESS'; }).length,
-      returned: assignedJobs.filter(function (j) { return j.Workflow_Status === 'RETURNED_FOR_CORRECTION'; }).length,
-      completed: assignedJobs.filter(function (j) {
-        return j.Workflow_Status === 'COMPLETED_PENDING_ADMIN_VERIFICATION' || j.Workflow_Status === 'COMPLETED';
-      }).length
-    },
-    unreadNotifications: unreadNotifications.length,
-    latestNotification: unreadNotifications[0] || null
-  });
-}
-
-function handleGetMechanicDashboard_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
-  var jobsSheet = ss.getSheetByName('Mechanic_Jobs');
-
-  var jobs = jobsSheet ? jobsSheet.getDataRange().getValues() : [];
-  var myJobs = [];
-  for (var i = 1; i < jobs.length; i++) {
-    if (String(jobs[i][1]).toUpperCase() === mechId) {
-      myJobs.push({ Status: jobs[i][9] });
-    }
-  }
-
-  var activeDuty = findActiveMechanicDutyGas_(mechId);
-
-  return jsonOk_('Dashboard loaded.', {
-    totalJobs: myJobs.length,
-    assigned: myJobs.filter(function(j) { return j.Status === 'ASSIGNED'; }).length,
-    inProgress: myJobs.filter(function(j) { return j.Status === 'IN_PROGRESS'; }).length,
-    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length,
-    activeDuty: activeDuty,
-    serverTimestampMs: Date.now()
-  });
-}
-
-function handleGetMechanicJobs_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
-  var data = sheet.getDataRange().getValues();
-  var mechId = ctx.mechanic.MechanicID;
-  var jobs = [];
-
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === mechId) {
-      jobs.push({
-        JobID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        BikeID: data[i][3],
-        RegistrationNumber: data[i][4],
-        RiderID: data[i][5],
-        RiderName: data[i][6],
-        IssueSummary: data[i][7],
-        AdminInstructions: data[i][8],
-        Status: data[i][9],
-        RepairNotes: data[i][10],
-        PhotoFileIDs: data[i][11],
-        LaborCost: data[i][12],
-        PartsCost: data[i][13],
-        OilCost: data[i][14],
-        TotalInvoice: data[i][15],
-        InvoiceNotes: data[i][16],
-        AssignedDate: data[i][17],
-        CompletedDate: data[i][18],
-        CreatedAt: data[i][19]
-      });
-    }
-  }
-  return jsonOk_('Mechanic jobs loaded.', jobs);
-}
-
-function handleMechanicUpdateJob_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
-  var data = sheet.getDataRange().getValues();
-  var jobId = String(payload.JobID || '').trim();
-
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]) === jobId) {
-      if (String(data[i][1]).toUpperCase() !== ctx.mechanic.MechanicID) {
-        return jsonErr_('FORBIDDEN: This repair job belongs to another mechanic.');
-      }
-      var row = i + 1;
-      if (payload.Status) sheet.getRange(row, 10).setValue(payload.Status);
-      if (payload.RepairNotes !== undefined) sheet.getRange(row, 11).setValue(payload.RepairNotes);
-      if (payload.LaborCost !== undefined) sheet.getRange(row, 13).setValue(payload.LaborCost);
-      if (payload.PartsCost !== undefined) sheet.getRange(row, 14).setValue(payload.PartsCost);
-      if (payload.OilCost !== undefined) sheet.getRange(row, 15).setValue(payload.OilCost);
-      var total = (Number(payload.LaborCost || 0) + Number(payload.PartsCost || 0) + Number(payload.OilCost || 0));
-      sheet.getRange(row, 16).setValue(total);
-      if (payload.Status === 'COMPLETED') {
-        sheet.getRange(row, 19).setValue(new Date().toISOString());
-      }
-      return jsonOk_('Job updated successfully.', { JobID: jobId, Status: payload.Status });
-    }
-  }
-  return jsonErr_('Job order not found.');
-}
-
-function handleMechanicCheckIn_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
-  var mechId = ctx.mechanic.MechanicID;
-  var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
-  var today = new Date().toISOString().slice(0, 10);
-  var nowTime = new Date().toLocaleTimeString();
-
-  sheet.appendRow([
-    'ATT-' + Date.now(),
-    mechId,
-    mechName,
-    today,
-    nowTime,
-    '',
-    '',
-    '',
-    0,
-    'ON_DUTY',
-    new Date().toISOString()
-  ]);
-
-  return jsonOk_('Clocked in successfully.', { MechanicID: mechId, Status: 'ON_DUTY' });
-}
-
-function handleMechanicCheckOut_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
-  var mechId = ctx.mechanic.MechanicID;
-  var today = new Date().toISOString().slice(0, 10);
-  var data = sheet.getDataRange().getValues();
-
-  for (var i = data.length - 1; i >= 1; i--) {
-    if (String(data[i][1]).toUpperCase() === mechId && String(data[i][3]).slice(0, 10) === today) {
-      var row = i + 1;
-      var nowTime = new Date().toLocaleTimeString();
-      sheet.getRange(row, 6).setValue(nowTime);
-      sheet.getRange(row, 9).setValue(8.0);
-      sheet.getRange(row, 10).setValue('COMPLETED');
-      return jsonOk_('Clocked out successfully.', { MechanicID: mechId, Status: 'COMPLETED' });
-    }
-  }
-  return jsonErr_('No active check-in record found.');
-}
-
-function handleMechanicBreakToggle_(payload) {
-  requireMechanicSession_(payload);
-  return jsonOk_('Break status updated.', { Status: 'ON_BREAK' });
-}
-
-function handleMechanicRequestOvertime_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime') || ss.insertSheet('Mechanic_Overtime');
-  var otId = 'OT-' + Date.now();
-  sheet.appendRow([
-    otId,
-    ctx.mechanic.MechanicID,
-    ctx.mechanic.FullName || '',
-    payload.Date || new Date().toISOString().slice(0, 10),
-    payload.StartTime || '',
-    payload.EndTime || '',
-    Number(payload.TotalHours || 2),
-    payload.Reason || '',
-    'PENDING',
-    '',
-    '',
-    '',
-    new Date().toISOString()
-  ]);
-  return jsonOk_('Overtime request submitted for admin approval.', { OvertimeID: otId });
-}
-
-function handleGetMechanicAttendance_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance');
-  if (!sheet) return jsonOk_('Attendance loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
-      logs.push({
-        AttendanceID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        Date: data[i][3],
-        CheckInTime: data[i][4],
-        CheckOutTime: data[i][5],
-        DutyHours: data[i][8],
-        Status: data[i][9]
-      });
-    }
-  }
-  return jsonOk_('Attendance loaded.', logs);
-}
-
-function handleAdminGetMechanicDutyRecords_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
-  var records = [];
-  if (sheet) {
-    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
-    for (var i = 0; i < rows.length; i++) {
-      if (String(rows[i].Is_Deleted || '').toUpperCase() === 'TRUE') continue;
-      records.push(normalizeDutyRowGas_(rows[i]));
-    }
-  }
-  records.sort(function (a, b) {
-    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
-      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
-  });
-  var summary = summarizeMechanicDutyGas_(records);
-  return jsonOk_('Mechanic duty records loaded.', {
-    records: records,
-    summary: summary,
-    serverTimestampMs: Date.now(),
-    timezone: 'Asia/Dubai'
-  });
-}
-
-function handleGetMechanicOvertime_(payload) {
-  var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime');
-  if (!sheet) return jsonOk_('Overtime loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
-      logs.push({
-        OvertimeID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        Date: data[i][3],
-        StartTime: data[i][4],
-        EndTime: data[i][5],
-        TotalHours: data[i][6],
-        Reason: data[i][7],
-        ApprovalStatus: data[i][8],
-        AdminRemarks: data[i][11]
-      });
-    }
-  }
-  return jsonOk_('Overtime loaded.', logs);
-}
-
-function parseDutyTimestampMsGas_(val, fallbackDate, fallbackTime) {
-  if (typeof val === 'number' && isFinite(val) && val > 0) return val;
-  if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
-  var raw = String(val || '').trim();
-  if (raw) {
-    if (/^\d{10,13}$/.test(raw)) {
-      var n = Number(raw);
-      return raw.length === 10 ? n * 1000 : n;
-    }
-    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
-      var p = Date.parse(raw);
-      if (!isNaN(p)) return p;
-    }
-    var dm = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
-    if (dm) {
-      return Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]) - 4, Number(dm[5]), Number(dm[6] || 0));
-    }
-    var fb = Date.parse(raw);
-    if (!isNaN(fb)) return fb;
-  }
-  var fd = String(fallbackDate || '').trim();
-  var ft = String(fallbackTime || '').trim();
-  if (fd) {
-    var dMatch = fd.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    var tMatch = ft.match(/^(\d{2}):(\d{2})(?::(\d{2}))?/);
-    if (dMatch) {
-      return Date.UTC(
-        Number(dMatch[1]),
-        Number(dMatch[2]) - 1,
-        Number(dMatch[3]),
-        Number(tMatch ? tMatch[1] : 0) - 4,
-        Number(tMatch ? tMatch[2] : 0),
-        Number(tMatch && tMatch[3] ? tMatch[3] : 0)
-      );
-    }
-  }
-  return 0;
-}
-
-function normalizeDutyRowGas_(r) {
-  return {
-    Duty_ID: String(r.Duty_ID || ''),
-    Mechanic_ID: String(r.Mechanic_ID || '').trim().toUpperCase(),
-    Mechanic_Name: String(r.Mechanic_Name || ''),
-    Duty_Start_Date: String(r.Duty_Start_Date || ''),
-    Duty_Start_Time: String(r.Duty_Start_Time || ''),
-    Duty_Start_Timestamp: String(r.Duty_Start_Timestamp || ''),
-    Duty_End_Date: String(r.Duty_End_Date || ''),
-    Duty_End_Time: String(r.Duty_End_Time || ''),
-    Duty_End_Timestamp: String(r.Duty_End_Timestamp || ''),
-    Total_Duty_Minutes: Number(r.Total_Duty_Minutes || 0) || 0,
-    Duty_Status: String(r.Duty_Status || '').trim().toUpperCase() === 'ON DUTY' ? 'ON DUTY' : 'OFF DUTY',
-    Created_At: String(r.Created_At || ''),
-    _rowIndex: r._rowIndex
-  };
-}
-
-function findActiveMechanicDutyGas_(mechId) {
-  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
-  if (!sheet) return null;
-  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
-  var target = String(mechId || '').trim().toUpperCase();
-  for (var i = rows.length - 1; i >= 0; i--) {
-    var row = rows[i];
-    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
-    if (String(row.Mechanic_ID || '').trim().toUpperCase() === target &&
-        String(row.Duty_Status || '').trim().toUpperCase() === 'ON DUTY') {
-      return normalizeDutyRowGas_(row);
-    }
-  }
-  return null;
-}
-
-function summarizeMechanicDutyGas_(records) {
-  var byMechMap = {};
-  var totalSessions = 0;
-  var activeNowCount = 0;
-  var totalCompletedMinutes = 0;
-  for (var i = 0; i < records.length; i++) {
-    var r = records[i];
-    var mechId = String(r.Mechanic_ID || '').trim().toUpperCase();
-    if (!mechId) continue;
-    totalSessions++;
-    var active = String(r.Duty_Status || '').toUpperCase() === 'ON DUTY';
-    var mins = Math.max(0, Number(r.Total_Duty_Minutes || 0) || 0);
-    if (active) activeNowCount++;
-    else totalCompletedMinutes += mins;
-
-    if (!byMechMap[mechId]) {
-      byMechMap[mechId] = {
-        mechanicId: mechId,
-        mechanicName: String(r.Mechanic_Name || mechId),
-        totalMinutes: 0,
-        totalHoursDecimal: 0,
-        totalHoursFormatted: '0h 00m',
-        completedSessions: 0,
-        activeSessions: 0,
-        isCurrentlyOnDuty: false,
-        activeSinceTimestamp: '',
-        lastDutyDate: ''
-      };
-    }
-    var item = byMechMap[mechId];
-    if (active) {
-      item.activeSessions++;
-      item.isCurrentlyOnDuty = true;
-      item.activeSinceTimestamp = r.Duty_Start_Timestamp || item.activeSinceTimestamp;
-    } else {
-      item.completedSessions++;
-      item.totalMinutes = Math.round((item.totalMinutes + mins) * 100) / 100;
-    }
-    if (r.Duty_Start_Date && (!item.lastDutyDate || r.Duty_Start_Date > item.lastDutyDate)) {
-      item.lastDutyDate = r.Duty_Start_Date;
-    }
-  }
-
-  var byMechanic = Object.keys(byMechMap).map(function (k) {
-    var it = byMechMap[k];
-    var totalSec = Math.round(it.totalMinutes * 60);
-    var hrs = Math.floor(totalSec / 3600);
-    var remMins = Math.floor((totalSec % 3600) / 60);
-    it.totalHoursDecimal = Math.round((it.totalMinutes / 60) * 100) / 100;
-    it.totalHoursFormatted = hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm';
-    return it;
-  });
-  byMechanic.sort(function (a, b) {
-    if (a.isCurrentlyOnDuty !== b.isCurrentlyOnDuty) return a.isCurrentlyOnDuty ? -1 : 1;
-    return b.totalMinutes - a.totalMinutes;
-  });
-  return {
-    totalSessions: totalSessions,
-    activeNowCount: activeNowCount,
-    totalCompletedMinutes: Math.round(totalCompletedMinutes * 100) / 100,
-    totalCompletedHoursDecimal: Math.round((totalCompletedMinutes / 60) * 100) / 100,
-    byMechanic: byMechanic
-  };
-}
-
-function handleMechanicStartDuty_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  return withLock_(function () {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
-    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
-    var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
-    var clientReqId = String(payload.ClientRequestId || '').trim();
-    var props = PropertiesService.getScriptProperties();
-
-    if (clientReqId) {
-      var cachedRaw = props.getProperty('DUTY_START_' + mechId + '_' + clientReqId);
-      if (cachedRaw) {
-        try {
-          var cachedObj = JSON.parse(cachedRaw);
-          var existingMatch = findRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, 'Duty_ID', cachedObj.Duty_ID);
-          return jsonOk_('Duty session already recorded.', {
-            duty: existingMatch ? normalizeDutyRowGas_(existingMatch) : cachedObj,
-            serverTimestampMs: Date.now(),
-            idempotent: true
-          });
-        } catch (e) {}
-      }
-    }
-
-    var active = findActiveMechanicDutyGas_(mechId);
-    if (active) {
-      return jsonErr_('You already have an active ON DUTY session. End your current duty before starting a new one.');
-    }
-
-    var nowMs = Date.now();
-    var startMs = nowMs;
-    if (payload.OfflineStartTimestamp) {
-      var parsedOffline = parseDutyTimestampMsGas_(payload.OfflineStartTimestamp);
-      if (parsedOffline > 0 && parsedOffline <= nowMs + 120000 && parsedOffline >= nowMs - 7 * 24 * 3600 * 1000) {
-        startMs = Math.min(parsedOffline, nowMs);
-      }
-    }
-    var startDateObj = new Date(startMs);
-    var startDate = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
-    var startTime = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'HH:mm:ss');
-    var startIso = startDateObj.toISOString();
-    var dutyId = generateId_('DUTY');
-    var record = {
-      Duty_ID: dutyId,
-      Mechanic_ID: mechId,
-      Mechanic_Name: mechName,
-      Duty_Start_Date: startDate,
-      Duty_Start_Time: startTime,
-      Duty_Start_Timestamp: startIso,
-      Duty_End_Date: '',
-      Duty_End_Time: '',
-      Duty_End_Timestamp: '',
-      Total_Duty_Minutes: 0,
-      Duty_Status: 'ON DUTY',
-      Created_At: nowDubai_()
-    };
-
-    appendRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, record);
-    if (clientReqId) {
-      props.setProperty('DUTY_START_' + mechId + '_' + clientReqId, JSON.stringify(record));
-    }
-    logActivity_('MECHANIC', mechId, 'DUTY_START', 'Started duty ' + dutyId + ' at ' + startDate + ' ' + startTime);
-    return jsonOk_('Duty started successfully.', {
-      duty: record,
-      serverTimestampMs: Date.now()
-    });
-  });
-}
-
-function handleMechanicEndDuty_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  return withLock_(function () {
-    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
-    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
-    var reqDutyId = String(payload.Duty_ID || '').trim().toUpperCase();
-    var clientReqId = String(payload.ClientRequestId || '').trim();
-    var props = PropertiesService.getScriptProperties();
-
-    if (clientReqId) {
-      var cachedEndRaw = props.getProperty('DUTY_END_' + mechId + '_' + clientReqId);
-      if (cachedEndRaw) {
-        try {
-          var cachedEndObj = JSON.parse(cachedEndRaw);
-          return jsonOk_('Duty end already saved.', {
-            duty: cachedEndObj,
-            serverTimestampMs: Date.now(),
-            idempotent: true
-          });
-        } catch (e) {}
-      }
-    }
-
-    var active = findActiveMechanicDutyGas_(mechId);
-    if (!active || (reqDutyId && String(active.Duty_ID || '').toUpperCase() !== reqDutyId)) {
-      return jsonErr_('Cannot end duty: no active ON DUTY session found.');
-    }
-
-    var nowMs = Date.now();
-    var startMs = parseDutyTimestampMsGas_(active.Duty_Start_Timestamp, active.Duty_Start_Date, active.Duty_Start_Time) || nowMs;
-    var endMs = nowMs;
-    if (payload.OfflineEndTimestamp) {
-      var parsedEnd = parseDutyTimestampMsGas_(payload.OfflineEndTimestamp);
-      if (parsedEnd >= startMs && parsedEnd <= nowMs + 120000) {
-        endMs = Math.min(parsedEnd, nowMs);
-      }
-    }
-    var effectiveEndMs = Math.max(startMs, endMs);
-    var endDateObj = new Date(effectiveEndMs);
-    var endDate = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
-    var endTime = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'HH:mm:ss');
-    var endIso = endDateObj.toISOString();
-    var totalMinutes = effectiveEndMs > startMs ? Math.round(((effectiveEndMs - startMs) / 60000) * 100) / 100 : 0;
-
-    updateRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, active._rowIndex, {
-      Duty_End_Date: endDate,
-      Duty_End_Time: endTime,
-      Duty_End_Timestamp: endIso,
-      Total_Duty_Minutes: totalMinutes,
-      Duty_Status: 'OFF DUTY'
-    });
-
-    var updated = {
-      Duty_ID: active.Duty_ID,
-      Mechanic_ID: active.Mechanic_ID,
-      Mechanic_Name: active.Mechanic_Name,
-      Duty_Start_Date: active.Duty_Start_Date,
-      Duty_Start_Time: active.Duty_Start_Time,
-      Duty_Start_Timestamp: active.Duty_Start_Timestamp,
-      Duty_End_Date: endDate,
-      Duty_End_Time: endTime,
-      Duty_End_Timestamp: endIso,
-      Total_Duty_Minutes: totalMinutes,
-      Duty_Status: 'OFF DUTY',
-      Created_At: active.Created_At
-    };
-
-    if (clientReqId) {
-      props.setProperty('DUTY_END_' + mechId + '_' + clientReqId, JSON.stringify(updated));
-    }
-    logActivity_('MECHANIC', mechId, 'DUTY_END', 'Ended duty ' + active.Duty_ID + ' (' + totalMinutes + ' mins)');
-    return jsonOk_('Duty ended and saved successfully.', {
-      duty: updated,
-      serverTimestampMs: Date.now()
-    });
-  });
-}
-
-function handleGetMechanicDutyState_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
-  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
-  var myRecords = [];
-  if (sheet) {
-    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
-    for (var i = 0; i < rows.length; i++) {
-      var r = rows[i];
-      if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
-      if (String(r.Mechanic_ID || '').trim().toUpperCase() === mechId) {
-        myRecords.push(normalizeDutyRowGas_(r));
-      }
-    }
-  }
-  myRecords.sort(function (a, b) {
-    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
-      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
-  });
-  var activeDuty = null;
-  for (var j = 0; j < myRecords.length; j++) {
-    if (myRecords[j].Duty_Status === 'ON DUTY') {
-      activeDuty = myRecords[j];
-      break;
-    }
-  }
-  var summary = summarizeMechanicDutyGas_(myRecords);
-  return jsonOk_('Mechanic duty records loaded.', {
-    activeDuty: activeDuty,
-    history: myRecords,
-    summary: summary.byMechanic[0] || null,
-    serverTimestampMs: Date.now(),
-    timezone: 'Asia/Dubai'
-  });
-}
-
-function handleAdminGetAllMechanics_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var list = getAllRows_(FLEDX_SHEETS.MECHANICS).map(sanitizeMechanic_);
-  return jsonOk_('Mechanics loaded.', list);
-}
-
-function handleAdminCreateMechanic_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var rawId = String(payload.MechanicID || '').trim().toUpperCase().replace(/\s+/g, '-');
-    var fullName = String(payload.FullName || '').trim();
-    var mobile = String(payload.Mobile || '').trim();
-    var password = String(payload.Password || '');
-    var role = String(payload.Role || 'OIL_CHANGE_MECHANIC').trim().toUpperCase();
-
-    if (!fullName || !mobile) return jsonErr_('Full Name and Mobile are required.');
-    if (password.length < 6) return jsonErr_('Password must be at least 6 characters.');
-    if (['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].indexOf(role) === -1) {
-      return jsonErr_('Role must be OIL_CHANGE_MECHANIC or WORKSHOP_MECHANIC.');
-    }
-
-    var mechId = rawId || ('OMECH-' + Math.floor(100 + Math.random() * 900));
-    if (findMechanicById_(mechId)) {
-      return jsonErr_('Mechanic ID "' + mechId + '" already exists.');
-    }
-
-    var ts = nowDubai_();
-    var rec = {
-      MechanicID: mechId,
-      FullName: fullName,
-      Mobile: mobile,
-      Email: String(payload.Email || '').trim(),
-      Workshop: String(payload.Workshop || 'Oil Change Bay').trim(),
-      Specialization: String(payload.Specialization || (role === 'OIL_CHANGE_MECHANIC' ? 'Engine Oil Service' : 'General Repair')).trim(),
-      Role: role,
-      PIN: '',
-      PasswordHash: hashSecret_(password),
-      Status: 'APPROVED',
-      IsActive: 'TRUE',
-      CreatedBy: ctx.admin.AdminEmail || ctx.admin.AdminID,
-      LastLogin: '',
-      ResetAt: '',
-      CreatedAt: ts,
-      UpdatedAt: ts
-    };
-    appendRowObj_(FLEDX_SHEETS.MECHANICS, rec);
-    logActivity_('ADMIN', ctx.admin.AdminID, 'CREATE_MECHANIC', 'Created ' + role + ' account ' + mechId);
-    return jsonOk_('Mechanic account created (' + mechId + ').', sanitizeMechanic_(rec));
-  });
-}
-
-function handleAdminToggleMechanicStatus_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var mechId = String(payload.MechanicID || '').trim().toUpperCase();
-    var mech = findMechanicById_(mechId);
-    if (!mech) return jsonErr_('Mechanic not found.');
-    var activate = payload.IsActive !== undefined
-      ? String(payload.IsActive).toUpperCase() === 'TRUE'
-      : String(mech.Status || '').toUpperCase() !== 'APPROVED';
-    var nextStatus = activate ? 'APPROVED' : 'INACTIVE';
-    updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
-      Status: nextStatus,
-      IsActive: activate ? 'TRUE' : 'FALSE',
-      UpdatedAt: nowDubai_()
-    });
-    if (!activate) purgeSubjectSessions_(mechId);
-    createNotification_(mechId, 'Account ' + (activate ? 'Activated' : 'Deactivated'), activate ? 'Your FLEDX Mechanic account is now active.' : 'Your FLEDX Mechanic account was deactivated by Admin.', 'MECHANIC_' + nextStatus);
-    logActivity_('ADMIN', ctx.admin.AdminID, 'TOGGLE_MECHANIC_STATUS', mechId + ' -> ' + nextStatus);
-    return jsonOk_('Mechanic ' + mechId + (activate ? ' activated.' : ' deactivated.'), sanitizeMechanic_(findMechanicById_(mechId)));
-  });
-}
-
-function handleAdminResetMechanicPassword_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
-    var mechId = String(payload.MechanicID || '').trim().toUpperCase();
-    var newPassword = String(payload.NewPassword || payload.Password || '');
-    if (!mechId) return jsonErr_('MechanicID is required.');
-    if (newPassword.length < 6) return jsonErr_('New password must be at least 6 characters.');
-    var mech = findMechanicById_(mechId);
-    if (!mech) return jsonErr_('Mechanic not found.');
-    var ts = nowDubai_();
-    updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
-      PasswordHash: hashSecret_(newPassword),
-      PIN: '',
-      ResetAt: ts,
-      UpdatedAt: ts
-    });
-    purgeSubjectSessions_(mechId);
-    createNotification_(mechId, 'Password Reset by Admin', 'Your FLEDX Mechanic password was reset by Admin.', 'MECHANIC_PASSWORD_RESET');
-    logActivity_('ADMIN', ctx.admin.AdminID, 'RESET_MECHANIC_PASSWORD', 'Reset password for ' + mechId);
-    return jsonOk_('Password reset for mechanic ' + mechId + '.', sanitizeMechanic_(findMechanicById_(mechId)));
-  });
-}
-
-function handleAdminApproveMechanic_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var mechId = String(payload.MechanicID || '').trim().toUpperCase();
-  var status = String(payload.Status || 'APPROVED').trim().toUpperCase();
-  if (['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE'].indexOf(status) === -1) {
-    return jsonErr_('Invalid mechanic status.');
-  }
-  var mech = findMechanicById_(mechId);
-  if (!mech) return jsonErr_('Mechanic not found.');
-  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
-    Status: status,
-    IsActive: status === 'APPROVED' ? 'TRUE' : 'FALSE',
-    UpdatedAt: nowDubai_()
-  });
-  if (status !== 'APPROVED') purgeSubjectSessions_(mechId);
-  logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_MECHANIC', mechId + ' -> ' + status);
-  return jsonOk_('Mechanic status updated.', sanitizeMechanic_(findMechanicById_(mechId)));
-}
-
-function handleAdminAssignMechanicJob_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
-  var jobId = 'JOB-' + Date.now();
-  sheet.appendRow([
-    jobId,
-    payload.MechanicID || '',
-    payload.MechanicName || 'Assigned Mechanic',
-    payload.BikeID || '',
-    payload.RegistrationNumber || 'N/A',
-    payload.RiderID || '',
-    payload.RiderName || '',
-    payload.IssueSummary || '',
-    payload.AdminInstructions || '',
-    'ASSIGNED',
-    '',
-    '',
-    Number(payload.LaborCost || 0),
-    Number(payload.PartsCost || 0),
-    Number(payload.OilCost || 0),
-    Number(payload.LaborCost || 0) + Number(payload.PartsCost || 0) + Number(payload.OilCost || 0),
-    '',
-    new Date().toISOString().slice(0, 10),
-    '',
-    new Date().toISOString()
-  ]);
-  return jsonOk_('Job assigned successfully.', { JobID: jobId });
-}
-
-function handleAdminGetMechanicAttendance_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance');
-  if (!sheet) return jsonOk_('Attendance loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    logs.push({
-      AttendanceID: data[i][0],
-      MechanicID: data[i][1],
-      MechanicName: data[i][2],
-      Date: data[i][3],
-      CheckInTime: data[i][4],
-      CheckOutTime: data[i][5],
-      DutyHours: data[i][8],
-      Status: data[i][9]
-    });
-  }
-  return jsonOk_('Attendance loaded.', logs);
-}
-
-function handleAdminGetMechanicOvertime_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime');
-  if (!sheet) return jsonOk_('Overtime loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    logs.push({
-      OvertimeID: data[i][0],
-      MechanicID: data[i][1],
-      MechanicName: data[i][2],
-      Date: data[i][3],
-      StartTime: data[i][4],
-      EndTime: data[i][5],
-      TotalHours: data[i][6],
-      Reason: data[i][7],
-      ApprovalStatus: data[i][8],
-      AdminRemarks: data[i][11]
-    });
-  }
-  return jsonOk_('Overtime loaded.', logs);
-}
-
-function handleAdminReviewMechanicOvertime_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime');
-  if (!sheet) return jsonErr_('Overtime tab not found.');
-  var otId = String(payload.OvertimeID || '').trim();
-  var decision = String(payload.Decision || 'APPROVED').toUpperCase();
-  var remarks = String(payload.AdminRemarks || '').trim();
-  var data = sheet.getDataRange().getValues();
-
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]) === otId) {
-      sheet.getRange(i + 1, 9).setValue(decision);
-      sheet.getRange(i + 1, 10).setValue('admin@fledx.ae');
-      sheet.getRange(i + 1, 11).setValue(new Date().toISOString());
-      sheet.getRange(i + 1, 12).setValue(remarks);
-      return jsonOk_('Overtime ' + decision.toLowerCase(), { OvertimeID: otId });
-    }
-  }
-  return jsonErr_('Overtime record not found.');
-}
-
-function handleAdminGetMechanicJobs_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs');
-  if (!sheet) return jsonOk_('Mechanic jobs loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var jobs = [];
-  for (var i = 1; i < data.length; i++) {
-    jobs.push({
-      JobID: data[i][0],
-      MechanicID: data[i][1],
-      MechanicName: data[i][2],
-      BikeID: data[i][3],
-      RegistrationNumber: data[i][4],
-      RiderID: data[i][5],
-      RiderName: data[i][6],
-      IssueSummary: data[i][7],
-      AdminInstructions: data[i][8],
-      Status: data[i][9],
-      RepairNotes: data[i][10],
-      PhotoFileIDs: data[i][11],
-      LaborCost: data[i][12],
-      PartsCost: data[i][13],
-      OilCost: data[i][14],
-      TotalInvoice: data[i][15],
-      InvoiceNotes: data[i][16],
-      AssignedDate: data[i][17],
-      CompletedDate: data[i][18],
-      CreatedAt: data[i][19]
-    });
-  }
-  return jsonOk_('Mechanic jobs loaded.', jobs);
-}
-
-function handleGetTeamContacts_(payload) {
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Team_Contacts');
-  if (!sheet) return jsonOk_('Team contacts loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var contacts = [];
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][7]).toUpperCase() === 'ACTIVE') {
-      contacts.push({
-        ContactID: data[i][0],
-        NameEnglish: data[i][1],
-        NameArabic: data[i][2],
-        DepartmentEnglish: data[i][3],
-        DepartmentArabic: data[i][4],
-        WhatsAppNumber: data[i][5],
-        PhoneNumber: data[i][6],
-        Status: data[i][7],
-        DisplayOrder: data[i][8]
-      });
-    }
-  }
-  return jsonOk_('Team contacts loaded.', contacts);
-}
-
-function handleAdminGetTeamContacts_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Team_Contacts');
-  if (!sheet) return jsonOk_('Admin contacts loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var contacts = [];
-  for (var i = 1; i < data.length; i++) {
-    contacts.push({
-      ContactID: data[i][0],
-      NameEnglish: data[i][1],
-      NameArabic: data[i][2],
-      DepartmentEnglish: data[i][3],
-      DepartmentArabic: data[i][4],
-      WhatsAppNumber: data[i][5],
-      PhoneNumber: data[i][6],
-      Status: data[i][7],
-      DisplayOrder: data[i][8]
-    });
-  }
-  return jsonOk_('Admin contacts loaded.', contacts);
-}
-
-function handleAdminSaveTeamContact_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Team_Contacts') || ss.insertSheet('Team_Contacts');
-  var contactId = String(payload.ContactID || '').trim();
-
-  if (contactId) {
-    var data = sheet.getDataRange().getValues();
-    for (var i = 1; i < data.length; i++) {
-      if (String(data[i][0]) === contactId) {
-        var row = i + 1;
-        sheet.getRange(row, 2).setValue(payload.NameEnglish || '');
-        sheet.getRange(row, 3).setValue(payload.NameArabic || '');
-        sheet.getRange(row, 4).setValue(payload.DepartmentEnglish || '');
-        sheet.getRange(row, 5).setValue(payload.DepartmentArabic || '');
-        sheet.getRange(row, 6).setValue(payload.WhatsAppNumber || '');
-        sheet.getRange(row, 7).setValue(payload.PhoneNumber || '');
-        sheet.getRange(row, 8).setValue(payload.Status || 'ACTIVE');
-        sheet.getRange(row, 9).setValue(Number(payload.DisplayOrder || 1));
-        return jsonOk_('Contact updated successfully.', { ContactID: contactId });
-      }
-    }
-  }
-
-  var newId = 'CNT-' + Date.now();
-  sheet.appendRow([
-    newId,
-    payload.NameEnglish || '',
-    payload.NameArabic || '',
-    payload.DepartmentEnglish || '',
-    payload.DepartmentArabic || '',
-    payload.WhatsAppNumber || '',
-    payload.PhoneNumber || '',
-    payload.Status || 'ACTIVE',
-    Number(payload.DisplayOrder || 1),
-    new Date().toISOString()
-  ]);
-  return jsonOk_('Contact created successfully.', { ContactID: newId });
-}
-
-function handleAdminDeleteTeamContact_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return withLock_(function () {
+  // Share Master Google Spreadsheet
+  try {
     var ss = getSpreadsheet_();
-    var sheet = ss.getSheetByName('Team_Contacts');
-    if (!sheet) return jsonErr_('Team_Contacts tab not found.');
-    var contactId = String(payload.ContactID || '').trim();
-    if (!contactId) return jsonErr_('ContactID is required.');
-    var delRes = deleteRowsByRecordIdVerifiedGas_(sheet, 'ContactID', contactId);
-    if (delRes.deletedRows === 0) return jsonErr_('Contact not found.');
-    if (!delRes.verifiedGone) return jsonErr_('Deletion verification failed in Google Sheets.');
-    recordSheetDeletionTombstoneGas_('Team_Contacts', contactId, ctx.admin.AdminEmail, 'HARD_DELETE', 'Deleted Team Contact', 'ADMIN_PANEL');
-    if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('Team_Contacts', 'PERMANENT_DELETE', contactId, ctx.admin.AdminEmail);
+    if (isViewer) {
+      try { ss.removeEditor(email); } catch (e) {}
+      ss.addViewer(email);
+    } else {
+      try { ss.removeViewer(email); } catch (e) {}
+      ss.addEditor(email);
     }
-    return jsonOk_('Contact permanently deleted and verified.', { verifiedGone: true, deletedRows: delRes.deletedRows });
-  });
+    result.sheetStatus = 'SHARED_SUCCESSFULLY';
+  } catch (err2) {
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = String(err2 && err2.message ? err2.message : err2);
+  }
+
+  return result;
 }
 
-function handleGetEmergencyAlerts_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Emergency_Alerts');
-  if (!sheet) return jsonOk_('Alerts loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var alerts = [];
-  for (var i = 1; i < data.length; i++) {
-    alerts.push({
-      AlertID: data[i][0],
-      RiderID: data[i][1],
-      RiderName: data[i][2],
-      RiderFullName: data[i][2],
-      BikeID: data[i][3],
-      RegistrationNumber: data[i][4],
-      AlertType: data[i][5],
-      Description: data[i][6],
-      MediaFileID: data[i][7],
-      MediaType: data[i][8],
-      Status: data[i][9],
-      AdminRemarks: data[i][10],
-      CreatedAt: data[i][11],
-      Latitude: data[i][12] || null,
-      Longitude: data[i][13] || null,
-      Accuracy: data[i][14] || null,
-      Address: data[i][15] || '',
-      LocationTimestamp: data[i][16] || '',
-      GoogleMapsUrl: data[i][17] || '',
-      HasLocation: Boolean(data[i][12] && data[i][13])
-    });
-  }
-  return jsonOk_('Alerts loaded.', alerts.reverse());
-}
-
-function handleSubmitEmergencyAlert_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Emergency_Alerts') || ss.insertSheet('Emergency_Alerts');
-  var alertId = 'EM-' + Date.now();
-  var lat = payload.Latitude !== undefined && payload.Latitude !== null && payload.Latitude !== '' ? Number(payload.Latitude) : '';
-  var lng = payload.Longitude !== undefined && payload.Longitude !== null && payload.Longitude !== '' ? Number(payload.Longitude) : '';
-  var accuracy = payload.Accuracy ? Number(payload.Accuracy) : '';
-  var address = String(payload.Address || '').trim();
-  var locTs = String(payload.LocationTimestamp || '').trim();
-  var gMapsUrl = String(payload.GoogleMapsUrl || (lat !== '' && lng !== '' ? ('https://www.google.com/maps?q=' + lat + ',' + lng) : ''));
-
-  sheet.appendRow([
-    alertId,
-    ctx.rider.RiderID,
-    ctx.rider.FullName || payload.RiderName || '',
-    payload.BikeID || '',
-    payload.RegistrationNumber || '',
-    payload.AlertType || 'Bike Breakdown',
-    payload.Description || '',
-    '',
-    payload.MimeType || 'image/jpeg',
-    'OPEN',
-    '',
-    nowDubai_(),
-    lat,
-    lng,
-    accuracy,
-    address,
-    locTs,
-    gMapsUrl,
-    (lat !== '' && lng !== '') ? 'TRUE' : 'FALSE'
-  ]);
-  return jsonOk_('Emergency alert sent.', { AlertID: alertId });
-}
-
-function handleResolveEmergencyAlert_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Emergency_Alerts');
-  if (!sheet) return jsonErr_('Emergency_Alerts tab not found.');
-  var alertId = String(payload.AlertID || '').trim();
-  var data = sheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]) === alertId) {
-      sheet.getRange(i + 1, 10).setValue('RESOLVED');
-      sheet.getRange(i + 1, 11).setValue(payload.AdminRemarks || 'Resolved by admin');
-      return jsonOk_('Emergency resolved.');
-    }
-  }
-  return jsonErr_('Alert not found.');
-}
-
-function handleAdminSendAlertNotification_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var ss = getSpreadsheet_();
-  var notifSheet = ss.getSheetByName('Notifications') || ss.insertSheet('Notifications');
-  var targetGroup = String(payload.TargetGroup || 'ALL_RIDERS').toUpperCase();
-  var targetId = String(payload.TargetID || '').trim().toUpperCase();
-  var title = String(payload.Title || '').trim();
-  var message = String(payload.Message || '').trim();
-  var priority = String(payload.Priority || 'URGENT').toUpperCase();
-  if (!title || !message) return jsonErr_('Alert title and message are required.');
-
-  var notifType = priority === 'URGENT' ? 'ADMIN_ALERT_URGENT' : (priority === 'WARNING' ? 'ADMIN_ALERT_WARNING' : 'ADMIN_ALERT_INFO');
-  var recipients = [];
-
-  if (targetGroup === 'ALL_RIDERS') {
-    var ridersSheet = ss.getSheetByName('Riders');
-    if (ridersSheet) {
-      var rData = ridersSheet.getDataRange().getValues();
-      for (var i = 1; i < rData.length; i++) {
-        if (String(rData[i][10]).toUpperCase() === 'APPROVED') {
-          recipients.push(String(rData[i][0]));
-        }
-      }
-    }
-  } else if (targetGroup === 'SINGLE_RIDER') {
-    recipients.push(targetId);
-  } else if (targetGroup === 'ALL_MECHANICS') {
-    var mechSheet = ss.getSheetByName('Mechanics');
-    if (mechSheet) {
-      var mData = mechSheet.getDataRange().getValues();
-      for (var j = 1; j < mData.length; j++) {
-        if (String(mData[j][7]).toUpperCase() === 'APPROVED') {
-          recipients.push(String(mData[j][0]).toUpperCase());
-        }
-      }
-    }
-  } else if (targetGroup === 'SINGLE_MECHANIC') {
-    recipients.push(targetId);
-  }
-
-  var now = new Date().toISOString();
-  for (var k = 0; k < recipients.length; k++) {
-    notifSheet.appendRow([
-      'NTF-' + Date.now() + '-' + k,
-      recipients[k],
-      title,
-      message,
-      notifType,
-      'FALSE',
-      now
-    ]);
-  }
-  return jsonOk_('Alert sent to ' + recipients.length + ' recipient(s).', { sentCount: recipients.length });
-}
-
-function handleAdminGetSentAlerts_(payload) {
-  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Notifications');
-  if (!sheet) return jsonOk_('Sent alerts loaded.', []);
-  var data = sheet.getDataRange().getValues();
-  var out = [];
-  for (var i = data.length - 1; i >= 1; i--) {
-    if (String(data[i][4]).indexOf('ADMIN_ALERT_') === 0) {
-      out.push({
-        NotificationID: data[i][0],
-        RiderID: data[i][1],
-        Title: data[i][2],
-        Message: data[i][3],
-        NotificationType: data[i][4],
-        IsRead: data[i][5],
-        CreatedAt: data[i][6]
-      });
-    }
-  }
-  return jsonOk_('Sent alerts loaded.', out);
-}
-
-function handleGetMechanicNotifications_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS)
-    .filter(function (n) {
-      return String(n.RiderID || '').toUpperCase() === mechId;
-    })
-    .reverse();
-  return jsonOk_('Mechanic notifications loaded.', rows);
-}
-
-function handleMarkMechanicNotificationRead_(payload) {
-  var ctx = requireOilJobMechanicSession_(payload);
-  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
-  var notifId = String(payload.NotificationID || '').trim();
-  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS);
-  for (var i = 0; i < rows.length; i++) {
-    if (String(rows[i].RiderID || '').toUpperCase() === mechId && (notifId === 'ALL' || String(rows[i].NotificationID) === notifId)) {
-      updateRowObj_(FLEDX_SHEETS.NOTIFICATIONS, rows[i]._rowIndex, { IsRead: 'TRUE' });
-    }
-  }
-  return jsonOk_('Notification updated.', null);
-}
-
-/****************************************
- * MODULE: Chat.gs
- ****************************************/
-
-/**
- * FLEDX DELIVERY SERVICE — Rider Live Chat (Private Conversation Isolation)
- */
-
-function handleGetMyConversation_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
-  var rows = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
-    return String(m.RiderID || '').trim().toUpperCase() === riderId;
-  }).sort(function (a, b) {
-    return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
-  });
-
-  // Mark admin messages as read in one batched column write
-  var unreadIndices = [];
-  for (var i = 0; i < rows.length; i++) {
-    if (String(rows[i].SenderType || '').toUpperCase() === 'ADMIN' && String(rows[i].IsRead).toUpperCase() !== 'TRUE') {
-      unreadIndices.push(rows[i]._rowIndex);
-      rows[i].IsRead = 'TRUE';
-    }
-  }
-  if (unreadIndices.length > 0) {
-    var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
-    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
-    var isReadCol = headers.indexOf('IsRead') + 1;
-    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
-      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
-      var colVals = range.getValues();
-      var touched = false;
-      for (var k = 0; k < unreadIndices.length; k++) {
-        var rIdx = unreadIndices[k] - 2;
-        if (rIdx >= 0 && rIdx < colVals.length) {
-          colVals[rIdx][0] = 'TRUE';
-          touched = true;
-        }
-      }
-      if (touched) range.setValues(colVals);
-    }
-  }
-  return jsonOk_('Conversation loaded.', rows);
-}
-
-function handleSendChatMessage_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
-  var text = String(payload.MessageText || '').trim();
-  var fileId = '';
-  var attachType = '';
-
-  if (payload.Base64Data && payload.MimeType) {
-    fileId = savePrivateDriveFile_(
-      PROP_KEYS.CHAT_FOLDER_ID,
-      riderId,
-      riderId + '_CHAT_' + (payload.FileName || 'photo.jpg'),
-      payload.MimeType,
-      payload.Base64Data
-    );
-    attachType = payload.MimeType;
-  }
-
-  var isLoc = payload.MessageType === 'LOCATION' || Boolean(payload.Latitude && payload.Longitude);
-  var lat = payload.Latitude !== undefined && payload.Latitude !== null && payload.Latitude !== '' ? Number(payload.Latitude) : '';
-  var lng = payload.Longitude !== undefined && payload.Longitude !== null && payload.Longitude !== '' ? Number(payload.Longitude) : '';
-  var address = String(payload.Address || '').trim();
-  var googleMapsUrl = String(payload.GoogleMapsUrl || (lat !== '' && lng !== '' ? ('https://www.google.com/maps?q=' + lat + ',' + lng) : ''));
-
-  if (!text && !fileId && !isLoc) {
-    return jsonErr_('Message text, location, or attachment is required.');
-  }
-
-  var msgId = generateId_('MSG');
-  var now = nowDubai_();
-  var msgRecord = {
-    MessageID: msgId,
-    ConversationID: 'CONV-' + riderId,
-    RiderID: riderId,
-    SenderType: 'RIDER',
-    MessageText: text || (isLoc ? ('📍 Shared Location: ' + (address || (lat + ', ' + lng))) : ''),
-    AttachmentFileID: fileId,
-    AttachmentType: attachType,
-    SentAt: now,
-    IsRead: 'FALSE',
-    MessageType: isLoc ? 'LOCATION' : 'TEXT',
-    Latitude: lat,
-    Longitude: lng,
-    Address: address,
-    GoogleMapsUrl: googleMapsUrl
+function revokeCentralAccessForAdmin_(targetEmail) {
+  var email = String(targetEmail || '').trim().toLowerCase();
+  var result = {
+    driveStatus: 'ACCESS_REVOKED',
+    driveError: '',
+    sheetStatus: 'ACCESS_REVOKED',
+    sheetError: ''
   };
-  appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
-  if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
-  }
+  if (!email) return result;
 
-  return jsonOk_('Message sent.', msgRecord);
-}
-
-function handleGetUnreadMessageCount_(payload) {
-  var ctx = requireRiderSession_(payload);
-  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
-  var count = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
-    return String(m.RiderID || '').trim().toUpperCase() === riderId &&
-      String(m.SenderType || '').toUpperCase() === 'ADMIN' &&
-      String(m.IsRead).toUpperCase() !== 'TRUE';
-  }).length;
-  return jsonOk_('Unread count loaded.', { unreadCount: count });
-}
-
-function handleGetChatCounterparty_(payload) {
-  requireRiderSession_(payload);
-  var admins = getAllRows_(FLEDX_SHEETS.ADMIN_USERS).filter(function (a) {
-    return String(a.IsActive || 'TRUE').toUpperCase() === 'TRUE' && String(a.Is_Deleted || '').toUpperCase() !== 'TRUE';
-  });
-  var primaryAdmin = null;
-  for (var i = 0; i < admins.length; i++) {
-    if (String(admins[i].Role || '').toUpperCase() === 'SUPER_ADMIN') {
-      primaryAdmin = admins[i];
-      break;
-    }
-  }
-  if (!primaryAdmin && admins.length > 0) primaryAdmin = admins[0];
-
-  var contacts = [];
   try {
-    contacts = getAllRows_(FLEDX_SHEETS.TEAM_CONTACTS).filter(function (c) {
-      return String(c.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
-        String(c.Status || 'ACTIVE').toUpperCase() === 'ACTIVE';
-    });
-  } catch (e) {
-    contacts = [];
+    var rootId = PropertiesService.getScriptProperties().getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+    if (rootId) {
+      var folder = DriveApp.getFolderById(rootId);
+      try { folder.removeEditor(email); } catch (e) {}
+      try { folder.removeViewer(email); } catch (e) {}
+    }
+  } catch (err) {
+    result.driveStatus = 'SHARING_FAILED';
+    result.driveError = String(err && err.message ? err.message : err);
   }
-  var support = contacts.length > 0 ? contacts[0] : null;
-  return jsonOk_('Chat counterparty loaded.', {
-    name: String((support && support.Name) || (primaryAdmin && primaryAdmin.AdminName) || 'FLEDX Fleet Operations'),
-    designation: String((support && support.Designation) || (primaryAdmin && primaryAdmin.Role) || 'Fleet Support Desk'),
-    mobile: String((support && (support.Phone || support.Mobile)) || '+971 00 000 0000'),
-    email: String((primaryAdmin && primaryAdmin.AdminEmail) || 'admin@fledx.ae'),
-    profileInfo: String((support && support.Department) || 'Official FLEDX Operations & Support')
-  });
+
+  try {
+    var ss = getSpreadsheet_();
+    try { ss.removeEditor(email); } catch (e) {}
+    try { ss.removeViewer(email); } catch (e) {}
+  } catch (err2) {
+    result.sheetStatus = 'SHARING_FAILED';
+    result.sheetError = String(err2 && err2.message ? err2.message : err2);
+  }
+
+  return result;
 }
 
-/****************************************
- * MODULE: Admin.gs
- ****************************************/
+function handleEnsureCentralDriveFolders_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
+  var folders = ensureCentralFledxDriveFolders_();
+  logActivity_('ADMIN', ctx.admin.AdminID, 'ENSURE_DRIVE_FOLDERS', 'Verified central Drive folder ' + folders.rootFolderId);
+  return jsonOk_('Central FLEDX Google Drive folders ready.', folders);
+}
 
+function handleShareAdminAccessGas_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
+  var email = String(payload.AdminEmail || '').trim().toLowerCase();
+  var role = String(payload.Role || 'ADMIN').toUpperCase();
+  var mode = String(payload.Mode || 'SHARE').toUpperCase();
+  var allowDirect = payload.AllowDirectDriveShare === true;
+  if (mode !== 'REVOKE' && (!allowDirect || role !== 'SUPER_ADMIN')) {
+    return jsonErr_('Direct Google Drive & Sheet sharing is restricted to owner/Super Admin accounts only. Regular workers use the FLEDX app securely without Drive access.');
+  }
+  var res = mode === 'REVOKE' ? revokeCentralAccessForAdmin_(email) : shareCentralAccessForAdmin_(email, role, true);
+  var adminRow = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+  if (adminRow) {
+    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, adminRow._rowIndex, {
+      Drive_Sharing_Status: res.driveStatus,
+      Sheet_Sharing_Status: res.sheetStatus,
+      Drive_Share_Error: res.driveError,
+      Sheet_Share_Error: res.sheetError,
+      Updated_At: nowDubai_()
+    });
+  }
+  getOrBumpSyncVersion_('admins', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
+  logActivity_('ADMIN', ctx.admin.AdminID, mode === 'REVOKE' ? 'REVOKE_GOOGLE_ACCESS' : 'SHARE_GOOGLE_ACCESS', email + ' => Drive:' + res.driveStatus + ', Sheet:' + res.sheetStatus);
+  return jsonOk_('Google Drive and Sheets sharing status updated.', res);
+}
+
+
+// === Admin.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Admin Panel & Forms App Backend Actions
  */
@@ -9401,14 +4497,18 @@ function handleTestConnection_(payload) {
     writeOk = Boolean(readBack && (rbVal === now || rbVal === "'" + now));
   }
 
-  var rootFolderId = getProp_(PROP_KEYS.ROOT_FOLDER_ID) || String(payload.rootFolderId || '').trim();
+  var rootFolderId =
+    getProp_(PROP_KEYS.ROOT_FOLDER_ID) ||
+    getProp_('CENTRAL_DRIVE_FOLDER_ID') ||
+    String(payload.rootFolderId || '').trim();
   var driveOk = false;
   if (rootFolderId) {
     try {
       var rf = DriveApp.getFolderById(rootFolderId);
       driveOk = !rf.isTrashed();
-      if (driveOk && !getProp_(PROP_KEYS.ROOT_FOLDER_ID)) {
-        setProp_(PROP_KEYS.ROOT_FOLDER_ID, rootFolderId);
+      if (driveOk) {
+        if (!getProp_(PROP_KEYS.ROOT_FOLDER_ID)) setProp_(PROP_KEYS.ROOT_FOLDER_ID, rootFolderId);
+        if (!getProp_('CENTRAL_DRIVE_FOLDER_ID')) setProp_('CENTRAL_DRIVE_FOLDER_ID', rootFolderId);
       }
     } catch (e) {
       driveOk = false;
@@ -9946,264 +5046,1509 @@ function handleBulkImportData_(payload) {
   });
 }
 
-/****************************************
- * MODULE: AdminAccess.gs
- ****************************************/
+function handleAdminGetRiderAccounts_(payload) {
+  requireAdminSession_(payload);
+  var q = String((payload && payload.search) || '').trim().toLowerCase();
+  var statusFilter = String((payload && payload.status) || 'ALL').trim();
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var live = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var sessions = getAllRows_(FLEDX_SHEETS.RIDER_SESSIONS);
 
-/**
- * FLEDX DELIVERY SERVICE — Central Drive Structure, Individual Gmail Sharing & Real-Time Version Sync
- * Uses DriveApp, SpreadsheetApp, LockService, CacheService, and Asia/Dubai timezone.
- */
-
-var FLEDX_CENTRAL_DRIVE_ROOT_NAME = 'FLEDX Master Fleet System';
-var FLEDX_CENTRAL_DRIVE_SUBFOLDERS = [
-  'Riders',
-  'Rider Documents',
-  'Rider Photos',
-  'Bikes',
-  'Bike Photos',
-  'Mechanics',
-  'Mechanic Documents',
-  'Invoices',
-  'Maintenance',
-  'Oil Changes',
-  'Other Attachments',
-  'Archived Files'
-];
-
-function getOrBumpSyncVersion_(moduleName, actionName, recordId, actorEmail) {
-  var props = PropertiesService.getScriptProperties();
-  var cache = null;
-  try { cache = CacheService.getScriptCache(); } catch (e) {}
-  var nowMs = new Date().getTime();
-  var cachedPrev = cache ? Number(cache.get('FLEDX_DB_VERSION') || 0) : 0;
-  var propPrev = Number(props.getProperty('FLEDX_DB_VERSION') || 0);
-  var prev = Math.max(cachedPrev, propPrev);
-  var next = Math.max(prev + 1, nowMs);
-  var meta = {
-    version: next,
-    updatedAt: nowDubai_(),
-    module: String(moduleName || 'general'),
-    action: String(actionName || 'UPDATE'),
-    recordId: String(recordId || ''),
-    actor: String(actorEmail || '')
-  };
-  var metaStr = JSON.stringify(meta);
-  if (cache) {
-    try {
-      cache.put('FLEDX_DB_VERSION', String(next), 300);
-      cache.put('FLEDX_DB_VERSION_META', metaStr, 300);
-    } catch (e) {}
-  }
-  props.setProperty('FLEDX_DB_VERSION', String(next));
-  props.setProperty('FLEDX_DB_VERSION_META', metaStr);
-  return meta;
-}
-
-function handleGetSyncVersion_() {
-  var cache = null;
-  try {
-    cache = CacheService.getScriptCache();
-    var cached = cache.get('FLEDX_DB_VERSION_META');
-    if (cached) {
-      return jsonOk_('Sync version ready.', JSON.parse(cached));
+  var liveMap = {};
+  for (var i = 0; i < live.length; i++) {
+    if (String(live[i].AssignmentStatus || '').toUpperCase() === 'ACTIVE') {
+      liveMap[String(live[i].RiderID || '').trim().toUpperCase()] = live[i];
     }
-  } catch (e) {}
-  var props = PropertiesService.getScriptProperties();
-  var raw = props.getProperty('FLEDX_DB_VERSION_META');
-  if (raw) {
-    try {
-      if (cache) cache.put('FLEDX_DB_VERSION_META', raw, 300);
-      return jsonOk_('Sync version ready.', JSON.parse(raw));
-    } catch (e) {}
   }
-  var fallbackMeta = {
-    version: Number(props.getProperty('FLEDX_DB_VERSION') || Date.now()),
-    updatedAt: nowDubai_(),
-    module: 'system',
-    action: 'READY',
-    recordId: '',
-    actor: ''
-  };
-  if (cache) {
-    try { cache.put('FLEDX_DB_VERSION_META', JSON.stringify(fallbackMeta), 300); } catch (e) {}
-  }
-  return jsonOk_('Sync version ready.', fallbackMeta);
-}
 
-function ensureCentralFledxDriveFolders_() {
-  return withLock_(function () {
-    var props = PropertiesService.getScriptProperties();
-    var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
-    var rootFolder = null;
-    if (rootId) {
-      try {
-        rootFolder = DriveApp.getFolderById(rootId);
-        if (rootFolder.isTrashed()) rootFolder = null;
-      } catch (e) {
-        rootFolder = null;
+  var accounts = [];
+  for (var r = 0; r < riders.length; r++) {
+    var row = riders[r];
+    var rid = String(row.RiderID || '').trim().toUpperCase();
+    var assign = liveMap[rid];
+    var acctStatus = String(row.Account_Status || '').trim();
+    if (!acctStatus) {
+      var st = String(row.Status || '').toUpperCase();
+      acctStatus = st === 'SUSPENDED' ? 'Suspended' : (st === 'REMOVED' ? 'Removed' : (st === 'REJECTED' ? 'Inactive' : 'Active'));
+    }
+    var activeCount = 0;
+    for (var s = 0; s < sessions.length; s++) {
+      if (String(sessions[s].Rider_ID || '').trim().toUpperCase() === rid && String(sessions[s].Status || '').toUpperCase() === 'ACTIVE') {
+        activeCount++;
       }
     }
-    if (!rootFolder) {
-      var found = DriveApp.getFoldersByName(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
-      rootFolder = found.hasNext() ? found.next() : DriveApp.createFolder(FLEDX_CENTRAL_DRIVE_ROOT_NAME);
-      props.setProperty('CENTRAL_DRIVE_FOLDER_ID', rootFolder.getId());
-    }
-
-    var map = {};
-    for (var i = 0; i < FLEDX_CENTRAL_DRIVE_SUBFOLDERS.length; i++) {
-      var name = FLEDX_CENTRAL_DRIVE_SUBFOLDERS[i];
-      var subIt = rootFolder.getFoldersByName(name);
-      var subFolder = subIt.hasNext() ? subIt.next() : rootFolder.createFolder(name);
-      map[name] = subFolder.getId();
-    }
-    props.setProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON', JSON.stringify(map));
-
-    return {
-      rootFolderId: rootFolder.getId(),
-      rootFolderUrl: rootFolder.getUrl(),
-      subfolders: map
+    var item = {
+      RiderID: row.RiderID,
+      FullName: row.FullName || '',
+      Mobile: row.Mobile || '',
+      Email: row.Email || '',
+      Project: row.Project || '',
+      Status: row.Status || '',
+      Account_Status: acctStatus,
+      BikeNumber: assign ? (assign.RegistrationNumber || '') : '',
+      BikeID: assign ? (assign.BikeID || '') : '',
+      Force_Password_Reset: String(row.Force_Password_Reset || 'FALSE').toUpperCase() === 'TRUE',
+      LastLogin: row.LastLogin || '',
+      Password_Updated_At: row.Password_Updated_At || '',
+      Active_Session_Count: activeCount,
+      Suspension_Reason: row.Account_Status_Reason || row.RejectionReason || ''
     };
+    if (statusFilter !== 'ALL' && item.Account_Status !== statusFilter) continue;
+    if (q) {
+      var hay = [item.RiderID, item.FullName, item.Mobile, item.BikeNumber].join(' ').toLowerCase();
+      if (hay.indexOf(q) === -1) continue;
+    }
+    accounts.push(item);
+  }
+
+  return jsonOk_('Rider accounts loaded.', {
+    accounts: accounts,
+    resetRequests: getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS).slice(-100).reverse(),
+    auditLogs: getAllRows_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT).slice(-150).reverse()
   });
 }
 
-function shareCentralAccessForAdmin_(targetEmail, role, allowDirectDriveShare) {
-  var email = String(targetEmail || '').trim().toLowerCase();
-  var roleUp = String(role || '').toUpperCase();
-  var result = {
-    driveStatus: 'NOT_SHARED',
-    driveError: '',
-    sheetStatus: 'NOT_SHARED',
-    sheetError: ''
+function handleAdminSetRiderAccountStatus_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var nextStatus = String((payload && payload.Account_Status) || '').trim();
+    var reason = String((payload && payload.Reason) || '').trim();
+    if (['Active', 'Inactive', 'Suspended', 'Removed'].indexOf(nextStatus) === -1) {
+      return jsonErr_('Account_Status must be Active, Inactive, Suspended, or Removed.');
+    }
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+
+    var now = nowDubai_();
+    var mappedStatus = nextStatus === 'Suspended' ? 'SUSPENDED' : (nextStatus === 'Active' ? 'APPROVED' : rider.Status);
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      Account_Status: nextStatus,
+      Account_Status_Reason: reason,
+      Status: mappedStatus,
+      UpdatedAt: now
+    });
+    if (nextStatus !== 'Active') {
+      purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Account status changed to ' + nextStatus);
+    }
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'ACCOUNT_STATUS_' + nextStatus.toUpperCase(),
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: reason || ('Changed status to ' + nextStatus),
+      Created_At: now
+    });
+    bumpSyncVersionSafe_('riders', 'adminSetRiderAccountStatus');
+    return jsonOk_('Rider account status updated to ' + nextStatus + '.', { RiderID: riderId, Account_Status: nextStatus });
+  });
+}
+
+function handleAdminLogoutRiderAllDevices_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+    purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Admin forced logout from all devices');
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'LOGOUT_ALL_DEVICES',
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: 'Forced logout from all devices',
+      Created_At: nowDubai_()
+    });
+    return jsonOk_('Logged out ' + riderId + ' from all devices.', { RiderID: riderId });
+  });
+}
+
+function handleAdminForceRiderPasswordReset_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider not found.');
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { Force_Password_Reset: 'TRUE', UpdatedAt: now });
+    purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Admin forced password reset');
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'FORCE_PASSWORD_RESET',
+      Performed_By: String(ctx.admin.AdminEmail),
+      Details: 'Admin forced password/PIN reset on next login',
+      Created_At: now
+    });
+    bumpSyncVersionSafe_('riders', 'adminForceRiderPasswordReset');
+    return jsonOk_('Password reset forced for ' + riderId + '.', { RiderID: riderId });
+  });
+}
+
+function handleAdminApprovePasswordResetRequest_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var resetId = String((payload && payload.Reset_ID) || '').trim();
+    var decision = String((payload && payload.Decision) || 'APPROVE').toUpperCase();
+    var reqRow = findRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, 'Reset_ID', resetId);
+    if (!reqRow) return jsonErr_('Password reset request not found.');
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+      Status: decision === 'REJECT' ? 'REJECTED' : 'APPROVED',
+      Processed_By: String(ctx.admin.AdminEmail),
+      Processed_At: now,
+      Remarks: String((payload && payload.Remarks) || '')
+    });
+    if (decision !== 'REJECT' && payload.NewPIN) {
+      var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(reqRow.Rider_ID || '').trim());
+      if (rider) {
+        updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+          PINHash: hashSecret_(String(payload.NewPIN).trim()),
+          Force_Password_Reset: 'TRUE',
+          Password_Updated_At: now,
+          UpdatedAt: now
+        });
+        purgeSubjectSessions_(String(rider.RiderID), String(ctx.admin.AdminEmail), 'Password reset approved');
+      }
+    }
+    bumpSyncVersionSafe_('riders', 'adminApprovePasswordResetRequest');
+    return jsonOk_('Password reset request ' + (decision === 'REJECT' ? 'rejected.' : 'approved.'), { Reset_ID: resetId });
+  });
+}
+
+function handleLogBulkExport_(payload) {
+  var ctx = requireAdminSession_(payload);
+  var entry = {
+    ExportID: generateId_('EXP'),
+    ModuleName: String((payload && payload.moduleName) || 'Report'),
+    Format: String((payload && payload.format) || 'XLSX').toUpperCase(),
+    RowCount: Number((payload && payload.rowCount) || 0),
+    ExportedBy: String(ctx.admin.AdminEmail),
+    FiltersSummary: String((payload && payload.filtersSummary) || ''),
+    CreatedAt: nowDubai_()
   };
-
-  if (!email) {
-    result.driveStatus = 'SHARING_FAILED';
-    result.driveError = 'Missing Gmail address.';
-    result.sheetStatus = 'SHARING_FAILED';
-    result.sheetError = 'Missing Gmail address.';
-    return result;
-  }
-
-  // SECURITY SAFEGUARD: Never automatically share the owner's central Google Drive folder
-  // or Master Spreadsheet with regular workers, ADMIN, or VIEWER Gmail accounts.
-  // Workers access only authorized records through the FLEDX app backend proxy.
-  if (allowDirectDriveShare !== true || roleUp !== 'SUPER_ADMIN') {
-    result.driveStatus = 'NOT_SHARED';
-    result.driveError = 'Direct Google Drive sharing is locked to the owner/Super Admin account. Workers access authorized files securely inside FLEDX apps.';
-    result.sheetStatus = 'NOT_SHARED';
-    result.sheetError = 'Direct Google Sheet sharing is locked to the owner/Super Admin account.';
-    return result;
-  }
-
-  var isViewer = roleUp === 'VIEWER';
-
-  // Share Central Drive Folder (Super Admin only when explicitly enabled)
-  try {
-    var folders = ensureCentralFledxDriveFolders_();
-    var folder = DriveApp.getFolderById(folders.rootFolderId);
-    if (isViewer) {
-      try { folder.removeEditor(email); } catch (e) {}
-      folder.addViewer(email);
-    } else {
-      try { folder.removeViewer(email); } catch (e) {}
-      folder.addEditor(email);
-    }
-    result.driveStatus = 'SHARED_SUCCESSFULLY';
-  } catch (err) {
-    result.driveStatus = 'SHARING_FAILED';
-    result.driveError = String(err && err.message ? err.message : err);
-  }
-
-  // Share Master Google Spreadsheet
-  try {
-    var ss = getSpreadsheet_();
-    if (isViewer) {
-      try { ss.removeEditor(email); } catch (e) {}
-      ss.addViewer(email);
-    } else {
-      try { ss.removeViewer(email); } catch (e) {}
-      ss.addEditor(email);
-    }
-    result.sheetStatus = 'SHARED_SUCCESSFULLY';
-  } catch (err2) {
-    result.sheetStatus = 'SHARING_FAILED';
-    result.sheetError = String(err2 && err2.message ? err2.message : err2);
-  }
-
-  return result;
+  appendRowObj_(FLEDX_SHEETS.BULK_EXPORT_HISTORY, entry);
+  return jsonOk_('Export logged.', entry);
 }
 
-function revokeCentralAccessForAdmin_(targetEmail) {
-  var email = String(targetEmail || '').trim().toLowerCase();
-  var result = {
-    driveStatus: 'ACCESS_REVOKED',
-    driveError: '',
-    sheetStatus: 'ACCESS_REVOKED',
-    sheetError: ''
+function handleRegisterDeviceToken_(payload) {
+  var deviceToken = String((payload && payload.DeviceToken) || '').trim();
+  if (!deviceToken || deviceToken.length < 16) {
+    return jsonErr_('Valid push device token is required.');
+  }
+  return jsonOk_('Push alerts use automatic in-app polling on Apps Script mode.', { registered: true, mode: 'GAS_IN_APP_POLLING' });
+}
+
+function handleUpdateAppDownload_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var appId = String((payload && payload.AppID) || '').trim().toLowerCase();
+  if (!appId) return jsonErr_('AppID is required.');
+  logActivity_('ADMIN', ctx.admin.AdminEmail, 'UPDATE_APP_DOWNLOAD', 'Updated app download config for ' + appId);
+  return jsonOk_('App download configuration noted for ' + appId + '.', { AppID: appId, UpdatedAt: nowDubai_() });
+}
+
+
+
+// === Auth.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Authentication Actions (Rider & Admin)
+ */
+
+var RIDER_SIM_TYPE_OPTS_ = ['COMPANY SIM', 'NOON FOOD SIM', 'PERSONAL SIM', 'OTHER'];
+var RIDER_BOX_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'WHITE', 'OTHER'];
+var RIDER_HELMET_BRAND_OPTS_ = ['NOON FOOD', 'KEETA', 'CAREEM', 'LULU', 'AMAZON', 'CARREFOUR', 'TALABAT', 'NOON MINUTES', 'CAREFOUR', 'BLACK', 'OTHER'];
+
+var RIDER_LEGACY_SIM_MAP_ = {
+  'COMPANY': 'COMPANY SIM',
+  'COMPANY SIM': 'COMPANY SIM',
+  'NOON FOOD': 'NOON FOOD SIM',
+  'NOON FOOD SIM': 'NOON FOOD SIM',
+  'PERSONAL': 'PERSONAL SIM',
+  'PERSONAL SIM': 'PERSONAL SIM',
+  'OTHER': 'OTHER'
+};
+var RIDER_LEGACY_BOX_MAP_ = { 'LULU WHITE': 'LULU', 'NOON': 'NOON FOOD' };
+var RIDER_LEGACY_HELMET_MAP_ = { 'NOON': 'NOON FOOD' };
+
+function normalizeBrandingChoiceGas_(rawVal, allowed, aliasMap) {
+  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
+  if (!trimmed) return '';
+  var upper = trimmed.toUpperCase();
+  if (aliasMap && aliasMap[upper]) return aliasMap[upper];
+  for (var i = 0; i < allowed.length; i++) {
+    if (allowed[i].toUpperCase() === upper) return allowed[i];
+  }
+  return trimmed;
+}
+
+function validateOptionalPhoneGas_(rawVal, label) {
+  var trimmed = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (!/^[+\d\s\-()]+$/.test(trimmed)) {
+    return { ok: false, error: label + ' can only contain digits, +, spaces, dashes, or parentheses.' };
+  }
+  var digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 6 || digits.length > 18) {
+    return { ok: false, error: label + ' must contain between 6 and 18 digits.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function normalizeRiderEquipmentGas_(payload, existing) {
+  var rawCompanyNum = payload.Company_Number !== undefined
+    ? payload.Company_Number
+    : (existing ? existing.Company_Number : '');
+  var companyNumCheck = validateOptionalPhoneGas_(rawCompanyNum, 'Company Number');
+  if (!companyNumCheck.ok) return { ok: false, error: companyNumCheck.error };
+
+  var rawPersonalNum = payload.Personal_Number !== undefined
+    ? payload.Personal_Number
+    : (existing ? existing.Personal_Number : '');
+  var personalNumCheck = validateOptionalPhoneGas_(rawPersonalNum, 'Personal Number');
+  if (!personalNumCheck.ok) return { ok: false, error: personalNumCheck.error };
+
+  var specs = [
+    { newKey: 'SIM_Type', newOtherKey: 'SIM_Type_Other', legacyKey: 'SIM_Company', legacyOtherKey: 'SIM_Company_Other', label: 'SIM Type', allowed: RIDER_SIM_TYPE_OPTS_, aliasMap: RIDER_LEGACY_SIM_MAP_ },
+    { newKey: 'Box_Brand', newOtherKey: 'Box_Brand_Other', legacyKey: 'Box_Branding', legacyOtherKey: 'Box_Branding_Other', label: 'Box Brand', allowed: RIDER_BOX_BRAND_OPTS_, aliasMap: RIDER_LEGACY_BOX_MAP_ },
+    { newKey: 'Helmet_Brand', newOtherKey: 'Helmet_Brand_Other', legacyKey: 'Helmet_Branding', legacyOtherKey: 'Helmet_Branding_Other', label: 'Helmet Brand', allowed: RIDER_HELMET_BRAND_OPTS_, aliasMap: RIDER_LEGACY_HELMET_MAP_ }
+  ];
+  var fields = {
+    SIM_Type: '',
+    SIM_Type_Other: '',
+    Company_Number: companyNumCheck.value,
+    Personal_Number: personalNumCheck.value,
+    Box_Brand: '',
+    Box_Brand_Other: '',
+    Helmet_Brand: '',
+    Helmet_Brand_Other: '',
+    Helmet_Branding: '',
+    Helmet_Branding_Other: '',
+    Box_Branding: '',
+    Box_Branding_Other: '',
+    SIM_Company: '',
+    SIM_Company_Other: ''
   };
-  if (!email) return result;
+  for (var i = 0; i < specs.length; i++) {
+    var spec = specs[i];
+    var primaryProvided = payload[spec.newKey] !== undefined || payload[spec.legacyKey] !== undefined;
+    var rawPrimary;
+    if (payload[spec.newKey] !== undefined) rawPrimary = payload[spec.newKey];
+    else if (payload[spec.legacyKey] !== undefined) rawPrimary = payload[spec.legacyKey];
+    else if (existing && String(existing[spec.newKey] || '').trim() !== '') rawPrimary = existing[spec.newKey];
+    else rawPrimary = existing ? existing[spec.legacyKey] : '';
 
-  try {
-    var rootId = PropertiesService.getScriptProperties().getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
-    if (rootId) {
-      var folder = DriveApp.getFolderById(rootId);
-      try { folder.removeEditor(email); } catch (e) {}
-      try { folder.removeViewer(email); } catch (e) {}
+    var normalizedPrimary = normalizeBrandingChoiceGas_(rawPrimary, spec.allowed, spec.aliasMap);
+    if (normalizedPrimary) {
+      var foundAllowed = false;
+      for (var j = 0; j < spec.allowed.length; j++) {
+        if (spec.allowed[j].toUpperCase() === normalizedPrimary.toUpperCase()) {
+          foundAllowed = true;
+          break;
+        }
+      }
+      if (!foundAllowed) {
+        return { ok: false, error: 'Invalid ' + spec.label + ' selection "' + normalizedPrimary + '".' };
+      }
     }
-  } catch (err) {
-    result.driveStatus = 'SHARING_FAILED';
-    result.driveError = String(err && err.message ? err.message : err);
+    var otherVal = '';
+    if (normalizedPrimary === 'OTHER') {
+      var rawOther;
+      if (payload[spec.newOtherKey] !== undefined) rawOther = payload[spec.newOtherKey];
+      else if (payload[spec.legacyOtherKey] !== undefined) rawOther = payload[spec.legacyOtherKey];
+      else if (primaryProvided) rawOther = '';
+      else if (existing && String(existing[spec.newOtherKey] || '').trim() !== '') rawOther = existing[spec.newOtherKey];
+      else rawOther = existing ? existing[spec.legacyOtherKey] : '';
+
+      otherVal = String(rawOther === undefined || rawOther === null ? '' : rawOther).trim();
+      if (!otherVal) {
+        return { ok: false, error: 'Please enter a custom value for Other ' + spec.label + '.' };
+      }
+    }
+    fields[spec.newKey] = normalizedPrimary;
+    fields[spec.newOtherKey] = otherVal;
+    fields[spec.legacyKey] = normalizedPrimary;
+    fields[spec.legacyOtherKey] = otherVal;
+  }
+  return { ok: true, fields: fields };
+}
+
+function handleRegisterRider_(payload) {
+  var fullName = String(payload.FullName || '').trim();
+  var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
+  var mobile = String(payload.Mobile || '').trim();
+  var email = String(payload.Email || '').trim();
+  var project = String(payload.Project || '').trim();
+  var bikeBrand = String(payload.BikeBrand || '').trim();
+  var bikeOwner = String(payload.BikeOwner || '').trim();
+  var workLocation = String(payload.WorkLocation || '').trim();
+  var pin = String(payload.PIN || '').trim();
+  var confirmPin = String(payload.ConfirmPIN || '').trim();
+
+  if (!fullName || !riderId || !mobile || !pin) {
+    return jsonErr_('Full Name, Rider ID, Mobile Number, and PIN are required.');
+  }
+  if (pin.length < 4 || !/^\d+$/.test(pin)) {
+    return jsonErr_('PIN must be at least 4 numeric digits.');
+  }
+  if (pin !== confirmPin) {
+    return jsonErr_('PIN and Confirm PIN do not match.');
+  }
+  var equip = normalizeRiderEquipmentGas_(payload, null);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
   }
 
+  return withLock_(function () {
+    var existing = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (existing) {
+      return jsonErr_('Rider ID "' + riderId + '" is already registered.');
+    }
+
+    var profilePhotoFileId = '';
+    if (payload.PhotoBase64 && payload.PhotoMimeType) {
+      var mime = String(payload.PhotoMimeType);
+      if (mime.indexOf('image/') !== 0) {
+        return jsonErr_('Profile photo must be an image file.');
+      }
+      var cleanB64 = String(payload.PhotoBase64);
+      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
+      var folderKey = getProp_(PROP_KEYS.RIDER_PROFILE_FOLDER_ID) ? PROP_KEYS.RIDER_PROFILE_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
+      try {
+        profilePhotoFileId = savePrivateDriveFile_(
+          folderKey,
+          riderId,
+          riderId + '_PROFILE_' + (payload.PhotoFileName || 'photo.jpg'),
+          mime,
+          cleanB64
+        );
+      } catch (photoErr) {
+        Logger.log('Optional profile photo upload skipped during registration for ' + riderId + ': ' + photoErr);
+      }
+    }
+
+    var now = nowDubai_();
+    appendRowObj_(FLEDX_SHEETS.RIDERS, {
+      RiderID: riderId,
+      FullName: fullName,
+      Mobile: mobile,
+      Email: email,
+      Project: project,
+      BikeBrand: bikeBrand,
+      BikeOwner: bikeOwner,
+      WorkLocation: workLocation,
+      SIM_Type: equip.fields.SIM_Type,
+      SIM_Type_Other: equip.fields.SIM_Type_Other,
+      Company_Number: equip.fields.Company_Number,
+      Personal_Number: equip.fields.Personal_Number,
+      Box_Brand: equip.fields.Box_Brand,
+      Box_Brand_Other: equip.fields.Box_Brand_Other,
+      Helmet_Brand: equip.fields.Helmet_Brand,
+      Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
+      Helmet_Branding: equip.fields.Helmet_Branding,
+      Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+      Box_Branding: equip.fields.Box_Branding,
+      Box_Branding_Other: equip.fields.Box_Branding_Other,
+      SIM_Company: equip.fields.SIM_Company,
+      SIM_Company_Other: equip.fields.SIM_Company_Other,
+      ProfilePhotoFileID: profilePhotoFileId,
+      PINHash: hashSecret_(pin),
+      Status: 'PENDING',
+      RegistrationDate: now,
+      ApprovedBy: '',
+      ApprovalDate: '',
+      RejectionReason: '',
+      LastLogin: '',
+      CreatedAt: now,
+      UpdatedAt: now,
+      ProfileLocked: 'FALSE',
+      ProfileUpdatedOnceAt: ''
+    });
+    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval).');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('riders', 'REGISTER_RIDER', riderId, riderId);
+    }
+    return jsonOk_('Registration submitted! Please wait for Admin approval before logging in.', {
+      RiderID: riderId,
+      Status: 'PENDING',
+      ProfilePhotoFileID: profilePhotoFileId
+    });
+  });
+}
+
+function handleLoginRider_(payload) {
+  var riderId = String(payload.RiderID || '').replace(/\s+/g, '').toUpperCase();
+  var pin = String(payload.PIN || '').trim();
+  if (!riderId || !pin) {
+    return jsonErr_('Rider ID and PIN are required.');
+  }
+  var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+  if (!rider) {
+    return jsonErr_('Invalid Rider ID or PIN.');
+  }
+  if (!verifySecret_(pin, rider.PINHash)) {
+    return jsonErr_('Invalid Rider ID or PIN.');
+  }
+  var riderStatus = String(rider.Status || '').trim().toUpperCase();
+  if (riderStatus === 'PENDING') {
+    return jsonErr_('Your registration is awaiting Admin approval.', { status: 'PENDING' });
+  }
+  if (riderStatus === 'REJECTED') {
+    return jsonErr_(
+      'Registration rejected' + (rider.RejectionReason ? ': ' + rider.RejectionReason : '.'),
+      { status: 'REJECTED' }
+    );
+  }
+  if (riderStatus === 'SUSPENDED') {
+    return jsonErr_('Your account has been suspended. Please contact FLEDX Admin.', { status: 'SUSPENDED' });
+  }
+  if (riderStatus !== 'APPROVED') {
+    return jsonErr_('Account status does not permit login.');
+  }
+
+  var session = createSession_('RIDER', rider.RiderID, { fullName: rider.FullName });
+  var now = nowDubai_();
+  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { LastLogin: now, UpdatedAt: now });
+  logActivity_('RIDER', rider.RiderID, 'LOGIN', 'Rider logged in successfully.');
+
+  return jsonOk_('Login successful.', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    rider: sanitizeRider_(rider)
+  });
+}
+
+function handleValidateSession_(payload) {
+  var ctx = requireRiderSession_(payload);
+  return jsonOk_('Session valid.', { rider: sanitizeRider_(ctx.rider) });
+}
+
+function handleLogoutRider_(payload) {
+  if (payload && payload.token) {
+    revokeSession_(payload.token);
+  }
+  return jsonOk_('Logged out successfully.', null);
+}
+
+function handleAdminLogin_(payload) {
+  var identifier = String(payload.AdminIdentifier || payload.AdminName || payload.AdminEmail || '').trim();
+  var pin = String(payload.PIN || '').trim();
+  var password = String(payload.Password || '').trim();
+  var authMode = String(payload.AuthMode || (pin && !password ? 'PIN' : 'PASSWORD')).trim().toUpperCase();
+  var deviceInfo = String(payload.DeviceInfo || 'Admin Web').trim();
+
+  if (!identifier) {
+    return jsonErr_('Admin Name, ID, or Email is required.');
+  }
+  if (authMode === 'PIN') {
+    if (!/^\d{4}$/.test(pin)) {
+      return jsonErr_('A valid 4-digit numeric PIN is required.');
+    }
+  } else if (!password && !pin) {
+    return jsonErr_('Password or 4-digit PIN is required.');
+  }
+
+  var admin = findAdminAccountByIdentifier_(identifier);
+  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE') {
+    recordAdminLoginHistory_(
+      admin || { AdminID: '', AdminName: identifier, AdminEmail: identifier },
+      'LOGIN_FAILED',
+      authMode,
+      deviceInfo,
+      admin ? 'Admin account inactive' : 'Unknown admin identifier'
+    );
+    return jsonErr_('Invalid admin credentials or inactive account.');
+  }
+
+  var verified = false;
+  if (authMode === 'PIN' || (pin && !password)) {
+    verified = Boolean(admin.PINHash && verifySecret_(pin, admin.PINHash));
+  } else {
+    verified = Boolean(admin.PasswordHash && verifySecret_(password, admin.PasswordHash));
+  }
+
+  if (!verified) {
+    recordAdminLoginHistory_(admin, 'LOGIN_FAILED', authMode, deviceInfo, 'Invalid ' + (authMode === 'PIN' ? 'PIN' : 'password'));
+    return jsonErr_(authMode === 'PIN' ? 'Invalid Admin Name or 4-digit PIN.' : 'Invalid admin email or password.');
+  }
+
+  var session = createSession_('ADMIN', admin.AdminID, {
+    role: admin.Role,
+    email: admin.AdminEmail,
+    adminName: admin.AdminName,
+    deviceInfo: deviceInfo
+  });
+  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', authMode, deviceInfo, 'Session ' + session.sessionId + ' created');
+  logActivity_('ADMIN', admin.AdminID, 'ADMIN_LOGIN', 'Admin ' + admin.AdminEmail + ' logged in (' + authMode + ').');
+  return jsonOk_('Admin login successful.', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    sessionId: session.sessionId,
+    admin: {
+      AdminID: admin.AdminID,
+      AdminName: admin.AdminName,
+      AdminEmail: admin.AdminEmail,
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
+    }
+  });
+}
+
+function verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken) {
+  var oauthTok = String(idToken || '').trim();
+  var fbTok = String(firebaseIdToken || '').trim();
+  var expectedSenderPrefix = '524978838755-';
+  var expectedClientId = String(
+    PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID') || ''
+  ).trim();
+
+  if (oauthTok && oauthTok.split('.').length === 3) {
+    try {
+      var res = UrlFetchApp.fetch(
+        'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(oauthTok),
+        { muteHttpExceptions: true }
+      );
+      if (res.getResponseCode() === 200) {
+        var data = JSON.parse(res.getContentText() || '{}');
+        var iss = String(data.iss || '');
+        var expSec = Number(data.exp || 0);
+        var email = String(data.email || '').trim().toLowerCase();
+        var emailVerified = String(data.email_verified || '').toLowerCase() === 'true';
+        var aud = String(data.aud || '').trim();
+        var audOk = expectedClientId
+          ? aud === expectedClientId
+          : (!aud || aud.indexOf(expectedSenderPrefix) === 0);
+        if (
+          (iss === 'https://accounts.google.com' || iss === 'accounts.google.com') &&
+          expSec * 1000 > Date.now() &&
+          email &&
+          emailVerified &&
+          audOk
+        ) {
+          return {
+            ok: true,
+            email: email,
+            name: String(data.name || email.split('@')[0]),
+            uid: String(data.sub || '')
+          };
+        }
+      }
+    } catch (e) {}
+  }
+
+  var fbApiKey = String(
+    PropertiesService.getScriptProperties().getProperty('FIREBASE_WEB_API_KEY') || ''
+  ).trim();
+  if (fbTok && fbApiKey) {
+    try {
+      var fbRes = UrlFetchApp.fetch(
+        'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(fbApiKey),
+        {
+          method: 'post',
+          contentType: 'application/json',
+          payload: JSON.stringify({ idToken: fbTok }),
+          muteHttpExceptions: true
+        }
+      );
+      if (fbRes.getResponseCode() === 200) {
+        var fbData = JSON.parse(fbRes.getContentText() || '{}');
+        var user = fbData.users && fbData.users[0];
+        if (user && !user.disabled && user.emailVerified && user.email) {
+          return {
+            ok: true,
+            email: String(user.email).trim().toLowerCase(),
+            name: String(user.displayName || String(user.email).split('@')[0]),
+            uid: String(user.localId || '')
+          };
+        }
+      }
+    } catch (e2) {}
+  }
+
+  return {
+    ok: false,
+    error: 'Google authentication token could not be verified. Please sign in with Google again.'
+  };
+}
+
+function handleAdminGoogleSignIn_(payload) {
+  var idToken = String((payload && payload.idToken) || '').trim();
+  var firebaseIdToken = String((payload && payload.firebaseIdToken) || '').trim();
+  var deviceInfo = String((payload && payload.DeviceInfo) || 'Admin Web Browser').trim();
+
+  var verified = verifyGoogleOAuthTokenGas_(idToken, firebaseIdToken);
+  if (!verified.ok || !verified.email) {
+    return jsonErr_(verified.error || 'Google authentication failed.');
+  }
+
+  var email = verified.email;
+  var rows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
+  var admin = null;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+    if (String(row.AdminEmail || '').trim().toLowerCase() === email) {
+      admin = row;
+      break;
+    }
+  }
+
+  if (!admin) {
+    recordAdminLoginHistory_(
+      { AdminID: '', AdminName: verified.name || email, AdminEmail: email },
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Gmail not registered in Admin_Users'
+    );
+    return jsonErr_(
+      'Gmail account "' + email + '" is not authorized in FLEDX Admin_Users. Ask Super Admin to add and approve your account.'
+    );
+  }
+
+  var accStatus = String(admin.Account_Status || '').trim().toUpperCase();
+  var isActive = String(admin.IsActive || '').trim().toUpperCase();
+  if ((accStatus && accStatus !== 'APPROVED' && accStatus !== 'ACTIVE') || isActive !== 'TRUE') {
+    recordAdminLoginHistory_(
+      admin,
+      'LOGIN_FAILED',
+      'GOOGLE_OAUTH',
+      deviceInfo,
+      'Account status is ' + (accStatus || 'INACTIVE')
+    );
+    return jsonErr_(
+      'Your Admin account is currently ' + (accStatus || 'inactive').toLowerCase() + '. Contact Super Admin.'
+    );
+  }
+
+  var now = nowDubai_();
   try {
-    var ss = getSpreadsheet_();
-    try { ss.removeEditor(email); } catch (e) {}
-    try { ss.removeViewer(email); } catch (e) {}
-  } catch (err2) {
-    result.sheetStatus = 'SHARING_FAILED';
-    result.sheetError = String(err2 && err2.message ? err2.message : err2);
-  }
+    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, admin._rowIndex, {
+      Last_Login: now,
+      Last_Activity: now,
+      Google_UID: verified.uid || admin.Google_UID || '',
+      Updated_At: now
+    });
+  } catch (updErr) {}
 
-  return result;
+  var session = createSession_('ADMIN', admin.AdminID, {
+    role: admin.Role,
+    email: admin.AdminEmail,
+    adminName: admin.AdminName,
+    deviceInfo: deviceInfo
+  });
+  recordAdminLoginHistory_(admin, 'LOGIN_SUCCESS', 'GOOGLE_OAUTH', deviceInfo, 'Session ' + session.sessionId + ' created');
+  logActivity_('ADMIN', admin.AdminID, 'LOGIN_GOOGLE', 'Signed in with verified Gmail ' + email);
+
+  return jsonOk_('Signed in as ' + admin.AdminName + ' (' + email + ').', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    sessionId: session.sessionId,
+    admin: {
+      AdminID: admin.AdminID,
+      AdminName: admin.AdminName,
+      AdminEmail: admin.AdminEmail,
+      Role: admin.Role,
+      Permissions_JSON: admin.Permissions_JSON || ''
+    }
+  });
 }
 
-function handleEnsureCentralDriveFolders_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
-  var folders = ensureCentralFledxDriveFolders_();
-  logActivity_('ADMIN', ctx.admin.AdminID, 'ENSURE_DRIVE_FOLDERS', 'Verified central Drive folder ' + folders.rootFolderId);
-  return jsonOk_('Central FLEDX Google Drive folders ready.', folders);
+function handleValidateAdminSession_(payload) {
+  var ctx = requireAdminSession_(payload);
+  return jsonOk_('Admin session valid.', {
+    sessionId: ctx.session.sessionId || '',
+    expiresAt: ctx.session.expiresAt,
+    admin: {
+      AdminID: ctx.admin.AdminID,
+      AdminName: ctx.admin.AdminName,
+      AdminEmail: ctx.admin.AdminEmail,
+      Role: ctx.admin.Role
+    }
+  });
 }
 
-function handleShareAdminAccessGas_(payload) {
-  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN']);
-  var email = String(payload.AdminEmail || '').trim().toLowerCase();
-  var role = String(payload.Role || 'ADMIN').toUpperCase();
-  var mode = String(payload.Mode || 'SHARE').toUpperCase();
-  var allowDirect = payload.AllowDirectDriveShare === true;
-  if (mode !== 'REVOKE' && (!allowDirect || role !== 'SUPER_ADMIN')) {
-    return jsonErr_('Direct Google Drive & Sheet sharing is restricted to owner/Super Admin accounts only. Regular workers use the FLEDX app securely without Drive access.');
+function handleRefreshAdminSession_(payload) {
+  var ctx = requireAdminSession_(payload);
+  var refreshed = refreshAdminSession_(payload && payload.token, payload && payload.DeviceInfo);
+  if (!refreshed) {
+    return jsonErr_('UNAUTHORIZED: Invalid or expired admin session.');
   }
-  var res = mode === 'REVOKE' ? revokeCentralAccessForAdmin_(email) : shareCentralAccessForAdmin_(email, role, true);
-  var adminRow = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
-  if (adminRow) {
-    updateRowObj_(FLEDX_SHEETS.ADMIN_USERS, adminRow._rowIndex, {
-      Drive_Sharing_Status: res.driveStatus,
-      Sheet_Sharing_Status: res.sheetStatus,
-      Drive_Share_Error: res.driveError,
-      Sheet_Share_Error: res.sheetError,
-      Updated_At: nowDubai_()
+  return jsonOk_('Admin session refreshed.', {
+    token: refreshed.token,
+    expiresAt: refreshed.expiresAt,
+    sessionId: refreshed.sessionId,
+    admin: {
+      AdminID: ctx.admin.AdminID,
+      AdminName: ctx.admin.AdminName,
+      AdminEmail: ctx.admin.AdminEmail,
+      Role: ctx.admin.Role
+    }
+  });
+}
+
+function handleAdminLogout_(payload) {
+  var token = payload && payload.token ? String(payload.token).trim() : '';
+  var sess = getSession_(token);
+  if (token) {
+    revokeSession_(token, sess && sess.extra ? sess.extra.email : 'ADMIN', 'Admin signed out');
+  }
+  if (sess && sess.type === 'ADMIN') {
+    recordAdminLoginHistory_(
+      { AdminID: sess.subjectId, AdminName: sess.extra && sess.extra.adminName, AdminEmail: sess.extra && sess.extra.email },
+      'LOGOUT',
+      'SESSION',
+      (payload && payload.DeviceInfo) || 'Admin Web',
+      'Signed out session ' + (sess.sessionId || '')
+    );
+  }
+  return jsonOk_('Admin signed out successfully.', null);
+}
+
+function handleAdminLogoutAllDevices_(payload) {
+  var ctx = requireAdminSession_(payload);
+  var targetId = String((payload && payload.TargetAdminID) || ctx.admin.AdminID).trim();
+  if (targetId.toUpperCase() !== String(ctx.admin.AdminID || '').toUpperCase() && String(ctx.admin.Role || '').toUpperCase() !== 'SUPER_ADMIN') {
+    return jsonErr_('FORBIDDEN: Only Super Admin can revoke other admins sessions.');
+  }
+  var revokedCount = purgeSubjectSessions_(targetId, ctx.admin.AdminEmail, 'Logout all devices requested');
+  recordAdminLoginHistory_(
+    ctx.admin,
+    'LOGOUT_ALL_DEVICES',
+    'SESSION',
+    (payload && payload.DeviceInfo) || 'Admin Web',
+    'Revoked ' + revokedCount + ' session(s) for ' + targetId
+  );
+  logActivity_('ADMIN', ctx.admin.AdminID, 'LOGOUT_ALL_DEVICES', 'Revoked ' + revokedCount + ' session(s) for ' + targetId);
+  return jsonOk_('Revoked ' + revokedCount + ' active admin session(s).', { revokedCount: revokedCount });
+}
+
+function handleAdminGetSessionAudit_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  ensureSheetWithHeaders_(FLEDX_SHEETS.ADMIN_SESSIONS);
+  ensureSheetWithHeaders_(FLEDX_SHEETS.ADMIN_LOGIN_HISTORY);
+  var sessions = getAllRows_(FLEDX_SHEETS.ADMIN_SESSIONS).map(function (s) {
+    var copy = {};
+    var keys = Object.keys(s);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] !== 'Token_Hash' && keys[i] !== '_rowIndex') copy[keys[i]] = s[keys[i]];
+    }
+    return copy;
+  }).reverse();
+  var history = getAllRows_(FLEDX_SHEETS.ADMIN_LOGIN_HISTORY).slice(-200).reverse();
+  return jsonOk_('Admin session & login audit loaded.', {
+    sessions: sessions,
+    loginHistory: history
+  });
+}
+
+
+// === Bike.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Bike Assignment, Mulkiya Access & History
+ */
+
+function getActiveBikeForRider_(riderId) {
+  var targetRid = String(riderId || '').trim().toUpperCase();
+  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var active = null;
+  for (var i = 0; i < assignments.length; i++) {
+    if (
+      String(assignments[i].RiderID || '').trim().toUpperCase() === targetRid &&
+      String(assignments[i].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
+    ) {
+      active = assignments[i];
+      break;
+    }
+  }
+  if (!active) return null;
+  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', active.BikeID);
+  if (!bike) return null;
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
+  return {
+    AssignmentID: active.AssignmentID,
+    AssignedDate: active.AssignedDate,
+    AssignmentStatus: active.AssignmentStatus,
+    BikeID: bike.BikeID,
+    BikeBrand: bike.BikeBrand,
+    BikeModel: bike.BikeModel,
+    RegistrationNumber: bike.RegistrationNumber,
+    BikeOwner: bike.BikeOwner,
+    WorkLocation: bike.WorkLocation,
+    CurrentKM: Number(bike.CurrentKM || 0),
+    BikeStatus: bike.BikeStatus,
+    HasMulkiya: Boolean(bike.MulkiyaFileID),
+    MulkiyaExpiry: bike.MulkiyaExpiry || '',
+    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
+    Mulkiya_Status: info.Mulkiya_Status,
+    Days_To_Expiry: info.Days_To_Expiry,
+    Indicator_Color: info.Indicator_Color
+  };
+}
+
+function handleGetCurrentAssignedBike_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var bike = getActiveBikeForRider_(ctx.rider.RiderID);
+  return jsonOk_('Assigned bike loaded.', bike);
+}
+
+function handleGetBikeMulkiya_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var activeBike = getActiveBikeForRider_(ctx.rider.RiderID);
+  if (!activeBike) {
+    return jsonErr_('No active bike assigned. Mulkiya access is restricted.');
+  }
+  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
+  if (!bike || !bike.MulkiyaFileID) {
+    return jsonErr_('Mulkiya has not been uploaded for this bike yet.');
+  }
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
+  var file = DriveApp.getFileById(bike.MulkiyaFileID);
+  var blob = file.getBlob();
+  return jsonOk_('Mulkiya loaded securely.', {
+    BikeID: bike.BikeID,
+    RegistrationNumber: bike.RegistrationNumber,
+    MulkiyaExpiry: bike.MulkiyaExpiry,
+    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
+    Mulkiya_Status: info.Mulkiya_Status,
+    Days_To_Expiry: info.Days_To_Expiry,
+    Indicator_Color: info.Indicator_Color,
+    FileName: file.getName(),
+    MimeType: blob.getContentType(),
+    Base64Data: Utilities.base64Encode(blob.getBytes())
+  });
+}
+
+function handleGetBikeHistory_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderId = ctx.rider.RiderID;
+  var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER).filter(function (h) {
+    return h.RiderID === riderId;
+  });
+  var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING).filter(function (r) {
+    return r.RiderID === riderId;
+  });
+  return jsonOk_('Bike history loaded.', {
+    handovers: handovers.reverse(),
+    receivings: receivings.reverse()
+  });
+}
+
+function handleGetCompleteBikeInventory_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var tombMap = getActiveTombstoneMapGas_();
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
+    return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE');
+  });
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var riderById = {};
+  for (var r = 0; r < riders.length; r++) {
+    riderById[String(riders[r].RiderID || '').trim().toUpperCase()] = riders[r];
+  }
+  var activeByBike = {};
+  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  for (var a = 0; a < assignments.length; a++) {
+    if (String(assignments[a].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE') {
+      activeByBike[String(assignments[a].BikeID || '').trim().toUpperCase()] = assignments[a];
+    }
+  }
+  var damages = [];
+  try {
+    damages = getAllRows_(FLEDX_SHEETS.BIKE_DAMAGE).filter(function (d) {
+      return String(d.Is_Deleted || '').trim().toUpperCase() !== 'TRUE';
+    });
+  } catch (e) {}
+  var oilRows = [];
+  try { oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE); } catch (e) {}
+  var maintRows = [];
+  try { maintRows = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY); } catch (e) {}
+  var historyRows = [];
+  try { historyRows = getAllRows_(FLEDX_SHEETS.BIKE_HISTORY); } catch (e) {}
+  var transferRows = [];
+  try { transferRows = getAllRows_(FLEDX_SHEETS.PARKING_TRANSFERS); } catch (e) {}
+
+  var allItems = [];
+  for (var i = 0; i < bikes.length; i++) {
+    var b = bikes[i];
+    var bid = String(b.BikeID || '').trim().toUpperCase();
+    var active = activeByBike[bid] || null;
+    var rId = active ? String(active.RiderID || '').trim().toUpperCase() : '';
+    var rider = rId ? (riderById[rId] || null) : null;
+    var bikeDamages = damages.filter(function (d) {
+      return String(d.BikeID || '').trim().toUpperCase() === bid;
+    });
+    var openDamages = bikeDamages.filter(function (d) {
+      return String(d.Status || 'OPEN').trim().toUpperCase() !== 'RESOLVED';
+    });
+    var damageStatus = openDamages.length > 0 ? 'OPEN_DAMAGE' : (bikeDamages.length > 0 ? 'RESOLVED' : 'NONE');
+    var latestMaint = null;
+    for (var m = maintRows.length - 1; m >= 0; m--) {
+      if (String(maintRows[m].BikeID || '').trim().toUpperCase() === bid) {
+        latestMaint = maintRows[m];
+        break;
+      }
+    }
+    var latestOil = null;
+    for (var o = oilRows.length - 1; o >= 0; o--) {
+      if (String(oilRows[o].BikeID || '').trim().toUpperCase() === bid) {
+        latestOil = oilRows[o];
+        break;
+      }
+    }
+    var bHist = historyRows.filter(function (h) {
+      return String(h.BikeID || '').trim().toUpperCase() === bid;
+    }).reverse();
+    var bTrans = transferRows.filter(function (t) {
+      return String(t.BikeID || '').trim().toUpperCase() === bid;
+    }).reverse();
+
+    allItems.push({
+      BikeID: String(b.BikeID || ''),
+      RegistrationNumber: String(b.RegistrationNumber || ''),
+      BikeBrand: String(b.BikeBrand || ''),
+      BikeModel: String(b.BikeModel || ''),
+      BikeOwner: String(b.BikeOwner || ''),
+      WorkLocation: String(b.WorkLocation || ''),
+      ParkingLocation: String(b.ParkingLocation || ''),
+      BikeStatus: String(b.BikeStatus || 'AVAILABLE').toUpperCase(),
+      CurrentKM: Number(b.CurrentKM || 0),
+      CurrentRiderID: rId,
+      CurrentRiderName: String((active && active.RiderName) || (rider && rider.FullName) || ''),
+      CurrentRiderMobile: String((rider && rider.Mobile) || ''),
+      Project: String((rider && rider.Project) || ''),
+      DamageStatus: damageStatus,
+      DamageCount: openDamages.length,
+      CurrentMechanicName: String((latestMaint && (latestMaint.MechanicName || latestMaint.Mechanic_Name)) || ''),
+      CurrentRepairWork: String((latestMaint && (latestMaint.WorkDone || latestMaint.IssueDescription)) || ''),
+      LastServiceDate: String((latestOil && (latestOil.ServiceDate || latestOil.RequestDate)) || (latestMaint && latestMaint.ServiceDate) || ''),
+      LastServiceKM: (latestOil && latestOil.OdometerKM !== '') ? Number(latestOil.OdometerKM) : null,
+      MulkiyaExpiry: String(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date || ''),
+      Damages: bikeDamages,
+      Transfers: bTrans,
+      History: bHist
     });
   }
-  getOrBumpSyncVersion_('admins', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
-  logActivity_('ADMIN', ctx.admin.AdminID, mode === 'REVOKE' ? 'REVOKE_GOOGLE_ACCESS' : 'SHARE_GOOGLE_ACCESS', email + ' => Drive:' + res.driveStatus + ', Sheet:' + res.sheetStatus);
-  return jsonOk_('Google Drive and Sheets sharing status updated.', res);
+
+  var filters = (payload && payload.filters) || {};
+  var q = String(filters.search || '').trim().toLowerCase();
+  var filtered = allItems.filter(function (item) {
+    if (filters.location && filters.location !== 'all' && String(item.WorkLocation).toUpperCase() !== String(filters.location).toUpperCase()) return false;
+    if (filters.parking && filters.parking !== 'all' && String(item.ParkingLocation).toUpperCase() !== String(filters.parking).toUpperCase()) return false;
+    if (filters.project && filters.project !== 'all' && String(item.Project).toUpperCase() !== String(filters.project).toUpperCase()) return false;
+    if (filters.brand && filters.brand !== 'all' && String(item.BikeBrand).toUpperCase() !== String(filters.brand).toUpperCase()) return false;
+    if (filters.owner && filters.owner !== 'all' && String(item.BikeOwner).toUpperCase() !== String(filters.owner).toUpperCase()) return false;
+    if (filters.bikeStatus && filters.bikeStatus !== 'all' && String(item.BikeStatus).toUpperCase() !== String(filters.bikeStatus).toUpperCase()) return false;
+    if (filters.damageStatus && filters.damageStatus !== 'all' && String(item.DamageStatus).toUpperCase() !== String(filters.damageStatus).toUpperCase()) return false;
+    if (filters.mechanic && String(item.CurrentMechanicName).toLowerCase().indexOf(String(filters.mechanic).toLowerCase()) === -1) return false;
+    if (q) {
+      var hay = [item.BikeID, item.RegistrationNumber, item.BikeBrand, item.BikeOwner, item.WorkLocation, item.ParkingLocation, item.CurrentRiderID, item.CurrentRiderName, item.Project, item.CurrentMechanicName].join(' ').toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
+    return true;
+  });
+
+  var uniq = function (arr) {
+    var seen = {};
+    var out = [];
+    for (var k = 0; k < arr.length; k++) {
+      var v = String(arr[k] || '').trim();
+      if (v && !seen[v]) { seen[v] = true; out.push(v); }
+    }
+    return out.sort();
+  };
+
+  return jsonOk_('Complete bike inventory loaded.', {
+    items: filtered,
+    totalCount: allItems.length,
+    filteredCount: filtered.length,
+    facets: {
+      locations: uniq(allItems.map(function (i) { return i.WorkLocation; })),
+      parkings: uniq(allItems.map(function (i) { return i.ParkingLocation; })),
+      projects: uniq(allItems.map(function (i) { return i.Project; })),
+      brands: uniq(allItems.map(function (i) { return i.BikeBrand; })),
+      owners: uniq(allItems.map(function (i) { return i.BikeOwner; })),
+      statuses: uniq(allItems.map(function (i) { return i.BikeStatus; })),
+      mechanics: uniq(allItems.map(function (i) { return i.CurrentMechanicName; }))
+    }
+  });
 }
 
-/****************************************
- * MODULE: Fine.gs
- ****************************************/
+function handleSubmitParkingTransfer_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
+    var toParking = String(payload.ToParking || '').trim().toUpperCase();
+    var toLocation = String(payload.ToLocation || toParking).trim().toUpperCase();
+    if (!bikeId) return jsonErr_('Please select a bike.');
+    if (!toParking) return jsonErr_('Destination parking location is required.');
+    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
+    if (!bike) return jsonErr_('Bike not found.');
 
+    var fromParking = String(bike.ParkingLocation || '').trim();
+    var fromLocation = String(bike.WorkLocation || '').trim();
+    var fromStatus = String(bike.BikeStatus || '');
+    var transferId = generateId_('PTR');
+    var now = nowDubai_();
+    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var rec = {
+      Transfer_ID: transferId,
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      From_Parking: fromParking,
+      To_Parking: toParking,
+      From_Location: fromLocation,
+      To_Location: toLocation,
+      Transfer_Date: String(payload.TransferDate || todayDubai_()),
+      Transfer_Time: String(payload.TransferTime || now.slice(11, 16)),
+      Reason: String(payload.Reason || '').trim(),
+      Condition_Notes: String(payload.ConditionNotes || '').trim(),
+      PhotoFileIDs: '',
+      Transferred_By: actor,
+      created_at: now,
+      updated_at: now,
+      updated_by: actor
+    };
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PARKING_TRANSFERS);
+    appendRowObj_(FLEDX_SHEETS.PARKING_TRANSFERS, rec);
+
+    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
+    })[0];
+    var nextStatus = fromStatus;
+    if (!activeAsn && fromStatus.toUpperCase() !== 'MAINTENANCE' && fromStatus.toUpperCase() !== 'DAMAGED') {
+      nextStatus = 'PARKING';
+    }
+    updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, {
+      ParkingLocation: toParking,
+      WorkLocation: toLocation,
+      BikeStatus: nextStatus,
+      UpdatedAt: now
+    });
+    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_HISTORY);
+    appendRowObj_(FLEDX_SHEETS.BIKE_HISTORY, {
+      History_ID: generateId_('BHIS'),
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      Event_Type: 'PARKING_TRANSFER',
+      Event_Date: rec.Transfer_Date,
+      Reference_ID: transferId,
+      RiderID: '',
+      RiderName: '',
+      Mechanic_ID: '',
+      Mechanic_Name: '',
+      From_Location: fromParking || fromLocation,
+      To_Location: toParking,
+      From_Status: fromStatus,
+      To_Status: nextStatus,
+      Odometer_KM: bike.CurrentKM || '',
+      Summary: 'Parking transfer: ' + (fromParking || fromLocation || '—') + ' -> ' + toParking,
+      Details: [rec.Reason, rec.Condition_Notes].filter(Boolean).join(' · '),
+      PhotoFileIDs: '',
+      created_at: now,
+      updated_at: now,
+      updated_by: actor
+    });
+    logActivity_('ADMIN', actor, 'PARKING_TRANSFER', bike.BikeID + ': ' + (fromParking || '—') + ' -> ' + toParking);
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('bikes', 'PARKING_TRANSFER', transferId, actor);
+    }
+    return jsonOk_('Bike ' + bike.RegistrationNumber + ' transferred to ' + toParking + '.', rec);
+  });
+}
+
+function handleSubmitBikeDamageReport_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var bikeId = String(payload.BikeID || '').trim().toUpperCase();
+    if (!bikeId) return jsonErr_('Please select a bike.');
+    var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', bikeId);
+    if (!bike) return jsonErr_('Bike not found.');
+
+    var areas = Array.isArray(payload.DamageAreas) ? payload.DamageAreas.join(', ') : String(payload.DamageAreas || '').trim();
+    var description = String(payload.Description || '').trim();
+    if (!areas && !description) return jsonErr_('Please select damage areas or describe the damage.');
+
+    var damageId = generateId_('DMG');
+    var now = nowDubai_();
+    var actor = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var activeAsn = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.BikeID || '').trim().toUpperCase() === bikeId && String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
+    })[0];
+    var nextRaw = String(payload.NextBikeStatus || '').trim().toUpperCase();
+    var nextStatus = ['DAMAGED', 'MAINTENANCE', 'PARKING', 'AVAILABLE'].indexOf(nextRaw) !== -1 ? nextRaw : '';
+    var prevStatus = String(bike.BikeStatus || '');
+
+    var rec = {
+      Damage_ID: damageId,
+      BikeID: String(bike.BikeID),
+      RegistrationNumber: String(bike.RegistrationNumber || ''),
+      RiderID: String(payload.RiderID || (activeAsn && activeAsn.RiderID) || ''),
+      RiderName: String(payload.RiderName || (activeAsn && activeAsn.RiderName) || ''),
+      Damage_Date: String(payload.DamageDate || todayDubai_()),
+      Severity: String(payload.Severity || 'Minor').trim(),
+      Damage_Areas: areas,
+      Description: description,
+      Action_Required: String(payload.ActionRequired || 'Workshop Review').trim(),
+      NextBikeStatus: nextStatus || prevStatus,
+      PhotoFileIDs: '',
+      Status: 'OPEN',
+      Reported_By: actor,
+      Resolved_By: '',
+      Resolved_At: '',
+      created_at: now,
+      updated_at: now,
+      updated_by: actor,
+      Is_Deleted: 'FALSE'
+    };
+    ensureSheetWithHeaders_(FLEDX_SHEETS.BIKE_DAMAGE);
+    appendRowObj_(FLEDX_SHEETS.BIKE_DAMAGE, rec);
+    if (nextStatus) {
+      updateRowObj_(FLEDX_SHEETS.BIKES, bike._rowIndex, { BikeStatus: nextStatus, UpdatedAt: now });
+    }
+    logActivity_('ADMIN', actor, 'BIKE_DAMAGE', bike.BikeID + ' (' + rec.Severity + '): ' + areas);
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('bikes', 'BIKE_DAMAGE', damageId, actor);
+    }
+    return jsonOk_('Damage report ' + damageId + ' recorded for ' + bike.RegistrationNumber + '.', rec);
+  });
+}
+
+
+// === Chat.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Rider Live Chat (Private Conversation Isolation)
+ */
+
+function handleGetMyConversation_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
+    return String(m.RiderID || '').trim().toUpperCase() === riderId;
+  }).sort(function (a, b) {
+    return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
+  });
+
+  // Mark admin messages as read in one batched column write
+  var unreadIndices = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].SenderType || '').toUpperCase() === 'ADMIN' && String(rows[i].IsRead).toUpperCase() !== 'TRUE') {
+      unreadIndices.push(rows[i]._rowIndex);
+      rows[i].IsRead = 'TRUE';
+    }
+  }
+  if (unreadIndices.length > 0) {
+    var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
+    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
+    var isReadCol = headers.indexOf('IsRead') + 1;
+    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
+      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+      var colVals = range.getValues();
+      var touched = false;
+      for (var k = 0; k < unreadIndices.length; k++) {
+        var rIdx = unreadIndices[k] - 2;
+        if (rIdx >= 0 && rIdx < colVals.length) {
+          colVals[rIdx][0] = 'TRUE';
+          touched = true;
+        }
+      }
+      if (touched) range.setValues(colVals);
+    }
+  }
+  return jsonOk_('Conversation loaded.', rows);
+}
+
+function handleSendChatMessage_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
+  var text = String(payload.MessageText || '').trim();
+  var fileId = '';
+  var attachType = '';
+
+  if (payload.Base64Data && payload.MimeType) {
+    fileId = savePrivateDriveFile_(
+      PROP_KEYS.CHAT_FOLDER_ID,
+      riderId,
+      riderId + '_CHAT_' + (payload.FileName || 'photo.jpg'),
+      payload.MimeType,
+      payload.Base64Data
+    );
+    attachType = payload.MimeType;
+  }
+
+  var isLoc = payload.MessageType === 'LOCATION' || Boolean(payload.Latitude && payload.Longitude);
+  var lat = payload.Latitude !== undefined && payload.Latitude !== null && payload.Latitude !== '' ? Number(payload.Latitude) : '';
+  var lng = payload.Longitude !== undefined && payload.Longitude !== null && payload.Longitude !== '' ? Number(payload.Longitude) : '';
+  var address = String(payload.Address || '').trim();
+  var googleMapsUrl = String(payload.GoogleMapsUrl || (lat !== '' && lng !== '' ? ('https://www.google.com/maps?q=' + lat + ',' + lng) : ''));
+
+  if (!text && !fileId && !isLoc) {
+    return jsonErr_('Message text, location, or attachment is required.');
+  }
+
+  var msgId = generateId_('MSG');
+  var now = nowDubai_();
+  var msgRecord = {
+    MessageID: msgId,
+    ConversationID: 'CONV-' + riderId,
+    RiderID: riderId,
+    SenderType: 'RIDER',
+    MessageText: text || (isLoc ? ('📍 Shared Location: ' + (address || (lat + ', ' + lng))) : ''),
+    AttachmentFileID: fileId,
+    AttachmentType: attachType,
+    SentAt: now,
+    IsRead: 'FALSE',
+    MessageType: isLoc ? 'LOCATION' : 'TEXT',
+    Latitude: lat,
+    Longitude: lng,
+    Address: address,
+    GoogleMapsUrl: googleMapsUrl
+  };
+  appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
+  if (typeof getOrBumpSyncVersion_ === 'function') {
+    getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
+  }
+
+  return jsonOk_('Message sent.', msgRecord);
+}
+
+function handleGetUnreadMessageCount_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
+  var count = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
+    return String(m.RiderID || '').trim().toUpperCase() === riderId &&
+      String(m.SenderType || '').toUpperCase() === 'ADMIN' &&
+      String(m.IsRead).toUpperCase() !== 'TRUE';
+  }).length;
+  return jsonOk_('Unread count loaded.', { unreadCount: count });
+}
+
+function handleGetChatCounterparty_(payload) {
+  requireRiderSession_(payload);
+  var admins = getAllRows_(FLEDX_SHEETS.ADMIN_USERS).filter(function (a) {
+    return String(a.IsActive || 'TRUE').toUpperCase() === 'TRUE' && String(a.Is_Deleted || '').toUpperCase() !== 'TRUE';
+  });
+  var primaryAdmin = null;
+  for (var i = 0; i < admins.length; i++) {
+    if (String(admins[i].Role || '').toUpperCase() === 'SUPER_ADMIN') {
+      primaryAdmin = admins[i];
+      break;
+    }
+  }
+  if (!primaryAdmin && admins.length > 0) primaryAdmin = admins[0];
+
+  var contacts = [];
+  try {
+    contacts = getAllRows_(FLEDX_SHEETS.TEAM_CONTACTS).filter(function (c) {
+      return String(c.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+        String(c.Status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+    });
+  } catch (e) {
+    contacts = [];
+  }
+  var support = contacts.length > 0 ? contacts[0] : null;
+  return jsonOk_('Chat counterparty loaded.', {
+    name: String((support && support.Name) || (primaryAdmin && primaryAdmin.AdminName) || 'FLEDX Fleet Operations'),
+    designation: String((support && support.Designation) || (primaryAdmin && primaryAdmin.Role) || 'Fleet Support Desk'),
+    mobile: String((support && (support.Phone || support.Mobile)) || '+971 00 000 0000'),
+    email: String((primaryAdmin && primaryAdmin.AdminEmail) || 'admin@fledx.ae'),
+    profileInfo: String((support && support.Department) || 'Official FLEDX Operations & Support')
+  });
+}
+
+
+// === Documents.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Private Document Upload & Secure Retrieval
+ */
+
+function handleUploadDocument_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var docType = String(payload.DocumentType || '').trim().toUpperCase();
+  var fileName = String(payload.FileName || 'document.jpg').trim();
+  var mimeType = String(payload.MimeType || '').trim();
+  var base64Data = String(payload.Base64Data || '').trim();
+  var expiryDate = String(payload.ExpiryDate || '').trim();
+
+  if (['EMIRATES_ID', 'DRIVING_LICENCE'].indexOf(docType) === -1) {
+    return jsonErr_('Riders may only upload EMIRATES_ID or DRIVING_LICENCE.');
+  }
+  if (!base64Data || !mimeType) {
+    return jsonErr_('File payload and MIME type are required.');
+  }
+
+  var now = nowDubai_();
+  var docId = generateId_('DOC');
+  var uploaded = savePrivateDriveFileWithMeta_(
+    PROP_KEYS.DOCS_FOLDER_ID,
+    ctx.rider.RiderID,
+    ctx.rider.RiderID + '_' + docType + '_' + fileName,
+    mimeType,
+    base64Data,
+    {
+      fileType: docType,
+      relatedRecordId: docId,
+      relatedRiderId: ctx.rider.RiderID,
+      uploadedBy: ctx.rider.RiderID,
+      documentStatus: 'PENDING'
+    }
+  );
+
+  appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
+    DocumentID: docId,
+    RiderID: ctx.rider.RiderID,
+    BikeID: '',
+    DocumentType: docType,
+    DriveFileID: uploaded.fileId,
+    File_ID: uploaded.fileId,
+    Drive_View_Link: uploaded.driveViewLink,
+    Drive_Download_Link: uploaded.driveDownloadLink,
+    FileName: fileName,
+    UploadDate: now,
+    ExpiryDate: expiryDate,
+    ReviewStatus: 'PENDING',
+    Document_Status: 'PENDING',
+    IsReplaced: 'FALSE',
+    PreviousDocumentID: '',
+    ReplacedByDocID: '',
+    ReplacedBy: '',
+    ReplacedAt: '',
+    AdminRemarks: '',
+    ReviewedBy: '',
+    ReviewedAt: ''
+  });
+
+  logActivity_('RIDER', ctx.rider.RiderID, 'DOCUMENT_UPLOAD', 'Uploaded ' + docType + ' (' + docId + ').');
+  return jsonOk_('Document uploaded securely and queued for Admin review.', {
+    DocumentID: docId,
+    File_ID: uploaded.fileId,
+    Drive_View_Link: uploaded.driveViewLink,
+    ReviewStatus: 'PENDING'
+  });
+}
+
+function handleGetMyDocuments_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var docs = getAllRows_(FLEDX_SHEETS.DOCUMENTS).filter(function (d) {
+    return d.RiderID === ctx.rider.RiderID && d.DocumentType !== 'MULKIYA' && String(d.IsReplaced || '').toUpperCase() !== 'TRUE';
+  }).reverse();
+  return jsonOk_('Documents loaded.', docs);
+}
+
+function handleGetDocumentSecurely_(payload) {
+  var sess = getSession_(payload && payload.token);
+  if (!sess) return jsonErr_('UNAUTHORIZED');
+  var docId = String(payload.DocumentID || '').trim();
+  var doc = findRowObj_(FLEDX_SHEETS.DOCUMENTS, 'DocumentID', docId);
+  if (!doc) return jsonErr_('Document not found.');
+
+  if (sess.type === 'RIDER') {
+    if (doc.DocumentType === 'MULKIYA') {
+      var activeBike = getActiveBikeForRider_(sess.subjectId);
+      if (!activeBike || activeBike.BikeID !== doc.BikeID) {
+        return jsonErr_('FORBIDDEN: You do not have active assignment access to this Mulkiya.');
+      }
+    } else if (doc.RiderID !== sess.subjectId) {
+      return jsonErr_('FORBIDDEN: You may only access your own documents.');
+    }
+  } else if (sess.type !== 'ADMIN') {
+    return jsonErr_('UNAUTHORIZED');
+  }
+
+  var file = DriveApp.getFileById(doc.DriveFileID);
+  var blob = file.getBlob();
+  return jsonOk_('Document retrieved securely.', {
+    DocumentID: doc.DocumentID,
+    FileName: doc.FileName || file.getName(),
+    MimeType: blob.getContentType(),
+    Base64Data: Utilities.base64Encode(blob.getBytes())
+  });
+}
+
+function handleBulkUploadDocuments_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var files = Array.isArray(payload.files) ? payload.files : [];
+    if (!files.length) return jsonErr_('No files provided for bulk document upload.');
+
+    var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+    var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+    var now = nowDubai_();
+    var uploadedCount = 0;
+    var results = [];
+
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i] || {};
+      var fileName = String(f.fileName || f.FileName || ('doc_' + (i + 1))).trim();
+      var mimeType = String(f.mimeType || f.MimeType || 'application/octet-stream');
+      var b64 = String(f.base64 || f.Base64Data || '');
+      if (b64.indexOf(',') !== -1) b64 = b64.split(',')[1];
+      if (!b64) {
+        results.push({ FileName: fileName, matchedTo: '', status: 'SKIPPED_EMPTY' });
+        continue;
+      }
+
+      var upperName = fileName.toUpperCase();
+      var matchedRider = null;
+      var matchedBike = null;
+      if (f.RiderID) {
+        matchedRider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(f.RiderID).trim());
+      } else {
+        for (var r = 0; r < riders.length; r++) {
+          var rid = String(riders[r].RiderID || '').trim().toUpperCase();
+          if (rid && upperName.indexOf(rid) !== -1) { matchedRider = riders[r]; break; }
+        }
+      }
+      if (!matchedRider) {
+        for (var b = 0; b < bikes.length; b++) {
+          var reg = String(bikes[b].RegistrationNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+          if (reg && reg.length >= 3 && upperName.replace(/[^A-Z0-9]/gi, '').indexOf(reg) !== -1) {
+            matchedBike = bikes[b];
+            break;
+          }
+        }
+      }
+
+      var docType = String(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER')).toUpperCase();
+      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.RIDER_DOCS_FOLDER_ID;
+      var ownerId = matchedRider ? String(matchedRider.RiderID) : (matchedBike ? String(matchedBike.BikeID) : 'UNMATCHED');
+      var fileId = savePrivateDriveFile_(folderKey, ownerId, fileName, mimeType, b64);
+
+      appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
+        DocumentID: generateId_('DOC'),
+        RiderID: matchedRider ? String(matchedRider.RiderID) : '',
+        BikeID: matchedBike ? String(matchedBike.BikeID) : '',
+        DocumentType: docType,
+        FileName: fileName,
+        DriveFileID: fileId,
+        UploadedAt: now,
+        UploadedBy: String(ctx.admin.AdminEmail),
+        Status: 'APPROVED'
+      });
+      uploadedCount++;
+      results.push({ FileName: fileName, matchedTo: ownerId, status: 'UPLOADED' });
+    }
+
+    logActivity_('ADMIN', ctx.admin.AdminEmail, 'BULK_UPLOAD_DOCS', 'Uploaded ' + uploadedCount + ' document(s) to private Google Drive.');
+    bumpSyncVersionSafe_('documents', 'bulkUploadDocuments');
+    return jsonOk_('Uploaded ' + uploadedCount + ' document(s) to private Google Drive.', {
+      uploadedCount: uploadedCount,
+      results: results
+    });
+  });
+}
+
+function handleSyncPendingDriveFiles_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return jsonOk_('All Apps Script uploads save directly to private Google Drive.', {
+    syncedCount: 0,
+    remainingPending: 0,
+    errors: []
+  });
+}
+
+
+
+// === Fine.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Google Apps Script Fine Management, Matching, Invoices, Payments & Disputes Engine
  * Written in ES5 for full Google Apps Script Rhino/V8 compatibility.
@@ -13449,10 +9794,4249 @@ function handleAdminReviewFineDispute_(payload) {
   });
 }
 
-/****************************************
- * MODULE: Code.gs
- ****************************************/
 
+// === Mechanic.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Mechanic & Team Contacts Apps Script Module
+ * Saves and queries all data in the single Central Google Spreadsheet with dedicated tabs:
+ * - Mechanics
+ * - Mechanic_Attendance
+ * - Mechanic_Jobs
+ * - Mechanic_Overtime
+ * - Team_Contacts
+ * - Emergency_Alerts
+ */
+
+function handleRegisterMechanic_(payload) {
+  return withLock_(function () {
+    var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
+    var fullName = String(payload.FullName || '').trim();
+    var mobile = String(payload.Mobile || '').trim();
+    var pin = String(payload.PIN || '').trim();
+
+    if (!mechanicId || !fullName || !mobile || !pin) {
+      return jsonErr_('Mechanic ID, Full Name, Mobile, and PIN are required.');
+    }
+    if (findMechanicById_(mechanicId)) {
+      return jsonErr_('Mechanic ID "' + mechanicId + '" is already registered.');
+    }
+
+    var ts = nowDubai_();
+    appendRowObj_(FLEDX_SHEETS.MECHANICS, {
+      MechanicID: mechanicId,
+      FullName: fullName,
+      Mobile: mobile,
+      Email: String(payload.Email || '').trim(),
+      Workshop: String(payload.Workshop || 'Main Workshop').trim(),
+      Specialization: String(payload.Specialization || 'General Repair').trim(),
+      Role: 'WORKSHOP_MECHANIC',
+      PIN: '',
+      PasswordHash: hashSecret_(pin),
+      Status: 'PENDING',
+      IsActive: 'FALSE',
+      CreatedBy: 'SELF_REGISTER',
+      LastLogin: '',
+      ResetAt: '',
+      CreatedAt: ts,
+      UpdatedAt: ts
+    });
+    logActivity_('MECHANIC', mechanicId, 'REGISTER', 'Workshop mechanic registered (pending Admin approval): ' + fullName);
+    return jsonOk_('Mechanic registered! Wait for Admin approval.', { MechanicID: mechanicId, Status: 'PENDING' });
+  });
+}
+
+function handleLoginMechanic_(payload) {
+  var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
+  var pin = String(payload.PIN || '').trim();
+  if (!mechanicId || !pin) return jsonErr_('Mechanic ID and PIN are required.');
+
+  var mech = findMechanicById_(mechanicId);
+  var validPass = mech && (verifySecret_(pin, mech.PasswordHash) || (mech.PIN && String(mech.PIN) === pin));
+  if (!validPass) {
+    return jsonErr_('Invalid Mechanic ID or PIN.');
+  }
+  var st = String(mech.Status || '').toUpperCase();
+  if (st !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
+    return jsonErr_('Mechanic account is not approved or active.');
+  }
+
+  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, { LastLogin: nowDubai_() });
+  var session = createSession_('MECHANIC', String(mech.MechanicID).toUpperCase(), { fullName: mech.FullName });
+  return jsonOk_('Mechanic login successful.', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    mechanic: sanitizeMechanic_(mech)
+  });
+}
+
+function handleLoginOilChangeMechanic_(payload) {
+  var mechanicId = String(payload.MechanicID || '').trim().toUpperCase();
+  var password = String(payload.Password || '');
+  if (!mechanicId || !password) return jsonErr_('Mechanic ID and Password are required.');
+
+  var mech = findMechanicById_(mechanicId);
+  if (!mech || !verifySecret_(password, mech.PasswordHash)) {
+    return jsonErr_('Invalid Mechanic ID or Password.');
+  }
+  if (String(mech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
+    return jsonErr_('FORBIDDEN: This account is not an Oil Change Mechanic account.');
+  }
+  var st = String(mech.Status || '').toUpperCase();
+  if (st !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
+    return jsonErr_('Account is deactivated or inactive. Contact FLEDX Admin.');
+  }
+  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, { LastLogin: nowDubai_() });
+  var session = createSession_('OIL_MECHANIC', String(mech.MechanicID).toUpperCase(), { fullName: mech.FullName });
+  logActivity_('OIL_MECHANIC', mechanicId, 'OIL_MECHANIC_LOGIN', 'Oil Change Mechanic logged in.');
+  return jsonOk_('Oil Change Mechanic login successful.', {
+    token: session.token,
+    expiresAt: session.expiresAt,
+    mechanic: sanitizeMechanic_(mech)
+  });
+}
+
+function handleValidateOilMechanicSession_(payload) {
+  var ctx = requireOilMechanicSession_(payload);
+  return jsonOk_('Session valid.', { mechanic: ctx.mechanic });
+}
+
+function handleLogoutOilMechanic_(payload) {
+  if (payload && payload.token) revokeSession_(payload.token);
+  return jsonOk_('Logged out successfully.', null);
+}
+
+function handleGetOilMechanicDashboard_(payload) {
+  var ctx = requireOilMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  var assignedJobs = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
+    .filter(function (o) {
+      return String(o.Mechanic_ID || '').trim().toUpperCase() === mechId;
+    })
+    .map(function (o) {
+      return sanitizeOilChangeForMechanic_(enrichOilChangeRow_(o));
+    })
+    .reverse();
+
+  var unreadNotifications = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS)
+    .filter(function (n) {
+      return String(n.RiderID || '').toUpperCase() === mechId && String(n.IsRead || '').toUpperCase() !== 'TRUE';
+    })
+    .reverse();
+
+  return jsonOk_('Oil Change Mechanic dashboard loaded.', {
+    mechanic: ctx.mechanic,
+    jobs: assignedJobs,
+    counts: {
+      newAssigned: assignedJobs.filter(function (j) { return j.Workflow_Status === 'APPROVED_WAITING_MECHANIC'; }).length,
+      accepted: assignedJobs.filter(function (j) { return j.Workflow_Status === 'MECHANIC_ACCEPTED'; }).length,
+      inProgress: assignedJobs.filter(function (j) { return j.Workflow_Status === 'SERVICE_IN_PROGRESS'; }).length,
+      returned: assignedJobs.filter(function (j) { return j.Workflow_Status === 'RETURNED_FOR_CORRECTION'; }).length,
+      completed: assignedJobs.filter(function (j) {
+        return j.Workflow_Status === 'COMPLETED_PENDING_ADMIN_VERIFICATION' || j.Workflow_Status === 'COMPLETED';
+      }).length
+    },
+    unreadNotifications: unreadNotifications.length,
+    latestNotification: unreadNotifications[0] || null
+  });
+}
+
+function handleGetMechanicDashboard_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var jobsSheet = ss.getSheetByName('Mechanic_Jobs');
+
+  var jobs = jobsSheet ? jobsSheet.getDataRange().getValues() : [];
+  var myJobs = [];
+  for (var i = 1; i < jobs.length; i++) {
+    if (String(jobs[i][1]).toUpperCase() === mechId) {
+      myJobs.push({ Status: jobs[i][9] });
+    }
+  }
+
+  var activeDuty = findActiveMechanicDutyGas_(mechId);
+
+  return jsonOk_('Dashboard loaded.', {
+    totalJobs: myJobs.length,
+    assigned: myJobs.filter(function(j) { return j.Status === 'ASSIGNED'; }).length,
+    inProgress: myJobs.filter(function(j) { return j.Status === 'IN_PROGRESS'; }).length,
+    completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length,
+    activeDuty: activeDuty,
+    serverTimestampMs: Date.now()
+  });
+}
+
+function handleGetMechanicJobs_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
+  var data = sheet.getDataRange().getValues();
+  var mechId = ctx.mechanic.MechanicID;
+  var jobs = [];
+
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][1]).toUpperCase() === mechId) {
+      jobs.push({
+        JobID: data[i][0],
+        MechanicID: data[i][1],
+        MechanicName: data[i][2],
+        BikeID: data[i][3],
+        RegistrationNumber: data[i][4],
+        RiderID: data[i][5],
+        RiderName: data[i][6],
+        IssueSummary: data[i][7],
+        AdminInstructions: data[i][8],
+        Status: data[i][9],
+        RepairNotes: data[i][10],
+        PhotoFileIDs: data[i][11],
+        LaborCost: data[i][12],
+        PartsCost: data[i][13],
+        OilCost: data[i][14],
+        TotalInvoice: data[i][15],
+        InvoiceNotes: data[i][16],
+        AssignedDate: data[i][17],
+        CompletedDate: data[i][18],
+        CreatedAt: data[i][19]
+      });
+    }
+  }
+  return jsonOk_('Mechanic jobs loaded.', jobs);
+}
+
+function handleMechanicUpdateJob_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
+  var data = sheet.getDataRange().getValues();
+  var jobId = String(payload.JobID || '').trim();
+
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === jobId) {
+      if (String(data[i][1]).toUpperCase() !== ctx.mechanic.MechanicID) {
+        return jsonErr_('FORBIDDEN: This repair job belongs to another mechanic.');
+      }
+      var row = i + 1;
+      if (payload.Status) sheet.getRange(row, 10).setValue(payload.Status);
+      if (payload.RepairNotes !== undefined) sheet.getRange(row, 11).setValue(payload.RepairNotes);
+      if (payload.LaborCost !== undefined) sheet.getRange(row, 13).setValue(payload.LaborCost);
+      if (payload.PartsCost !== undefined) sheet.getRange(row, 14).setValue(payload.PartsCost);
+      if (payload.OilCost !== undefined) sheet.getRange(row, 15).setValue(payload.OilCost);
+      var total = (Number(payload.LaborCost || 0) + Number(payload.PartsCost || 0) + Number(payload.OilCost || 0));
+      sheet.getRange(row, 16).setValue(total);
+      if (payload.Status === 'COMPLETED') {
+        sheet.getRange(row, 19).setValue(new Date().toISOString());
+      }
+      return jsonOk_('Job updated successfully.', { JobID: jobId, Status: payload.Status });
+    }
+  }
+  return jsonErr_('Job order not found.');
+}
+
+function handleMechanicCheckIn_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
+  var mechId = ctx.mechanic.MechanicID;
+  var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+  var today = new Date().toISOString().slice(0, 10);
+  var nowTime = new Date().toLocaleTimeString();
+
+  sheet.appendRow([
+    'ATT-' + Date.now(),
+    mechId,
+    mechName,
+    today,
+    nowTime,
+    '',
+    '',
+    '',
+    0,
+    'ON_DUTY',
+    new Date().toISOString()
+  ]);
+
+  return jsonOk_('Clocked in successfully.', { MechanicID: mechId, Status: 'ON_DUTY' });
+}
+
+function handleMechanicCheckOut_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
+  var mechId = ctx.mechanic.MechanicID;
+  var today = new Date().toISOString().slice(0, 10);
+  var data = sheet.getDataRange().getValues();
+
+  for (var i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][1]).toUpperCase() === mechId && String(data[i][3]).slice(0, 10) === today) {
+      var row = i + 1;
+      var nowTime = new Date().toLocaleTimeString();
+      sheet.getRange(row, 6).setValue(nowTime);
+      sheet.getRange(row, 9).setValue(8.0);
+      sheet.getRange(row, 10).setValue('COMPLETED');
+      return jsonOk_('Clocked out successfully.', { MechanicID: mechId, Status: 'COMPLETED' });
+    }
+  }
+  return jsonErr_('No active check-in record found.');
+}
+
+function handleMechanicBreakToggle_(payload) {
+  requireMechanicSession_(payload);
+  return jsonOk_('Break status updated.', { Status: 'ON_BREAK' });
+}
+
+function handleMechanicRequestOvertime_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Overtime') || ss.insertSheet('Mechanic_Overtime');
+  var otId = 'OT-' + Date.now();
+  sheet.appendRow([
+    otId,
+    ctx.mechanic.MechanicID,
+    ctx.mechanic.FullName || '',
+    payload.Date || new Date().toISOString().slice(0, 10),
+    payload.StartTime || '',
+    payload.EndTime || '',
+    Number(payload.TotalHours || 2),
+    payload.Reason || '',
+    'PENDING',
+    '',
+    '',
+    '',
+    new Date().toISOString()
+  ]);
+  return jsonOk_('Overtime request submitted for admin approval.', { OvertimeID: otId });
+}
+
+function handleGetMechanicAttendance_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Attendance');
+  if (!sheet) return jsonOk_('Attendance loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var logs = [];
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
+      logs.push({
+        AttendanceID: data[i][0],
+        MechanicID: data[i][1],
+        MechanicName: data[i][2],
+        Date: data[i][3],
+        CheckInTime: data[i][4],
+        CheckOutTime: data[i][5],
+        DutyHours: data[i][8],
+        Status: data[i][9]
+      });
+    }
+  }
+  return jsonOk_('Attendance loaded.', logs);
+}
+
+function handleAdminGetMechanicDutyRecords_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var records = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      records.push(normalizeDutyRowGas_(rows[i]));
+    }
+  }
+  records.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var summary = summarizeMechanicDutyGas_(records);
+  return jsonOk_('Mechanic duty records loaded.', {
+    records: records,
+    summary: summary,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
+}
+
+function handleGetMechanicOvertime_(payload) {
+  var ctx = requireMechanicSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Overtime');
+  if (!sheet) return jsonOk_('Overtime loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var logs = [];
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
+      logs.push({
+        OvertimeID: data[i][0],
+        MechanicID: data[i][1],
+        MechanicName: data[i][2],
+        Date: data[i][3],
+        StartTime: data[i][4],
+        EndTime: data[i][5],
+        TotalHours: data[i][6],
+        Reason: data[i][7],
+        ApprovalStatus: data[i][8],
+        AdminRemarks: data[i][11]
+      });
+    }
+  }
+  return jsonOk_('Overtime loaded.', logs);
+}
+
+function parseDutyTimestampMsGas_(val, fallbackDate, fallbackTime) {
+  if (typeof val === 'number' && isFinite(val) && val > 0) return val;
+  if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
+  var raw = String(val || '').trim();
+  if (raw) {
+    if (/^\d{10,13}$/.test(raw)) {
+      var n = Number(raw);
+      return raw.length === 10 ? n * 1000 : n;
+    }
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+      var p = Date.parse(raw);
+      if (!isNaN(p)) return p;
+    }
+    var dm = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dm) {
+      return Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(dm[4]) - 4, Number(dm[5]), Number(dm[6] || 0));
+    }
+    var fb = Date.parse(raw);
+    if (!isNaN(fb)) return fb;
+  }
+  var fd = String(fallbackDate || '').trim();
+  var ft = String(fallbackTime || '').trim();
+  if (fd) {
+    var dMatch = fd.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    var tMatch = ft.match(/^(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (dMatch) {
+      return Date.UTC(
+        Number(dMatch[1]),
+        Number(dMatch[2]) - 1,
+        Number(dMatch[3]),
+        Number(tMatch ? tMatch[1] : 0) - 4,
+        Number(tMatch ? tMatch[2] : 0),
+        Number(tMatch && tMatch[3] ? tMatch[3] : 0)
+      );
+    }
+  }
+  return 0;
+}
+
+function normalizeDutyRowGas_(r) {
+  return {
+    Duty_ID: String(r.Duty_ID || ''),
+    Mechanic_ID: String(r.Mechanic_ID || '').trim().toUpperCase(),
+    Mechanic_Name: String(r.Mechanic_Name || ''),
+    Duty_Start_Date: String(r.Duty_Start_Date || ''),
+    Duty_Start_Time: String(r.Duty_Start_Time || ''),
+    Duty_Start_Timestamp: String(r.Duty_Start_Timestamp || ''),
+    Duty_End_Date: String(r.Duty_End_Date || ''),
+    Duty_End_Time: String(r.Duty_End_Time || ''),
+    Duty_End_Timestamp: String(r.Duty_End_Timestamp || ''),
+    Total_Duty_Minutes: Number(r.Total_Duty_Minutes || 0) || 0,
+    Duty_Status: String(r.Duty_Status || '').trim().toUpperCase() === 'ON DUTY' ? 'ON DUTY' : 'OFF DUTY',
+    Created_At: String(r.Created_At || ''),
+    _rowIndex: r._rowIndex
+  };
+}
+
+function findActiveMechanicDutyGas_(mechId) {
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  if (!sheet) return null;
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+  var target = String(mechId || '').trim().toUpperCase();
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var row = rows[i];
+    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    if (String(row.Mechanic_ID || '').trim().toUpperCase() === target &&
+        String(row.Duty_Status || '').trim().toUpperCase() === 'ON DUTY') {
+      return normalizeDutyRowGas_(row);
+    }
+  }
+  return null;
+}
+
+function summarizeMechanicDutyGas_(records) {
+  var byMechMap = {};
+  var totalSessions = 0;
+  var activeNowCount = 0;
+  var totalCompletedMinutes = 0;
+  for (var i = 0; i < records.length; i++) {
+    var r = records[i];
+    var mechId = String(r.Mechanic_ID || '').trim().toUpperCase();
+    if (!mechId) continue;
+    totalSessions++;
+    var active = String(r.Duty_Status || '').toUpperCase() === 'ON DUTY';
+    var mins = Math.max(0, Number(r.Total_Duty_Minutes || 0) || 0);
+    if (active) activeNowCount++;
+    else totalCompletedMinutes += mins;
+
+    if (!byMechMap[mechId]) {
+      byMechMap[mechId] = {
+        mechanicId: mechId,
+        mechanicName: String(r.Mechanic_Name || mechId),
+        totalMinutes: 0,
+        totalHoursDecimal: 0,
+        totalHoursFormatted: '0h 00m',
+        completedSessions: 0,
+        activeSessions: 0,
+        isCurrentlyOnDuty: false,
+        activeSinceTimestamp: '',
+        lastDutyDate: ''
+      };
+    }
+    var item = byMechMap[mechId];
+    if (active) {
+      item.activeSessions++;
+      item.isCurrentlyOnDuty = true;
+      item.activeSinceTimestamp = r.Duty_Start_Timestamp || item.activeSinceTimestamp;
+    } else {
+      item.completedSessions++;
+      item.totalMinutes = Math.round((item.totalMinutes + mins) * 100) / 100;
+    }
+    if (r.Duty_Start_Date && (!item.lastDutyDate || r.Duty_Start_Date > item.lastDutyDate)) {
+      item.lastDutyDate = r.Duty_Start_Date;
+    }
+  }
+
+  var byMechanic = Object.keys(byMechMap).map(function (k) {
+    var it = byMechMap[k];
+    var totalSec = Math.round(it.totalMinutes * 60);
+    var hrs = Math.floor(totalSec / 3600);
+    var remMins = Math.floor((totalSec % 3600) / 60);
+    it.totalHoursDecimal = Math.round((it.totalMinutes / 60) * 100) / 100;
+    it.totalHoursFormatted = hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm';
+    return it;
+  });
+  byMechanic.sort(function (a, b) {
+    if (a.isCurrentlyOnDuty !== b.isCurrentlyOnDuty) return a.isCurrentlyOnDuty ? -1 : 1;
+    return b.totalMinutes - a.totalMinutes;
+  });
+  return {
+    totalSessions: totalSessions,
+    activeNowCount: activeNowCount,
+    totalCompletedMinutes: Math.round(totalCompletedMinutes * 100) / 100,
+    totalCompletedHoursDecimal: Math.round((totalCompletedMinutes / 60) * 100) / 100,
+    byMechanic: byMechanic
+  };
+}
+
+function handleMechanicStartDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedRaw = props.getProperty('DUTY_START_' + mechId + '_' + clientReqId);
+      if (cachedRaw) {
+        try {
+          var cachedObj = JSON.parse(cachedRaw);
+          var existingMatch = findRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, 'Duty_ID', cachedObj.Duty_ID);
+          return jsonOk_('Duty session already recorded.', {
+            duty: existingMatch ? normalizeDutyRowGas_(existingMatch) : cachedObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (active) {
+      return jsonErr_('You already have an active ON DUTY session. End your current duty before starting a new one.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = nowMs;
+    if (payload.OfflineStartTimestamp) {
+      var parsedOffline = parseDutyTimestampMsGas_(payload.OfflineStartTimestamp);
+      if (parsedOffline > 0 && parsedOffline <= nowMs + 120000 && parsedOffline >= nowMs - 7 * 24 * 3600 * 1000) {
+        startMs = Math.min(parsedOffline, nowMs);
+      }
+    }
+    var startDateObj = new Date(startMs);
+    var startDate = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var startTime = Utilities.formatDate(startDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var startIso = startDateObj.toISOString();
+    var dutyId = generateId_('DUTY');
+    var record = {
+      Duty_ID: dutyId,
+      Mechanic_ID: mechId,
+      Mechanic_Name: mechName,
+      Duty_Start_Date: startDate,
+      Duty_Start_Time: startTime,
+      Duty_Start_Timestamp: startIso,
+      Duty_End_Date: '',
+      Duty_End_Time: '',
+      Duty_End_Timestamp: '',
+      Total_Duty_Minutes: 0,
+      Duty_Status: 'ON DUTY',
+      Created_At: nowDubai_()
+    };
+
+    appendRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, record);
+    if (clientReqId) {
+      props.setProperty('DUTY_START_' + mechId + '_' + clientReqId, JSON.stringify(record));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_START', 'Started duty ' + dutyId + ' at ' + startDate + ' ' + startTime);
+    return jsonOk_('Duty started successfully.', {
+      duty: record,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleMechanicEndDuty_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_DUTY);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var reqDutyId = String(payload.Duty_ID || '').trim().toUpperCase();
+    var clientReqId = String(payload.ClientRequestId || '').trim();
+    var props = PropertiesService.getScriptProperties();
+
+    if (clientReqId) {
+      var cachedEndRaw = props.getProperty('DUTY_END_' + mechId + '_' + clientReqId);
+      if (cachedEndRaw) {
+        try {
+          var cachedEndObj = JSON.parse(cachedEndRaw);
+          return jsonOk_('Duty end already saved.', {
+            duty: cachedEndObj,
+            serverTimestampMs: Date.now(),
+            idempotent: true
+          });
+        } catch (e) {}
+      }
+    }
+
+    var active = findActiveMechanicDutyGas_(mechId);
+    if (!active || (reqDutyId && String(active.Duty_ID || '').toUpperCase() !== reqDutyId)) {
+      return jsonErr_('Cannot end duty: no active ON DUTY session found.');
+    }
+
+    var nowMs = Date.now();
+    var startMs = parseDutyTimestampMsGas_(active.Duty_Start_Timestamp, active.Duty_Start_Date, active.Duty_Start_Time) || nowMs;
+    var endMs = nowMs;
+    if (payload.OfflineEndTimestamp) {
+      var parsedEnd = parseDutyTimestampMsGas_(payload.OfflineEndTimestamp);
+      if (parsedEnd >= startMs && parsedEnd <= nowMs + 120000) {
+        endMs = Math.min(parsedEnd, nowMs);
+      }
+    }
+    var effectiveEndMs = Math.max(startMs, endMs);
+    var endDateObj = new Date(effectiveEndMs);
+    var endDate = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'yyyy-MM-dd');
+    var endTime = Utilities.formatDate(endDateObj, 'Asia/Dubai', 'HH:mm:ss');
+    var endIso = endDateObj.toISOString();
+    var totalMinutes = effectiveEndMs > startMs ? Math.round(((effectiveEndMs - startMs) / 60000) * 100) / 100 : 0;
+
+    updateRowObj_(FLEDX_SHEETS.MECHANIC_DUTY, active._rowIndex, {
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY'
+    });
+
+    var updated = {
+      Duty_ID: active.Duty_ID,
+      Mechanic_ID: active.Mechanic_ID,
+      Mechanic_Name: active.Mechanic_Name,
+      Duty_Start_Date: active.Duty_Start_Date,
+      Duty_Start_Time: active.Duty_Start_Time,
+      Duty_Start_Timestamp: active.Duty_Start_Timestamp,
+      Duty_End_Date: endDate,
+      Duty_End_Time: endTime,
+      Duty_End_Timestamp: endIso,
+      Total_Duty_Minutes: totalMinutes,
+      Duty_Status: 'OFF DUTY',
+      Created_At: active.Created_At
+    };
+
+    if (clientReqId) {
+      props.setProperty('DUTY_END_' + mechId + '_' + clientReqId, JSON.stringify(updated));
+    }
+    logActivity_('MECHANIC', mechId, 'DUTY_END', 'Ended duty ' + active.Duty_ID + ' (' + totalMinutes + ' mins)');
+    return jsonOk_('Duty ended and saved successfully.', {
+      duty: updated,
+      serverTimestampMs: Date.now()
+    });
+  });
+}
+
+function handleGetMechanicDutyState_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var sheet = getSpreadsheet_().getSheetByName(FLEDX_SHEETS.MECHANIC_DUTY);
+  var myRecords = [];
+  if (sheet) {
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_DUTY);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+      if (String(r.Mechanic_ID || '').trim().toUpperCase() === mechId) {
+        myRecords.push(normalizeDutyRowGas_(r));
+      }
+    }
+  }
+  myRecords.sort(function (a, b) {
+    return (parseDutyTimestampMsGas_(b.Duty_Start_Timestamp, b.Duty_Start_Date, b.Duty_Start_Time) || 0) -
+      (parseDutyTimestampMsGas_(a.Duty_Start_Timestamp, a.Duty_Start_Date, a.Duty_Start_Time) || 0);
+  });
+  var activeDuty = null;
+  for (var j = 0; j < myRecords.length; j++) {
+    if (myRecords[j].Duty_Status === 'ON DUTY') {
+      activeDuty = myRecords[j];
+      break;
+    }
+  }
+  var summary = summarizeMechanicDutyGas_(myRecords);
+  return jsonOk_('Mechanic duty records loaded.', {
+    activeDuty: activeDuty,
+    history: myRecords,
+    summary: summary.byMechanic[0] || null,
+    serverTimestampMs: Date.now(),
+    timezone: 'Asia/Dubai'
+  });
+}
+
+function handleAdminGetAllMechanics_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var list = getAllRows_(FLEDX_SHEETS.MECHANICS).map(sanitizeMechanic_);
+  return jsonOk_('Mechanics loaded.', list);
+}
+
+function handleAdminCreateMechanic_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var rawId = String(payload.MechanicID || '').trim().toUpperCase().replace(/\s+/g, '-');
+    var fullName = String(payload.FullName || '').trim();
+    var mobile = String(payload.Mobile || '').trim();
+    var password = String(payload.Password || '');
+    var role = String(payload.Role || 'OIL_CHANGE_MECHANIC').trim().toUpperCase();
+
+    if (!fullName || !mobile) return jsonErr_('Full Name and Mobile are required.');
+    if (password.length < 6) return jsonErr_('Password must be at least 6 characters.');
+    if (['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].indexOf(role) === -1) {
+      return jsonErr_('Role must be OIL_CHANGE_MECHANIC or WORKSHOP_MECHANIC.');
+    }
+
+    var mechId = rawId || ('OMECH-' + Math.floor(100 + Math.random() * 900));
+    if (findMechanicById_(mechId)) {
+      return jsonErr_('Mechanic ID "' + mechId + '" already exists.');
+    }
+
+    var ts = nowDubai_();
+    var rec = {
+      MechanicID: mechId,
+      FullName: fullName,
+      Mobile: mobile,
+      Email: String(payload.Email || '').trim(),
+      Workshop: String(payload.Workshop || 'Oil Change Bay').trim(),
+      Specialization: String(payload.Specialization || (role === 'OIL_CHANGE_MECHANIC' ? 'Engine Oil Service' : 'General Repair')).trim(),
+      Role: role,
+      PIN: '',
+      PasswordHash: hashSecret_(password),
+      Status: 'APPROVED',
+      IsActive: 'TRUE',
+      CreatedBy: ctx.admin.AdminEmail || ctx.admin.AdminID,
+      LastLogin: '',
+      ResetAt: '',
+      CreatedAt: ts,
+      UpdatedAt: ts
+    };
+    appendRowObj_(FLEDX_SHEETS.MECHANICS, rec);
+    logActivity_('ADMIN', ctx.admin.AdminID, 'CREATE_MECHANIC', 'Created ' + role + ' account ' + mechId);
+    return jsonOk_('Mechanic account created (' + mechId + ').', sanitizeMechanic_(rec));
+  });
+}
+
+function handleAdminToggleMechanicStatus_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var mechId = String(payload.MechanicID || '').trim().toUpperCase();
+    var mech = findMechanicById_(mechId);
+    if (!mech) return jsonErr_('Mechanic not found.');
+    var activate = payload.IsActive !== undefined
+      ? String(payload.IsActive).toUpperCase() === 'TRUE'
+      : String(mech.Status || '').toUpperCase() !== 'APPROVED';
+    var nextStatus = activate ? 'APPROVED' : 'INACTIVE';
+    updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
+      Status: nextStatus,
+      IsActive: activate ? 'TRUE' : 'FALSE',
+      UpdatedAt: nowDubai_()
+    });
+    if (!activate) purgeSubjectSessions_(mechId);
+    createNotification_(mechId, 'Account ' + (activate ? 'Activated' : 'Deactivated'), activate ? 'Your FLEDX Mechanic account is now active.' : 'Your FLEDX Mechanic account was deactivated by Admin.', 'MECHANIC_' + nextStatus);
+    logActivity_('ADMIN', ctx.admin.AdminID, 'TOGGLE_MECHANIC_STATUS', mechId + ' -> ' + nextStatus);
+    return jsonOk_('Mechanic ' + mechId + (activate ? ' activated.' : ' deactivated.'), sanitizeMechanic_(findMechanicById_(mechId)));
+  });
+}
+
+function handleAdminResetMechanicPassword_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var mechId = String(payload.MechanicID || '').trim().toUpperCase();
+    var newPassword = String(payload.NewPassword || payload.Password || '');
+    if (!mechId) return jsonErr_('MechanicID is required.');
+    if (newPassword.length < 6) return jsonErr_('New password must be at least 6 characters.');
+    var mech = findMechanicById_(mechId);
+    if (!mech) return jsonErr_('Mechanic not found.');
+    var ts = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
+      PasswordHash: hashSecret_(newPassword),
+      PIN: '',
+      ResetAt: ts,
+      UpdatedAt: ts
+    });
+    purgeSubjectSessions_(mechId);
+    createNotification_(mechId, 'Password Reset by Admin', 'Your FLEDX Mechanic password was reset by Admin.', 'MECHANIC_PASSWORD_RESET');
+    logActivity_('ADMIN', ctx.admin.AdminID, 'RESET_MECHANIC_PASSWORD', 'Reset password for ' + mechId);
+    return jsonOk_('Password reset for mechanic ' + mechId + '.', sanitizeMechanic_(findMechanicById_(mechId)));
+  });
+}
+
+function handleAdminApproveMechanic_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var mechId = String(payload.MechanicID || '').trim().toUpperCase();
+  var status = String(payload.Status || 'APPROVED').trim().toUpperCase();
+  if (['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE'].indexOf(status) === -1) {
+    return jsonErr_('Invalid mechanic status.');
+  }
+  var mech = findMechanicById_(mechId);
+  if (!mech) return jsonErr_('Mechanic not found.');
+  updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, {
+    Status: status,
+    IsActive: status === 'APPROVED' ? 'TRUE' : 'FALSE',
+    UpdatedAt: nowDubai_()
+  });
+  if (status !== 'APPROVED') purgeSubjectSessions_(mechId);
+  logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_MECHANIC', mechId + ' -> ' + status);
+  return jsonOk_('Mechanic status updated.', sanitizeMechanic_(findMechanicById_(mechId)));
+}
+
+function handleAdminAssignMechanicJob_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
+  var jobId = 'JOB-' + Date.now();
+  sheet.appendRow([
+    jobId,
+    payload.MechanicID || '',
+    payload.MechanicName || 'Assigned Mechanic',
+    payload.BikeID || '',
+    payload.RegistrationNumber || 'N/A',
+    payload.RiderID || '',
+    payload.RiderName || '',
+    payload.IssueSummary || '',
+    payload.AdminInstructions || '',
+    'ASSIGNED',
+    '',
+    '',
+    Number(payload.LaborCost || 0),
+    Number(payload.PartsCost || 0),
+    Number(payload.OilCost || 0),
+    Number(payload.LaborCost || 0) + Number(payload.PartsCost || 0) + Number(payload.OilCost || 0),
+    '',
+    new Date().toISOString().slice(0, 10),
+    '',
+    new Date().toISOString()
+  ]);
+  return jsonOk_('Job assigned successfully.', { JobID: jobId });
+}
+
+function handleAdminGetMechanicAttendance_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Attendance');
+  if (!sheet) return jsonOk_('Attendance loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var logs = [];
+  for (var i = 1; i < data.length; i++) {
+    logs.push({
+      AttendanceID: data[i][0],
+      MechanicID: data[i][1],
+      MechanicName: data[i][2],
+      Date: data[i][3],
+      CheckInTime: data[i][4],
+      CheckOutTime: data[i][5],
+      DutyHours: data[i][8],
+      Status: data[i][9]
+    });
+  }
+  return jsonOk_('Attendance loaded.', logs);
+}
+
+function handleAdminGetMechanicOvertime_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Overtime');
+  if (!sheet) return jsonOk_('Overtime loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var logs = [];
+  for (var i = 1; i < data.length; i++) {
+    logs.push({
+      OvertimeID: data[i][0],
+      MechanicID: data[i][1],
+      MechanicName: data[i][2],
+      Date: data[i][3],
+      StartTime: data[i][4],
+      EndTime: data[i][5],
+      TotalHours: data[i][6],
+      Reason: data[i][7],
+      ApprovalStatus: data[i][8],
+      AdminRemarks: data[i][11]
+    });
+  }
+  return jsonOk_('Overtime loaded.', logs);
+}
+
+function handleAdminReviewMechanicOvertime_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Overtime');
+  if (!sheet) return jsonErr_('Overtime tab not found.');
+  var otId = String(payload.OvertimeID || '').trim();
+  var decision = String(payload.Decision || 'APPROVED').toUpperCase();
+  var remarks = String(payload.AdminRemarks || '').trim();
+  var data = sheet.getDataRange().getValues();
+
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === otId) {
+      sheet.getRange(i + 1, 9).setValue(decision);
+      sheet.getRange(i + 1, 10).setValue('admin@fledx.ae');
+      sheet.getRange(i + 1, 11).setValue(new Date().toISOString());
+      sheet.getRange(i + 1, 12).setValue(remarks);
+      return jsonOk_('Overtime ' + decision.toLowerCase(), { OvertimeID: otId });
+    }
+  }
+  return jsonErr_('Overtime record not found.');
+}
+
+function handleAdminGetMechanicJobs_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Mechanic_Jobs');
+  if (!sheet) return jsonOk_('Mechanic jobs loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var jobs = [];
+  for (var i = 1; i < data.length; i++) {
+    jobs.push({
+      JobID: data[i][0],
+      MechanicID: data[i][1],
+      MechanicName: data[i][2],
+      BikeID: data[i][3],
+      RegistrationNumber: data[i][4],
+      RiderID: data[i][5],
+      RiderName: data[i][6],
+      IssueSummary: data[i][7],
+      AdminInstructions: data[i][8],
+      Status: data[i][9],
+      RepairNotes: data[i][10],
+      PhotoFileIDs: data[i][11],
+      LaborCost: data[i][12],
+      PartsCost: data[i][13],
+      OilCost: data[i][14],
+      TotalInvoice: data[i][15],
+      InvoiceNotes: data[i][16],
+      AssignedDate: data[i][17],
+      CompletedDate: data[i][18],
+      CreatedAt: data[i][19]
+    });
+  }
+  return jsonOk_('Mechanic jobs loaded.', jobs);
+}
+
+function handleGetTeamContacts_(payload) {
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Team_Contacts');
+  if (!sheet) return jsonOk_('Team contacts loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var contacts = [];
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][7]).toUpperCase() === 'ACTIVE') {
+      contacts.push({
+        ContactID: data[i][0],
+        NameEnglish: data[i][1],
+        NameArabic: data[i][2],
+        DepartmentEnglish: data[i][3],
+        DepartmentArabic: data[i][4],
+        WhatsAppNumber: data[i][5],
+        PhoneNumber: data[i][6],
+        Status: data[i][7],
+        DisplayOrder: data[i][8]
+      });
+    }
+  }
+  return jsonOk_('Team contacts loaded.', contacts);
+}
+
+function handleAdminGetTeamContacts_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Team_Contacts');
+  if (!sheet) return jsonOk_('Admin contacts loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var contacts = [];
+  for (var i = 1; i < data.length; i++) {
+    contacts.push({
+      ContactID: data[i][0],
+      NameEnglish: data[i][1],
+      NameArabic: data[i][2],
+      DepartmentEnglish: data[i][3],
+      DepartmentArabic: data[i][4],
+      WhatsAppNumber: data[i][5],
+      PhoneNumber: data[i][6],
+      Status: data[i][7],
+      DisplayOrder: data[i][8]
+    });
+  }
+  return jsonOk_('Admin contacts loaded.', contacts);
+}
+
+function handleAdminSaveTeamContact_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Team_Contacts') || ss.insertSheet('Team_Contacts');
+  var contactId = String(payload.ContactID || '').trim();
+
+  if (contactId) {
+    var data = sheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === contactId) {
+        var row = i + 1;
+        sheet.getRange(row, 2).setValue(payload.NameEnglish || '');
+        sheet.getRange(row, 3).setValue(payload.NameArabic || '');
+        sheet.getRange(row, 4).setValue(payload.DepartmentEnglish || '');
+        sheet.getRange(row, 5).setValue(payload.DepartmentArabic || '');
+        sheet.getRange(row, 6).setValue(payload.WhatsAppNumber || '');
+        sheet.getRange(row, 7).setValue(payload.PhoneNumber || '');
+        sheet.getRange(row, 8).setValue(payload.Status || 'ACTIVE');
+        sheet.getRange(row, 9).setValue(Number(payload.DisplayOrder || 1));
+        return jsonOk_('Contact updated successfully.', { ContactID: contactId });
+      }
+    }
+  }
+
+  var newId = 'CNT-' + Date.now();
+  sheet.appendRow([
+    newId,
+    payload.NameEnglish || '',
+    payload.NameArabic || '',
+    payload.DepartmentEnglish || '',
+    payload.DepartmentArabic || '',
+    payload.WhatsAppNumber || '',
+    payload.PhoneNumber || '',
+    payload.Status || 'ACTIVE',
+    Number(payload.DisplayOrder || 1),
+    new Date().toISOString()
+  ]);
+  return jsonOk_('Contact created successfully.', { ContactID: newId });
+}
+
+function handleAdminDeleteTeamContact_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var ss = getSpreadsheet_();
+    var sheet = ss.getSheetByName('Team_Contacts');
+    if (!sheet) return jsonErr_('Team_Contacts tab not found.');
+    var contactId = String(payload.ContactID || '').trim();
+    if (!contactId) return jsonErr_('ContactID is required.');
+    var delRes = deleteRowsByRecordIdVerifiedGas_(sheet, 'ContactID', contactId);
+    if (delRes.deletedRows === 0) return jsonErr_('Contact not found.');
+    if (!delRes.verifiedGone) return jsonErr_('Deletion verification failed in Google Sheets.');
+    recordSheetDeletionTombstoneGas_('Team_Contacts', contactId, ctx.admin.AdminEmail, 'HARD_DELETE', 'Deleted Team Contact', 'ADMIN_PANEL');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('Team_Contacts', 'PERMANENT_DELETE', contactId, ctx.admin.AdminEmail);
+    }
+    return jsonOk_('Contact permanently deleted and verified.', { verifiedGone: true, deletedRows: delRes.deletedRows });
+  });
+}
+
+function handleGetEmergencyAlerts_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Emergency_Alerts');
+  if (!sheet) return jsonOk_('Alerts loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var alerts = [];
+  for (var i = 1; i < data.length; i++) {
+    alerts.push({
+      AlertID: data[i][0],
+      RiderID: data[i][1],
+      RiderName: data[i][2],
+      RiderFullName: data[i][2],
+      BikeID: data[i][3],
+      RegistrationNumber: data[i][4],
+      AlertType: data[i][5],
+      Description: data[i][6],
+      MediaFileID: data[i][7],
+      MediaType: data[i][8],
+      Status: data[i][9],
+      AdminRemarks: data[i][10],
+      CreatedAt: data[i][11],
+      Latitude: data[i][12] || null,
+      Longitude: data[i][13] || null,
+      Accuracy: data[i][14] || null,
+      Address: data[i][15] || '',
+      LocationTimestamp: data[i][16] || '',
+      GoogleMapsUrl: data[i][17] || '',
+      HasLocation: Boolean(data[i][12] && data[i][13])
+    });
+  }
+  return jsonOk_('Alerts loaded.', alerts.reverse());
+}
+
+function handleSubmitEmergencyAlert_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Emergency_Alerts') || ss.insertSheet('Emergency_Alerts');
+  var alertId = 'EM-' + Date.now();
+  var lat = payload.Latitude !== undefined && payload.Latitude !== null && payload.Latitude !== '' ? Number(payload.Latitude) : '';
+  var lng = payload.Longitude !== undefined && payload.Longitude !== null && payload.Longitude !== '' ? Number(payload.Longitude) : '';
+  var accuracy = payload.Accuracy ? Number(payload.Accuracy) : '';
+  var address = String(payload.Address || '').trim();
+  var locTs = String(payload.LocationTimestamp || '').trim();
+  var gMapsUrl = String(payload.GoogleMapsUrl || (lat !== '' && lng !== '' ? ('https://www.google.com/maps?q=' + lat + ',' + lng) : ''));
+
+  sheet.appendRow([
+    alertId,
+    ctx.rider.RiderID,
+    ctx.rider.FullName || payload.RiderName || '',
+    payload.BikeID || '',
+    payload.RegistrationNumber || '',
+    payload.AlertType || 'Bike Breakdown',
+    payload.Description || '',
+    '',
+    payload.MimeType || 'image/jpeg',
+    'OPEN',
+    '',
+    nowDubai_(),
+    lat,
+    lng,
+    accuracy,
+    address,
+    locTs,
+    gMapsUrl,
+    (lat !== '' && lng !== '') ? 'TRUE' : 'FALSE'
+  ]);
+  return jsonOk_('Emergency alert sent.', { AlertID: alertId });
+}
+
+function handleResolveEmergencyAlert_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Emergency_Alerts');
+  if (!sheet) return jsonErr_('Emergency_Alerts tab not found.');
+  var alertId = String(payload.AlertID || '').trim();
+  var data = sheet.getDataRange().getValues();
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === alertId) {
+      sheet.getRange(i + 1, 10).setValue('RESOLVED');
+      sheet.getRange(i + 1, 11).setValue(payload.AdminRemarks || 'Resolved by admin');
+      return jsonOk_('Emergency resolved.');
+    }
+  }
+  return jsonErr_('Alert not found.');
+}
+
+function handleAdminSendAlertNotification_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  var ss = getSpreadsheet_();
+  var notifSheet = ss.getSheetByName('Notifications') || ss.insertSheet('Notifications');
+  var targetGroup = String(payload.TargetGroup || 'ALL_RIDERS').toUpperCase();
+  var targetId = String(payload.TargetID || '').trim().toUpperCase();
+  var title = String(payload.Title || '').trim();
+  var message = String(payload.Message || '').trim();
+  var priority = String(payload.Priority || 'URGENT').toUpperCase();
+  if (!title || !message) return jsonErr_('Alert title and message are required.');
+
+  var notifType = priority === 'URGENT' ? 'ADMIN_ALERT_URGENT' : (priority === 'WARNING' ? 'ADMIN_ALERT_WARNING' : 'ADMIN_ALERT_INFO');
+  var recipients = [];
+
+  if (targetGroup === 'ALL_RIDERS') {
+    var ridersSheet = ss.getSheetByName('Riders');
+    if (ridersSheet) {
+      var rData = ridersSheet.getDataRange().getValues();
+      for (var i = 1; i < rData.length; i++) {
+        if (String(rData[i][10]).toUpperCase() === 'APPROVED') {
+          recipients.push(String(rData[i][0]));
+        }
+      }
+    }
+  } else if (targetGroup === 'SINGLE_RIDER') {
+    recipients.push(targetId);
+  } else if (targetGroup === 'ALL_MECHANICS') {
+    var mechSheet = ss.getSheetByName('Mechanics');
+    if (mechSheet) {
+      var mData = mechSheet.getDataRange().getValues();
+      for (var j = 1; j < mData.length; j++) {
+        if (String(mData[j][7]).toUpperCase() === 'APPROVED') {
+          recipients.push(String(mData[j][0]).toUpperCase());
+        }
+      }
+    }
+  } else if (targetGroup === 'SINGLE_MECHANIC') {
+    recipients.push(targetId);
+  }
+
+  var now = new Date().toISOString();
+  for (var k = 0; k < recipients.length; k++) {
+    notifSheet.appendRow([
+      'NTF-' + Date.now() + '-' + k,
+      recipients[k],
+      title,
+      message,
+      notifType,
+      'FALSE',
+      now
+    ]);
+  }
+  return jsonOk_('Alert sent to ' + recipients.length + ' recipient(s).', { sentCount: recipients.length });
+}
+
+function handleAdminGetSentAlerts_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName('Notifications');
+  if (!sheet) return jsonOk_('Sent alerts loaded.', []);
+  var data = sheet.getDataRange().getValues();
+  var out = [];
+  for (var i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][4]).indexOf('ADMIN_ALERT_') === 0) {
+      out.push({
+        NotificationID: data[i][0],
+        RiderID: data[i][1],
+        Title: data[i][2],
+        Message: data[i][3],
+        NotificationType: data[i][4],
+        IsRead: data[i][5],
+        CreatedAt: data[i][6]
+      });
+    }
+  }
+  return jsonOk_('Sent alerts loaded.', out);
+}
+
+function handleGetMechanicNotifications_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS)
+    .filter(function (n) {
+      return String(n.RiderID || '').toUpperCase() === mechId;
+    })
+    .reverse();
+  return jsonOk_('Mechanic notifications loaded.', rows);
+}
+
+function handleMarkMechanicNotificationRead_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  var notifId = String(payload.NotificationID || '').trim();
+  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS);
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].RiderID || '').toUpperCase() === mechId && (notifId === 'ALL' || String(rows[i].NotificationID) === notifId)) {
+      updateRowObj_(FLEDX_SHEETS.NOTIFICATIONS, rows[i]._rowIndex, { IsRead: 'TRUE' });
+    }
+  }
+  return jsonOk_('Notification updated.', null);
+}
+
+
+
+// === OilChange.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — 3-Stage Request & Approval Oil Change Workflow (Apps Script)
+ * Stage 1: Rider submits Current KM -> PENDING_ADMIN_APPROVAL -> Admin ACCEPT/REJECT -> APPROVED_WAITING_MECHANIC / REJECTED
+ * Stage 2: Oil Change Mechanic accepts -> MECHANIC_ACCEPTED -> starts -> SERVICE_IN_PROGRESS -> completes with invoice -> COMPLETED_PENDING_ADMIN_VERIFICATION
+ * Stage 3: Admin Final Verification -> COMPLETED (updates Last Approved KM) / RETURNED_FOR_CORRECTION
+ */
+
+var ACTIVE_OIL_STATUSES_ = {
+  PENDING_ADMIN_APPROVAL: true,
+  APPROVED_WAITING_MECHANIC: true,
+  MECHANIC_ACCEPTED: true,
+  SERVICE_IN_PROGRESS: true,
+  COMPLETED_PENDING_ADMIN_VERIFICATION: true,
+  RETURNED_FOR_CORRECTION: true
+};
+
+function normalizePlate_(val) {
+  return String(val || '').replace(/\s+/g, '').toUpperCase();
+}
+
+function mapLegacyOilStatus_(raw) {
+  var s = String(raw || '').trim().toUpperCase();
+  if (s === 'PENDING') return 'PENDING_ADMIN_APPROVAL';
+  if (s === 'APPROVED') return 'COMPLETED';
+  return s || 'PENDING_ADMIN_APPROVAL';
+}
+
+function findOilRowById_(reqId) {
+  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
+  var target = String(reqId || '').trim();
+  for (var i = 0; i < rows.length; i++) {
+    var id = String(rows[i].Request_ID || rows[i].RequestID || '').trim();
+    if (id === target) return rows[i];
+  }
+  return null;
+}
+
+function enrichOilChangeRow_(raw) {
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+  var mechs = getAllRows_(FLEDX_SHEETS.MECHANICS);
+
+  var reqId = String(raw.Request_ID || raw.RequestID || '').trim();
+  var riderId = String(raw.Rider_ID || raw.RiderID || '').trim();
+  var bikeId = String(raw.Bike_ID || raw.BikeID || '').trim();
+  var wf = mapLegacyOilStatus_(raw.Workflow_Status || raw.RequestStatus);
+  var mechId = String(raw.Mechanic_ID || '').trim().toUpperCase();
+
+  var rider = riders.filter(function (r) { return String(r.RiderID).toUpperCase() === riderId.toUpperCase(); })[0] || {};
+  var bike = bikes.filter(function (b) { return String(b.BikeID).toUpperCase() === bikeId.toUpperCase(); })[0] || {};
+  var mech = mechId ? (mechs.filter(function (m) { return String(m.MechanicID).toUpperCase() === mechId; })[0] || {}) : {};
+
+  var submittedKm = Number(raw.Submitted_Current_KM !== undefined && raw.Submitted_Current_KM !== '' ? raw.Submitted_Current_KM : (raw.SubmittedKM || 0));
+  var lastApprovedKm = Number(raw.Last_Approved_Service_KM !== undefined && raw.Last_Approved_Service_KM !== '' ? raw.Last_Approved_Service_KM : (raw.PreviousServiceKM || 0));
+  var diffKm = Number(raw.KM_Difference !== undefined && raw.KM_Difference !== '' ? raw.KM_Difference : Math.max(0, submittedKm - lastApprovedKm));
+  var oilLimitRaw = Number(raw.Oil_Interval_Limit_KM || 1500);
+  var oilLimitKm = (isFinite(oilLimitRaw) && oilLimitRaw > 0) ? Math.round(oilLimitRaw) : 1500;
+  var actualKmVal = raw.Actual_Service_KM !== undefined && raw.Actual_Service_KM !== '' ? Number(raw.Actual_Service_KM) : '';
+  var nextBaseKm = (actualKmVal !== '' && Number(actualKmVal) > 0) ? Number(actualKmVal) : submittedKm;
+  var nextOilChangeKm = nextBaseKm + oilLimitKm;
+  var invoiceFileId = String(raw.Invoice_Drive_File_ID || raw.InvoiceDriveFileID || '');
+
+  return {
+    Request_ID: reqId,
+    RequestID: reqId,
+    Rider_ID: riderId,
+    RiderID: riderId,
+    Rider_Name: String(raw.Rider_Name || raw.RiderName || rider.FullName || riderId),
+    RiderName: String(raw.Rider_Name || raw.RiderName || rider.FullName || riderId),
+    Bike_ID: bikeId,
+    BikeID: bikeId,
+    Registration_Number: String(raw.Registration_Number || raw.RegistrationNumber || bike.RegistrationNumber || ''),
+    RegistrationNumber: String(raw.Registration_Number || raw.RegistrationNumber || bike.RegistrationNumber || ''),
+    Submitted_Current_KM: submittedKm,
+    SubmittedKM: submittedKm,
+    Last_Approved_Service_KM: lastApprovedKm,
+    PreviousServiceKM: lastApprovedKm,
+    KM_Difference: diffKm,
+    DrivenKM: diffKm,
+    Oil_Interval_Limit_KM: oilLimitKm,
+    Next_Oil_Change_KM: nextOilChangeKm,
+    NextServiceKM: nextOilChangeKm,
+    Request_Date: String(raw.Request_Date || ''),
+    Request_Time: String(raw.Request_Time || ''),
+    RequestDate: String(raw.Request_Date ? (raw.Request_Date + ' ' + (raw.Request_Time || '')) : (raw.RequestDate || '')),
+    Admin_Status: String(raw.Admin_Status || (wf === 'PENDING_ADMIN_APPROVAL' ? 'PENDING' : (wf === 'REJECTED' ? 'REJECTED' : 'APPROVED'))),
+    Admin_ID: String(raw.Admin_ID || raw.ApprovedBy || ''),
+    Admin_Approval_Date: String(raw.Admin_Approval_Date || raw.ApprovalDate || ''),
+    Rejection_Reason: String(raw.Rejection_Reason || ''),
+    Mechanic_ID: mechId,
+    Mechanic_Name: String(raw.Mechanic_Name || mech.FullName || ''),
+    Mechanic_Assigned_Date: String(raw.Mechanic_Assigned_Date || ''),
+    Service_Start_Time: String(raw.Service_Start_Time || ''),
+    Actual_Service_KM: raw.Actual_Service_KM !== undefined && raw.Actual_Service_KM !== '' ? Number(raw.Actual_Service_KM) : '',
+    Service_Completion_Date: String(raw.Service_Completion_Date || ''),
+    Oil_Type: String(raw.Oil_Type || ''),
+    Oil_Quantity: String(raw.Oil_Quantity || ''),
+    Service_Remarks: String(raw.Service_Remarks || ''),
+    Invoice_Drive_File_ID: invoiceFileId,
+    InvoiceDriveFileID: invoiceFileId,
+    Final_Admin_Status: String(raw.Final_Admin_Status || (wf === 'COMPLETED' ? 'APPROVED' : (wf === 'RETURNED_FOR_CORRECTION' ? 'REJECTED' : 'PENDING'))),
+    Final_Admin_ID: String(raw.Final_Admin_ID || ''),
+    Final_Approval_Date: String(raw.Final_Approval_Date || ''),
+    Final_Rejection_Reason: String(raw.Final_Rejection_Reason || ''),
+    Updated_At: String(raw.Updated_At || ''),
+    Workflow_Status: wf,
+    RequestStatus: wf,
+    InvoiceNumber: String(raw.Invoice_Number || raw.InvoiceNumber || ''),
+    Invoice_Number: String(raw.Invoice_Number || raw.InvoiceNumber || ''),
+    Invoice_ID: String(raw.Invoice_ID || ''),
+    Parts_Total_AED: Number(raw.Parts_Total_AED || 0),
+    Labour_Charge_AED: Number(raw.Labour_Charge_AED || 0),
+    Additional_Charges_AED: Number(raw.Additional_Charges_AED || 0),
+    Discount_AED: Number(raw.Discount_AED || 0),
+    Grand_Total_AED: Number(raw.Grand_Total_AED || 0),
+    PartUsage: getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (u) {
+      return String(u.Request_ID || '').trim() === reqId;
+    }),
+    InvoiceRecord: getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (inv) {
+      return String(inv.Request_ID || '').trim() === reqId;
+    })[0] || null,
+    OtherPartRequests: getAllRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS).filter(function (op) {
+      return String(op.Request_ID || '').trim() === reqId;
+    }),
+    RiderFullName: rider.FullName || raw.Rider_Name || riderId,
+    RiderMobile: rider.Mobile || '',
+    RiderProject: rider.Project || '',
+    RiderLocation: rider.WorkLocation || '',
+    RiderPhotoFileID: rider.ProfilePhotoFileID || '',
+    BikeBrand: bike.BikeBrand || '',
+    BikeModel: bike.BikeModel || '',
+    BikeOwner: bike.BikeOwner || '',
+    BikeLocation: bike.WorkLocation || '',
+    BikeRegistration: bike.RegistrationNumber || raw.Registration_Number || '',
+    MechanicName: mech.FullName || raw.Mechanic_Name || '',
+    MechanicMobile: mech.Mobile || '',
+    MechanicWorkshop: mech.Workshop || ''
+  };
+}
+
+function resolveLatestBaseline_(bikeId, registrationNumber, currentBikeKm) {
+  var targetPlate = normalizePlate_(registrationNumber);
+  var candidates = [];
+
+  var baselineRows = getAllRows_(FLEDX_SHEETS.OIL_BASELINE_KM);
+  for (var i = 0; i < baselineRows.length; i++) {
+    var entry = baselineRows[i];
+    var matches = (targetPlate && normalizePlate_(entry.RegistrationNumber) === targetPlate) || (bikeId && entry.BikeID === bikeId);
+    if (!matches) continue;
+    var dStr = String(entry.ServiceDate || entry.CreatedAt || todayDubai_()).slice(0, 10);
+    candidates.push({
+      km: Number(entry.OldKM || 0),
+      dateOnly: dStr,
+      timestamp: String(entry.CreatedAt || dStr + ' 00:00:00'),
+      source: 'BASELINE_SHEET',
+      notes: String(entry.Notes || '')
+    });
+  }
+
+  var oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
+  for (var j = 0; j < oilRows.length; j++) {
+    var row = oilRows[j];
+    var wf = mapLegacyOilStatus_(row.Workflow_Status || row.RequestStatus);
+    if (wf !== 'COMPLETED') continue; // Strictly ONLY final-verified COMPLETED records
+    var rowPlate = normalizePlate_(row.Registration_Number || row.RegistrationNumber);
+    var matchesOil = (targetPlate && rowPlate === targetPlate) || (bikeId && String(row.Bike_ID || row.BikeID) === bikeId);
+    if (!matchesOil) continue;
+    var verifiedKm = Number(row.Actual_Service_KM || row.Submitted_Current_KM || row.SubmittedKM || 0);
+    var tsStr = String(row.Final_Approval_Date || row.Service_Completion_Date || row.ApprovalDate || nowDubai_());
+    candidates.push({
+      km: verifiedKm,
+      dateOnly: tsStr.slice(0, 10),
+      timestamp: tsStr,
+      source: 'APPROVED_OIL',
+      notes: 'Verified service ' + (row.Request_ID || row.RequestID)
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { km: Number(currentBikeKm || 0), date: todayDubai_(), source: 'BIKE_DEFAULT', notes: 'Bike default odometer' };
+  }
+
+  candidates.sort(function (a, b) {
+    if (a.dateOnly !== b.dateOnly) return b.dateOnly.localeCompare(a.dateOnly);
+    if (a.timestamp !== b.timestamp) return b.timestamp.localeCompare(a.timestamp);
+    return b.km - a.km;
+  });
+
+  var latest = candidates[0];
+  return { km: latest.km, date: latest.dateOnly, source: latest.source, notes: latest.notes };
+}
+
+function computeOilThresholds_(bikeId, registrationNumber, currentBikeKm) {
+  var settings = getSettingsMap_();
+  var allowDuplicate = String(settings.ALLOW_DUPLICATE_OIL_REQUESTS || 'FALSE').toUpperCase() === 'TRUE';
+  var baseline = resolveLatestBaseline_(bikeId, registrationNumber, currentBikeKm);
+  var targetPlate = normalizePlate_(registrationNumber);
+
+  var oilRows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE).filter(function (r) {
+    var rBikeId = String(r.Bike_ID || r.BikeID || '');
+    var rPlate = normalizePlate_(r.Registration_Number || r.RegistrationNumber);
+    return rBikeId === bikeId || (targetPlate && rPlate === targetPlate);
+  });
+
+  var activeRow = null;
+  for (var i = oilRows.length - 1; i >= 0; i--) {
+    var wf = mapLegacyOilStatus_(oilRows[i].Workflow_Status || oilRows[i].RequestStatus);
+    if (ACTIVE_OIL_STATUSES_[wf]) {
+      activeRow = oilRows[i];
+      break;
+    }
+  }
+
+  var oilIntervalRaw = Number(settings.OIL_SERVICE_INTERVAL || 1500);
+  var oilIntervalKm = (isFinite(oilIntervalRaw) && oilIntervalRaw > 0) ? Math.round(oilIntervalRaw) : 1500;
+  return {
+    lastApprovedKm: baseline.km,
+    lastApprovedDate: baseline.date,
+    baselineSource: baseline.source,
+    baselineNotes: baseline.notes,
+    oilIntervalKm: oilIntervalKm,
+    allowDuplicateRequests: allowDuplicate,
+    hasActiveRequest: Boolean(activeRow),
+    hasPendingRequest: Boolean(activeRow),
+    activeRequest: activeRow ? enrichOilChangeRow_(activeRow) : null,
+    currency: settings.CURRENCY || 'AED'
+  };
+}
+
+function handleGetOilChangeStatus_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var bike = getActiveBikeForRider_(ctx.rider.RiderID);
+  if (!bike) {
+    return jsonOk_('No active bike assigned.', { hasBike: false, rider: sanitizeRider_(ctx.rider) });
+  }
+  var rules = computeOilThresholds_(bike.BikeID, bike.RegistrationNumber, bike.CurrentKM);
+  // Hide Old KM before the rider submits a request to Admin
+  var riderRules = {
+    oilIntervalKm: rules.oilIntervalKm,
+    allowDuplicateRequests: rules.allowDuplicateRequests,
+    hasActiveRequest: rules.hasActiveRequest,
+    hasPendingRequest: rules.hasPendingRequest,
+    activeRequest: rules.activeRequest,
+    currency: rules.currency
+  };
+  return jsonOk_('Oil change status loaded.', {
+    hasBike: true,
+    rider: sanitizeRider_(ctx.rider),
+    bike: bike,
+    rules: riderRules
+  });
+}
+
+function handleSubmitOilChangeRequest_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var rawKm = payload.Submitted_Current_KM !== undefined ? payload.Submitted_Current_KM : payload.SubmittedKM;
+  var submittedKm = Number(rawKm);
+  if (rawKm === '' || rawKm === undefined || rawKm === null || isNaN(submittedKm) || submittedKm < 0) {
+    return jsonErr_('Please enter a valid numeric current KM.');
+  }
+
+  return withLock_(function () {
+    var bike = getActiveBikeForRider_(ctx.rider.RiderID);
+    if (!bike) {
+      return jsonErr_('No active bike assigned to your account.');
+    }
+    if (payload.BikeID && String(payload.BikeID).trim().toUpperCase() !== String(bike.BikeID).toUpperCase()) {
+      return jsonErr_('FORBIDDEN: You can only request an oil change for your currently assigned bike.');
+    }
+    var rules = computeOilThresholds_(bike.BikeID, bike.RegistrationNumber, bike.CurrentKM);
+    if (rules.hasActiveRequest && !rules.allowDuplicateRequests) {
+      return jsonErr_('An active oil change request already exists for this bike.');
+    }
+    if (submittedKm < rules.lastApprovedKm) {
+      return jsonErr_('Current KM appears lower than the last verified service reading. Please check your odometer and try again.');
+    }
+
+    var delta = submittedKm - rules.lastApprovedKm;
+    var oilLimitKm = Number(rules.oilIntervalKm || 1500) || 1500;
+    var nextOilChangeKm = submittedKm + oilLimitKm;
+    var now = nowDubai_();
+    var reqDate = now.slice(0, 10);
+    var reqTime = now.slice(11, 19);
+    var reqId = generateId_('OIL');
+
+    appendRowObj_(FLEDX_SHEETS.OIL_CHANGE, {
+      Request_ID: reqId,
+      Rider_ID: ctx.rider.RiderID,
+      Bike_ID: bike.BikeID,
+      Submitted_Current_KM: submittedKm,
+      Last_Approved_Service_KM: rules.lastApprovedKm,
+      KM_Difference: delta,
+      Oil_Interval_Limit_KM: oilLimitKm,
+      Next_Oil_Change_KM: nextOilChangeKm,
+      NextServiceKM: nextOilChangeKm,
+      Request_Date: reqDate,
+      Request_Time: reqTime,
+      Admin_Status: 'PENDING',
+      Admin_ID: '',
+      Admin_Approval_Date: '',
+      Rejection_Reason: '',
+      Mechanic_ID: '',
+      Mechanic_Assigned_Date: '',
+      Service_Start_Time: '',
+      Actual_Service_KM: '',
+      Service_Completion_Date: '',
+      Oil_Type: '',
+      Oil_Quantity: '',
+      Service_Remarks: '',
+      Invoice_Drive_File_ID: '',
+      Final_Admin_Status: 'PENDING',
+      Final_Admin_ID: '',
+      Final_Approval_Date: '',
+      Final_Rejection_Reason: '',
+      Updated_At: now,
+      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
+      Rider_Name: ctx.rider.FullName,
+      Registration_Number: bike.RegistrationNumber,
+      Mechanic_Name: '',
+      Invoice_Number: ''
+    });
+
+    createNotification_('ADMIN', 'New Oil Change Request', ctx.rider.FullName + ' (' + ctx.rider.RiderID + ') requested oil change for ' + bike.RegistrationNumber + ' at ' + submittedKm + ' KM.', 'ADMIN_OIL_REQUEST');
+    logActivity_('RIDER', ctx.rider.RiderID, 'OIL_CHANGE_REQUEST', 'Submitted ' + reqId + ' at ' + submittedKm + ' KM (PENDING_ADMIN_APPROVAL).');
+    return jsonOk_('Oil change approval request sent to Admin.', {
+      Request_ID: reqId,
+      Workflow_Status: 'PENDING_ADMIN_APPROVAL'
+    });
+  });
+}
+
+function handleGetMyOilChangeRequests_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderUpper = String(ctx.rider.RiderID).toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
+    .filter(function (r) {
+      return String(r.Rider_ID || r.RiderID || '').toUpperCase() === riderUpper;
+    })
+    .map(enrichOilChangeRow_)
+    .reverse();
+  return jsonOk_('Oil change requests loaded.', rows);
+}
+
+function handleGetMechanicOilRequests_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.OIL_CHANGE)
+    .filter(function (r) {
+      var wf = mapLegacyOilStatus_(r.Workflow_Status || r.RequestStatus);
+      if (wf === 'PENDING_ADMIN_APPROVAL' || wf === 'REJECTED') return false;
+      return String(r.Mechanic_ID || '').trim().toUpperCase() === mechId;
+    })
+    .map(function (r) {
+      return sanitizeOilChangeForMechanic_(enrichOilChangeRow_(r));
+    })
+    .reverse();
+  return jsonOk_('Assigned oil change jobs loaded.', rows);
+}
+
+function handleMechanicAcceptOilJob_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  return withLock_(function () {
+    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
+    if (!oilRow) return jsonErr_('Oil change request not found.');
+    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
+    if (wf !== 'APPROVED_WAITING_MECHANIC') {
+      return jsonErr_('Job cannot be accepted in status ' + wf + '.');
+    }
+    var existingMech = String(oilRow.Mechanic_ID || '').trim().toUpperCase();
+    if (existingMech !== mechId) {
+      return jsonErr_('FORBIDDEN: Only the assigned mechanic can accept this oil change job.');
+    }
+    var now = nowDubai_();
+    var reqId = oilRow.Request_ID || oilRow.RequestID;
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
+      Mechanic_ID: mechId,
+      Mechanic_Name: ctx.mechanic.FullName || mechId,
+      Mechanic_Assigned_Date: String(oilRow.Mechanic_Assigned_Date || now),
+      Workflow_Status: 'MECHANIC_ACCEPTED',
+      Updated_At: now
+    });
+    upsertOilMechanicAssignment_({
+      requestId: reqId,
+      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
+      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
+      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
+      mechId: mechId,
+      mechName: ctx.mechanic.FullName || mechId,
+      assignedBy: oilRow.Admin_ID || 'ADMIN',
+      assignmentStatus: 'ACCEPTED'
+    });
+    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Mechanic Accepted Oil Service', 'Mechanic ' + ctx.mechanic.FullName + ' accepted your oil change request (' + reqId + ').', 'OIL_MECHANIC_ACCEPTED');
+    logActivity_(ctx.session.type, mechId, 'OIL_ACCEPT_JOB', 'Accepted oil job ' + reqId);
+    return jsonOk_('Oil change job accepted.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
+  });
+}
+
+function handleMechanicStartOilService_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  return withLock_(function () {
+    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
+    if (!oilRow) return jsonErr_('Oil change request not found.');
+    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
+      return jsonErr_('FORBIDDEN: Only the assigned mechanic can start this service.');
+    }
+    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
+    if (wf !== 'MECHANIC_ACCEPTED' && wf !== 'RETURNED_FOR_CORRECTION') {
+      return jsonErr_('Service cannot be started from status ' + wf + '.');
+    }
+    var now = nowDubai_();
+    var reqId = oilRow.Request_ID || oilRow.RequestID;
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
+      Service_Start_Time: String(oilRow.Service_Start_Time || now),
+      Workflow_Status: 'SERVICE_IN_PROGRESS',
+      Updated_At: now
+    });
+    upsertOilMechanicAssignment_({
+      requestId: reqId,
+      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
+      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
+      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
+      mechId: mechId,
+      mechName: ctx.mechanic.FullName || mechId,
+      assignedBy: oilRow.Admin_ID || 'ADMIN',
+      assignmentStatus: 'IN_PROGRESS'
+    });
+    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Oil Change Service Started', 'Mechanic ' + ctx.mechanic.FullName + ' started oil service.', 'OIL_SERVICE_STARTED');
+    logActivity_(ctx.session.type, mechId, 'OIL_START_SERVICE', 'Started oil service ' + reqId);
+    return jsonOk_('Oil service started.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
+  });
+}
+
+function handleMechanicCompleteOilService_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  return withLock_(function () {
+    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
+    if (!oilRow) return jsonErr_('Oil change request not found.');
+    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
+      return jsonErr_('FORBIDDEN: Only the assigned mechanic can complete this service.');
+    }
+    var wf = mapLegacyOilStatus_(oilRow.Workflow_Status || oilRow.RequestStatus);
+    if (wf !== 'SERVICE_IN_PROGRESS' && wf !== 'RETURNED_FOR_CORRECTION') {
+      return jsonErr_('Service must be started before completion (current: ' + wf + ').');
+    }
+
+    var rawActual = payload.Actual_Service_KM !== undefined ? payload.Actual_Service_KM : payload.ActualServiceKM;
+    var actualKm = Number(rawActual);
+    var lastApprovedKm = Number(oilRow.Last_Approved_Service_KM || oilRow.PreviousServiceKM || 0);
+    if (rawActual === '' || rawActual === undefined || isNaN(actualKm) || actualKm <= 0) {
+      return jsonErr_('Actual Service KM is required.');
+    }
+    if (actualKm < lastApprovedKm) {
+      return jsonErr_('Actual Service KM (' + actualKm + ') cannot be lower than Last Approved Service KM (' + lastApprovedKm + ').');
+    }
+
+    var completionDate = String(payload.Service_Completion_Date || payload.ServiceCompletionDate || todayDubai_()).slice(0, 10);
+    var oilType = String(payload.Oil_Type || payload.OilType || '').trim();
+    var oilQty = String(payload.Oil_Quantity || payload.OilQuantity || '').trim();
+    var remarks = String(payload.Service_Remarks || payload.ServiceRemarks || '').trim();
+    if (!oilType) return jsonErr_('Oil type/grade is required.');
+    if (!remarks) return jsonErr_('Service remarks are required.');
+
+    var rawPartsUsed = Array.isArray(payload.PartsUsed)
+      ? payload.PartsUsed
+      : (Array.isArray(payload.Parts_Used) ? payload.Parts_Used : []);
+    var labourCharge = Math.max(0, roundAed_(payload.Labour_Charge_AED !== undefined ? payload.Labour_Charge_AED : payload.LabourChargeAED));
+    var additionalCharges = Math.max(0, roundAed_(payload.Additional_Charges_AED !== undefined ? payload.Additional_Charges_AED : payload.AdditionalChargesAED));
+    var discountAmount = Math.max(0, roundAed_(payload.Discount_AED !== undefined ? payload.Discount_AED : payload.DiscountAED));
+
+    var reqId = String(oilRow.Request_ID || oilRow.RequestID);
+    var allParts = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS);
+    var existingUsage = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (u) {
+      return String(u.Request_ID || '').trim() === reqId;
+    });
+
+    var newUsageRows = [];
+    var partsTotalAed = 0;
+    for (var pi = 0; pi < rawPartsUsed.length; pi++) {
+      var item = rawPartsUsed[pi] || {};
+      var pId = String(item.Part_ID || item.PartID || '').trim();
+      var qty = Number(item.Quantity !== undefined ? item.Quantity : 0);
+      if (!pId || isNaN(qty) || qty <= 0) continue;
+
+      var catPart = null;
+      for (var ci = 0; ci < allParts.length; ci++) {
+        if (String(allParts[ci].Part_ID).trim() === pId) {
+          catPart = allParts[ci];
+          break;
+        }
+      }
+      if (!catPart) return jsonErr_('Invalid part selected (' + pId + '). Only Admin-approved official parts may be billed.');
+      var wasSnapshotted = existingUsage.some(function (u) { return String(u.Part_ID) === pId; });
+      if (String(catPart.Active_Status || '').toUpperCase() !== 'ACTIVE' && !wasSnapshotted) {
+        return jsonErr_('Part "' + catPart.Part_Name + '" (' + pId + ') is inactive in the official catalogue.');
+      }
+      var unitPrice = roundAed_(catPart.Unit_Price_AED);
+      var lineTotal = roundAed_(qty * unitPrice);
+      partsTotalAed = roundAed_(partsTotalAed + lineTotal);
+
+      newUsageRows.push({
+        Usage_ID: generateId_('USG'),
+        Request_ID: reqId,
+        Invoice_ID: '',
+        Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
+        Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
+        Mechanic_ID: mechId,
+        Part_ID: String(catPart.Part_ID),
+        Part_Name_Snapshot: String(catPart.Part_Name),
+        Category_Snapshot: String(catPart.Category || 'General'),
+        Quantity: qty,
+        Unit_Price_Snapshot_AED: unitPrice,
+        Line_Total_AED: lineTotal,
+        Is_Approved_Item: 'PENDING',
+        Created_At: nowDubai_()
+      });
+    }
+
+    var grandTotalAed = roundAed_(Math.max(0, partsTotalAed + labourCharge + additionalCharges - discountAmount));
+
+    var invoiceFileId = String(oilRow.Invoice_Drive_File_ID || oilRow.InvoiceDriveFileID || '');
+    if (payload.InvoiceBase64 && payload.InvoiceMimeType) {
+      var cleanB64 = String(payload.InvoiceBase64);
+      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
+      invoiceFileId = savePrivateDriveFile_(
+        PROP_KEYS.OIL_CHANGE_INVOICES_FOLDER_ID || PROP_KEYS.INVOICES_FOLDER_ID,
+        String(oilRow.Bike_ID || oilRow.BikeID || 'BIKE'),
+        reqId + '_INVOICE_' + (payload.InvoiceFileName || 'receipt.jpg'),
+        String(payload.InvoiceMimeType),
+        cleanB64
+      );
+    }
+    if (!invoiceFileId) {
+      return jsonErr_('Invoice or receipt upload is required.');
+    }
+
+    var now = nowDubai_();
+    var invoiceNo = String(oilRow.Invoice_Number || oilRow.InvoiceNumber || ('INV-' + Utilities.formatDate(new Date(), 'Asia/Dubai', 'yyyyMMdd') + '-' + Math.floor(1000 + Math.random() * 9000)));
+    var existingInv = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, 'Request_ID', reqId);
+    var invoiceId = String((existingInv && existingInv.Invoice_ID) || oilRow.Invoice_ID || generateId_('INV'));
+
+    var snapshotArr = newUsageRows.map(function (u) {
+      u.Invoice_ID = invoiceId;
+      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE, u);
+      return {
+        Part_ID: u.Part_ID,
+        Part_Name_Snapshot: u.Part_Name_Snapshot,
+        Category_Snapshot: u.Category_Snapshot,
+        Quantity: u.Quantity,
+        Unit_Price_Snapshot_AED: u.Unit_Price_Snapshot_AED,
+        Line_Total_AED: u.Line_Total_AED
+      };
+    });
+
+    var oilLimitCompleteRaw = Number(oilRow.Oil_Interval_Limit_KM || getSettingsMap_().OIL_SERVICE_INTERVAL || 1500);
+    var oilLimitCompleteKm = (isFinite(oilLimitCompleteRaw) && oilLimitCompleteRaw > 0) ? Math.round(oilLimitCompleteRaw) : 1500;
+    var nextOilCompleteKm = actualKm + oilLimitCompleteKm;
+
+    if (existingInv) {
+      updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, existingInv._rowIndex, {
+        Invoice_Number: invoiceNo,
+        Mechanic_ID: mechId,
+        Mechanic_Name: ctx.mechanic.FullName || mechId,
+        Service_Date: completionDate,
+        Actual_Service_KM: actualKm,
+        Oil_Interval_Limit_KM: oilLimitCompleteKm,
+        Next_Oil_Change_KM: nextOilCompleteKm,
+        Parts_Total_AED: partsTotalAed,
+        Labour_Charge_AED: labourCharge,
+        Additional_Charges_AED: additionalCharges,
+        Discount_AED: discountAmount,
+        Grand_Total_AED: grandTotalAed,
+        Parts_Snapshot_JSON: JSON.stringify(snapshotArr),
+        Invoice_Status: 'PENDING_ADMIN_VERIFICATION',
+        Drive_File_ID: invoiceFileId,
+        Remarks: remarks,
+        Updated_At: now
+      });
+    } else {
+      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_INVOICES, {
+        Invoice_ID: invoiceId,
+        Invoice_Number: invoiceNo,
+        Request_ID: reqId,
+        Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
+        Rider_Name: String(oilRow.Rider_Name || oilRow.RiderID),
+        Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
+        Registration_Number: String(oilRow.Registration_Number || oilRow.RegistrationNumber || ''),
+        Mechanic_ID: mechId,
+        Mechanic_Name: ctx.mechanic.FullName || mechId,
+        Service_Date: completionDate,
+        Actual_Service_KM: actualKm,
+        Oil_Interval_Limit_KM: oilLimitCompleteKm,
+        Next_Oil_Change_KM: nextOilCompleteKm,
+        Parts_Total_AED: partsTotalAed,
+        Labour_Charge_AED: labourCharge,
+        Additional_Charges_AED: additionalCharges,
+        Discount_AED: discountAmount,
+        Grand_Total_AED: grandTotalAed,
+        Parts_Snapshot_JSON: JSON.stringify(snapshotArr),
+        Invoice_Status: 'PENDING_ADMIN_VERIFICATION',
+        Drive_File_ID: invoiceFileId,
+        Verified_By: '',
+        Verified_At: '',
+        Remarks: remarks,
+        Created_At: now,
+        Updated_At: now
+      });
+    }
+
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, {
+      Actual_Service_KM: actualKm,
+      Oil_Interval_Limit_KM: oilLimitCompleteKm,
+      Next_Oil_Change_KM: nextOilCompleteKm,
+      NextServiceKM: nextOilCompleteKm,
+      Service_Completion_Date: completionDate,
+      Oil_Type: oilType,
+      Oil_Quantity: oilQty,
+      Service_Remarks: remarks,
+      Invoice_Drive_File_ID: invoiceFileId,
+      Invoice_ID: invoiceId,
+      Invoice_Number: invoiceNo,
+      Parts_Total_AED: partsTotalAed,
+      Labour_Charge_AED: labourCharge,
+      Additional_Charges_AED: additionalCharges,
+      Discount_AED: discountAmount,
+      Grand_Total_AED: grandTotalAed,
+      Final_Admin_Status: 'PENDING',
+      Final_Rejection_Reason: '',
+      Workflow_Status: 'COMPLETED_PENDING_ADMIN_VERIFICATION',
+      Updated_At: now
+    });
+    upsertOilMechanicAssignment_({
+      requestId: reqId,
+      bikeId: oilRow.Bike_ID || oilRow.BikeID || '',
+      registrationNumber: oilRow.Registration_Number || oilRow.RegistrationNumber || '',
+      riderId: oilRow.Rider_ID || oilRow.RiderID || '',
+      mechId: mechId,
+      mechName: ctx.mechanic.FullName || mechId,
+      assignedBy: oilRow.Admin_ID || 'ADMIN',
+      assignmentStatus: 'PENDING_VERIFICATION'
+    });
+
+    createNotification_(String(oilRow.Rider_ID || oilRow.RiderID), 'Oil Service Completed — Pending Admin Verification', 'Mechanic ' + ctx.mechanic.FullName + ' completed service at ' + actualKm + ' KM (Total: ' + grandTotalAed + ' AED). Waiting for final Admin verification.', 'OIL_PENDING_FINAL_VERIFICATION');
+    logActivity_(ctx.session.type, mechId, 'OIL_COMPLETE_SERVICE', 'Completed service ' + reqId + ' at ' + actualKm + ' KM · Grand Total ' + grandTotalAed + ' AED.');
+    return jsonOk_('Service completion and itemized invoice (' + grandTotalAed + ' AED) sent for Final Admin Verification.', sanitizeOilChangeForMechanic_(enrichOilChangeRow_(findOilRowById_(reqId))));
+  });
+}
+
+function handleAttachOilChangeFiles_(payload) {
+  return withLock_(function () {
+    var token = String((payload && payload.token) || '').trim();
+    var sess = getSession_(token);
+    if (!sess) {
+      return jsonErr_('UNAUTHORIZED: Session invalid or expired.');
+    }
+    var reqId = String(payload.Request_ID || payload.RequestID || '').trim();
+    if (!reqId) return jsonErr_('Request_ID is required.');
+    var oilRow = findOilRowById_(reqId);
+    if (!oilRow) return jsonErr_('Oil change request not found.');
+
+    var uploadedBy = String(sess.subjectId || 'SYSTEM');
+    if (sess.type === 'ADMIN') {
+      var aCtx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+      uploadedBy = String(aCtx.admin.AdminEmail || sess.subjectId);
+    } else if (sess.type === 'RIDER') {
+      var rCtx = requireRiderSession_(payload);
+      if (String(oilRow.Rider_ID || oilRow.RiderID || '').trim().toUpperCase() !== String(rCtx.rider.RiderID || '').trim().toUpperCase()) {
+        return jsonErr_('FORBIDDEN: You can only attach files to your own oil change request.');
+      }
+      uploadedBy = String(rCtx.rider.RiderID);
+    } else if (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC') {
+      var mCtx = requireOilJobMechanicSession_(payload);
+      if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== String(mCtx.mechanic.MechanicID || '').trim().toUpperCase()) {
+        return jsonErr_('FORBIDDEN: Only the assigned mechanic can attach files to this oil change job.');
+      }
+      uploadedBy = String(mCtx.mechanic.MechanicID);
+    } else {
+      return jsonErr_('FORBIDDEN: Unauthorized role for oil change attachment upload.');
+    }
+
+    var rawFiles = Array.isArray(payload.Files) ? payload.Files : (Array.isArray(payload.AttachedFiles) ? payload.AttachedFiles : []);
+    if (!rawFiles.length) return jsonErr_('Please attach at least one photo, PDF, or receipt.');
+
+    var existingIds = String(oilRow.Attached_Drive_File_IDs || oilRow.AttachedFileIDs || '')
+      .split(',').map(function (s) { return s.trim(); }).filter(function (s) { return !!s; });
+    var uploadedFiles = [];
+    var now = nowDubai_();
+
+    for (var i = 0; i < rawFiles.length; i++) {
+      var item = rawFiles[i] || {};
+      var b64 = String(item.base64 || item.Base64Data || '');
+      if (!b64) continue;
+      if (b64.indexOf(',') !== -1) b64 = b64.split(',')[1];
+      var fileName = String(item.fileName || item.FileName || ('attachment_' + (i + 1) + '.jpg'));
+      var mimeType = String(item.mimeType || item.MimeType || 'image/jpeg');
+      var fileId = savePrivateDriveFile_(
+        PROP_KEYS.OIL_CHANGE_INVOICES_FOLDER_ID || PROP_KEYS.INVOICES_FOLDER_ID,
+        String(oilRow.Bike_ID || oilRow.BikeID || 'BIKE'),
+        reqId + '_' + fileName,
+        mimeType,
+        b64
+      );
+      if (existingIds.indexOf(fileId) === -1) existingIds.push(fileId);
+      uploadedFiles.push({
+        fileId: fileId,
+        fileName: fileName,
+        mimeType: mimeType,
+        uploadedBy: uploadedBy,
+        uploadedAt: now
+      });
+    }
+    if (!uploadedFiles.length) return jsonErr_('No valid file payloads provided.');
+
+    var updates = {
+      Attached_Drive_File_IDs: existingIds.join(','),
+      Updated_At: now
+    };
+    if (!String(oilRow.Invoice_Drive_File_ID || oilRow.InvoiceDriveFileID || '').trim() && uploadedFiles[0]) {
+      updates.Invoice_Drive_File_ID = uploadedFiles[0].fileId;
+    }
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, updates);
+    logActivity_(sess.type, uploadedBy, 'ATTACH_OIL_FILES', 'Attached ' + uploadedFiles.length + ' file(s) to ' + reqId + '.');
+    bumpSyncVersionSafe_('oil', 'attachOilChangeFiles');
+
+    var fresh = findOilRowById_(reqId);
+    var rec = (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC')
+      ? sanitizeOilChangeForMechanic_(enrichOilChangeRow_(fresh))
+      : enrichOilChangeRow_(fresh);
+    return jsonOk_('Attached ' + uploadedFiles.length + ' file(s) and saved to private Google Drive.', {
+      Request_ID: reqId,
+      uploadedFiles: uploadedFiles,
+      driveSyncWarnings: [],
+      record: rec
+    });
+  });
+}
+
+
+
+// === Parts.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Parts Catalogue, Rider Part/Repair Requests,
+ * Mechanic Unlisted Part Requests, Itemized Invoices & Reports (Apps Script)
+ */
+
+function roundAed_(val) {
+  var n = Number(val || 0);
+  if (isNaN(n)) return 0;
+  return Math.round(n * 100) / 100;
+}
+
+function anySession_(payload) {
+  var tok = payload && payload.token;
+  return getSession_(tok);
+}
+
+function normalizeBikeBrandKey_(raw) {
+  var s = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!s || s === 'all' || s === 'all bikes' || s === 'all_bikes' || s === 'universal') return 'ALL_BIKES';
+  if (s === 'sanya' || s === 'saniya') return 'saniya';
+  if (
+    s === 'honda 150' ||
+    s === 'honda150' ||
+    s === 'honda 150 unicorn' ||
+    s === 'honda unicorn 150' ||
+    s === 'honda unicorn' ||
+    s === 'unicorn 150'
+  ) {
+    return 'honda 150';
+  }
+  return s;
+}
+
+function formatCanonicalBikeBrand_(raw) {
+  var s = String(raw || '').trim();
+  var key = normalizeBikeBrandKey_(s);
+  if (key === 'ALL_BIKES') return 'All Bikes';
+  if (key === 'saniya') return 'Saniya';
+  if (key === 'honda 150') return 'Honda 150';
+  return s;
+}
+
+function doesPartMatchBikeBrand_(part, targetBrand, allowUniversal) {
+  var targetKey = normalizeBikeBrandKey_(targetBrand);
+  if (!targetBrand || targetKey === 'ALL_BIKES') return false;
+  var partKey = normalizeBikeBrandKey_(part.Bike_Brand || part.BikeBrand || part.Compatibility || '');
+  if (partKey === 'ALL_BIKES') return allowUniversal !== false;
+  return partKey === targetKey;
+}
+
+function stripPartPricesForRider_(row) {
+  var out = {};
+  var blocked = {
+    Unit_Price_AED: true,
+    UnitPriceAED: true,
+    Approved_Official_Price_AED: true,
+    Approved_Price_AED: true,
+    Proposed_Price_AED: true
+  };
+  for (var k in row) {
+    if (Object.prototype.hasOwnProperty.call(row, k) && !blocked[k]) {
+      out[k] = row[k];
+    }
+  }
+  return out;
+}
+
+function handleGetPartsCatalogue_(payload) {
+  var sess = anySession_(payload);
+  if (!sess) return jsonErr_('UNAUTHORIZED: Please log in to view parts catalogue.');
+  var parts = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS);
+  if (sess.type === 'ADMIN') {
+    var history = getAllRows_(FLEDX_SHEETS.PARTS_PRICE_HISTORY);
+    return jsonOk_('Official parts catalogue loaded.', {
+      parts: parts.reverse(),
+      priceHistory: history.reverse()
+    });
+  }
+  var active = parts.filter(function (p) {
+    return String(p.Active_Status || '').toUpperCase() === 'ACTIVE';
+  });
+  var assignedBikeBrand = '';
+  if (sess.type === 'RIDER') {
+    var riderBike = getActiveBikeForRider_(String(sess.subjectId));
+    assignedBikeBrand = riderBike ? String(riderBike.BikeBrand || '').trim() : '';
+    active = assignedBikeBrand
+      ? active
+          .filter(function (p) { return doesPartMatchBikeBrand_(p, assignedBikeBrand, false); })
+          .map(stripPartPricesForRider_)
+      : [];
+  } else if (payload && payload.Bike_Brand) {
+    var reqBrand = String(payload.Bike_Brand || '').trim();
+    if (reqBrand && normalizeBikeBrandKey_(reqBrand) !== 'ALL_BIKES') {
+      active = active.filter(function (p) { return doesPartMatchBikeBrand_(p, reqBrand, true); });
+    }
+  }
+  return jsonOk_('Approved parts catalogue loaded.', {
+    parts: active,
+    priceHistory: [],
+    assignedBikeBrand: assignedBikeBrand
+  });
+}
+
+function handleGetPartsPriceHistory_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var partId = String(payload.Part_ID || payload.PartID || '').trim();
+  var rows = getAllRows_(FLEDX_SHEETS.PARTS_PRICE_HISTORY).filter(function (h) {
+    return !partId || String(h.Part_ID) === partId;
+  });
+  return jsonOk_('Parts price history loaded.', rows.reverse());
+}
+
+function handleAdminSavePart_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var partId = String(payload.Part_ID || payload.PartID || '').trim();
+    var partName = String(payload.Part_Name || payload.PartName || '').trim();
+    var partCode = String(payload.Part_Code || payload.PartCode || '').trim().toUpperCase();
+    var category = String(payload.Category || 'General').trim();
+    var bikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || payload.Compatibility || 'All Bikes');
+    var description = String(payload.Description || '').trim();
+    var rawPrice = payload.Unit_Price_AED !== undefined ? payload.Unit_Price_AED : payload.UnitPriceAED;
+    var unitPrice = roundAed_(rawPrice);
+    var activeStatus = String(payload.Active_Status || 'ACTIVE').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    var reason = String(payload.Reason || payload.PriceChangeReason || '').trim();
+
+    if (!partName) return jsonErr_('Part Name is required.');
+    if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || unitPrice < 0) {
+      return jsonErr_('Valid official price in AED (>= 0) is required.');
+    }
+
+    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var ts = nowDubai_();
+
+    if (partId) {
+      var existing = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId);
+      if (!existing) return jsonErr_('Part ' + partId + ' not found.');
+      var prevPrice = roundAed_(existing.Unit_Price_AED);
+      updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, existing._rowIndex, {
+        Part_Name: partName,
+        Part_Code: partCode,
+        Category: category,
+        Bike_Brand: bikeBrand,
+        Description: description,
+        Unit_Price_AED: unitPrice,
+        Active_Status: activeStatus,
+        Updated_By: adminId,
+        Updated_At: ts
+      });
+      if (prevPrice !== unitPrice) {
+        appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
+          History_ID: generateId_('PPH'),
+          Part_ID: partId,
+          Part_Name: partName,
+          Previous_Price_AED: prevPrice,
+          New_Price_AED: unitPrice,
+          Reason: reason || 'Admin official price update',
+          Changed_By: adminId,
+          Changed_At: ts
+        });
+      }
+      logActivity_('ADMIN', ctx.admin.AdminID, 'UPDATE_PART', 'Updated part ' + partId + ' (' + partName + ' · ' + bikeBrand + ' · ' + unitPrice + ' AED)');
+      return jsonOk_('Part ' + partName + ' updated (' + unitPrice + ' AED). Historical invoices remain unchanged.', findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId));
+    }
+
+    var newId = generateId_('PRT');
+    var rec = {
+      Part_ID: newId,
+      Part_Name: partName,
+      Part_Code: partCode,
+      Category: category,
+      Bike_Brand: bikeBrand,
+      Description: description,
+      Unit_Price_AED: unitPrice,
+      Active_Status: activeStatus,
+      Created_By: adminId,
+      Created_At: ts,
+      Updated_By: adminId,
+      Updated_At: ts
+    };
+    appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, rec);
+    appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
+      History_ID: generateId_('PPH'),
+      Part_ID: newId,
+      Part_Name: partName,
+      Previous_Price_AED: 0,
+      New_Price_AED: unitPrice,
+      Reason: reason || 'Initial official catalogue price',
+      Changed_By: adminId,
+      Changed_At: ts
+    });
+    logActivity_('ADMIN', ctx.admin.AdminID, 'CREATE_PART', 'Added official part ' + newId + ' (' + partName + ' · ' + bikeBrand + ' · ' + unitPrice + ' AED)');
+    return jsonOk_('Official part "' + partName + '" added at ' + unitPrice + ' AED.', rec);
+  });
+}
+
+function handleAdminTogglePartStatus_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var partId = String(payload.Part_ID || payload.PartID || '').trim();
+    var part = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId);
+    if (!part) return jsonErr_('Part not found.');
+    var nextStatus = payload.Active_Status !== undefined
+      ? (String(payload.Active_Status).toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE')
+      : (String(part.Active_Status).toUpperCase() === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE');
+    updateRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, part._rowIndex, {
+      Active_Status: nextStatus,
+      Updated_By: String(ctx.admin.AdminEmail || ctx.admin.AdminID),
+      Updated_At: nowDubai_()
+    });
+    logActivity_('ADMIN', ctx.admin.AdminID, 'TOGGLE_PART_STATUS', 'Part ' + partId + ' -> ' + nextStatus);
+    return jsonOk_('Part "' + part.Part_Name + '" is now ' + nextStatus + '.', findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', partId));
+  });
+}
+
+function handleRiderSubmitPartRequest_(payload) {
+  var ctx = requireRiderSession_(payload);
+  return withLock_(function () {
+    var riderId = String(ctx.rider.RiderID);
+    var bike = getActiveBikeForRider_(riderId);
+    if (!bike) return jsonErr_('No active bike assigned to your account. Only riders with an assigned bike can submit part requests.');
+
+    var requestType = String(payload.Request_Type || 'CATALOGUE_PART').trim().toUpperCase() === 'NEW_PART_PROPOSAL'
+      ? 'NEW_PART_PROPOSAL'
+      : 'CATALOGUE_PART';
+    var problemDescription = String(payload.Problem_Description || payload.Description || '').trim();
+    if (!problemDescription) return jsonErr_('Problem description is required.');
+
+    var bikeBrand = formatCanonicalBikeBrand_(bike.BikeBrand || '');
+    var requestedItems = [];
+
+    if (requestType === 'CATALOGUE_PART') {
+      var rawMulti = payload.Selected_Parts && payload.Selected_Parts.length ? payload.Selected_Parts : [];
+      var idList = [];
+      var i;
+      if (rawMulti.length > 0) {
+        for (i = 0; i < rawMulti.length; i++) {
+          var item = rawMulti[i] || {};
+          var pId = String(item.Part_ID || item.PartID || '').trim();
+          if (pId) idList.push({ partId: pId, qty: Math.max(1, Math.min(50, Math.round(Number(item.Quantity || 1)))) });
+        }
+      } else {
+        var singleId = String(payload.Catalogue_Part_ID || payload.Part_ID || '').trim();
+        if (singleId) idList.push({ partId: singleId, qty: Math.max(1, Math.min(50, Math.round(Number(payload.Quantity || 1)))) });
+      }
+      if (idList.length === 0) return jsonErr_('Please select or add at least one part from your bike parts list.');
+
+      for (i = 0; i < idList.length; i++) {
+        var catPart = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', idList[i].partId);
+        if (!catPart || String(catPart.Active_Status || '').toUpperCase() !== 'ACTIVE') {
+          return jsonErr_('Please select active parts from your bike catalogue.');
+        }
+        if (bike.BikeBrand && !doesPartMatchBikeBrand_(catPart, bike.BikeBrand, false)) {
+          return jsonErr_('Selected part "' + catPart.Part_Name + '" is not compatible with your assigned bike (' + bike.BikeBrand + ').');
+        }
+        requestedItems.push({
+          cataloguePartId: idList[i].partId,
+          proposedPartName: String(catPart.Part_Name),
+          proposedCategory: String(catPart.Category || 'General'),
+          quantity: idList[i].qty
+        });
+      }
+    } else {
+      var proposedPartName = String(payload.Proposed_Part_Name || '').trim();
+      var proposedCategory = String(payload.Proposed_Category || payload.Category || 'General').trim();
+      if (!proposedPartName) return jsonErr_('Proposed part name is required for a new part request.');
+      requestedItems.push({
+        cataloguePartId: '',
+        proposedPartName: proposedPartName,
+        proposedCategory: proposedCategory,
+        quantity: Math.max(1, Math.min(50, Math.round(Number(payload.Quantity || 1))))
+      });
+    }
+
+    var photoFileId = '';
+    if (payload.PhotoBase64 && payload.PhotoMimeType) {
+      var cleanB64 = String(payload.PhotoBase64);
+      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
+      photoFileId = savePrivateDriveFile_(
+        PROP_KEYS.PARTS_REQUEST_PHOTOS_FOLDER_ID,
+        riderId,
+        riderId + '_PART_' + (payload.PhotoFileName || 'part_request.jpg'),
+        String(payload.PhotoMimeType),
+        cleanB64
+      );
+    }
+
+    var ts = nowDubai_();
+    var createdRecords = [];
+    var names = [];
+    for (var idx = 0; idx < requestedItems.length; idx++) {
+      var reqItem = requestedItems[idx];
+      var partReqId = generateId_('PREQ');
+      var descWithQty = reqItem.quantity > 1 ? '[Qty: ' + reqItem.quantity + '] ' + problemDescription : problemDescription;
+      var rec = {
+        Part_Req_ID: partReqId,
+        Rider_ID: riderId,
+        Rider_Name: String(ctx.rider.FullName || riderId),
+        Bike_ID: String(bike.BikeID),
+        Bike_Brand: bikeBrand,
+        Registration_Number: String(bike.RegistrationNumber),
+        Request_Type: requestType,
+        Catalogue_Part_ID: reqItem.cataloguePartId,
+        Proposed_Part_Name: reqItem.proposedPartName,
+        Proposed_Category: reqItem.proposedCategory,
+        Quantity: reqItem.quantity,
+        Problem_Description: descWithQty,
+        Photo_File_ID: photoFileId,
+        Workflow_Status: 'PENDING_ADMIN_APPROVAL',
+        Admin_ID: '',
+        Admin_Decision_Date: '',
+        Approved_Part_ID: '',
+        Approved_Official_Price_AED: '',
+        Rejection_Reason: '',
+        Created_At: ts,
+        Updated_At: ts
+      };
+      appendRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, rec);
+
+      appendRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, {
+        Repair_Req_ID: generateId_('RPR'),
+        Rider_ID: riderId,
+        Rider_Name: String(ctx.rider.FullName || riderId),
+        Bike_ID: String(bike.BikeID),
+        Bike_Brand: bikeBrand,
+        Registration_Number: String(bike.RegistrationNumber),
+        Category: reqItem.proposedCategory,
+        Issue_Summary: requestType === 'NEW_PART_PROPOSAL'
+          ? 'New Part Proposal: ' + reqItem.proposedPartName
+          : 'Part Change (' + reqItem.quantity + 'x): ' + reqItem.proposedPartName,
+        Description: descWithQty,
+        Photo_File_ID: photoFileId,
+        Part_Req_ID: partReqId,
+        Workflow_Status: 'PENDING_ADMIN_APPROVAL',
+        Admin_ID: '',
+        Admin_Notes: '',
+        Assigned_Mechanic_ID: '',
+        Created_At: ts,
+        Updated_At: ts
+      });
+      createdRecords.push(stripPartPricesForRider_(rec));
+      names.push(reqItem.quantity > 1 ? reqItem.proposedPartName + ' x' + reqItem.quantity : reqItem.proposedPartName);
+    }
+
+    createNotification_('ADMIN', requestType === 'NEW_PART_PROPOSAL' ? 'New Part Proposal Pending Approval' : 'New Rider Part Request (' + requestedItems.length + ')', ctx.rider.FullName + ' (' + riderId + ') · ' + bike.RegistrationNumber + ' (' + bikeBrand + ') requested: ' + names.join(', ') + '.', 'PART_REQUEST_SUBMITTED');
+    logActivity_('RIDER', riderId, 'SUBMIT_PART_REQUEST', requestType + ': ' + names.join(', '));
+    return jsonOk_(
+      requestType === 'NEW_PART_PROPOSAL'
+        ? 'New part added and sent for Admin approval.'
+        : requestedItems.length + ' part request(s) submitted for Admin approval.',
+      createdRecords.length === 1 ? createdRecords[0] : createdRecords
+    );
+  });
+}
+
+function handleRiderSubmitRepairRequest_(payload) {
+  var ctx = requireRiderSession_(payload);
+  return withLock_(function () {
+    var riderId = String(ctx.rider.RiderID);
+    var bike = getActiveBikeForRider_(riderId);
+    if (!bike) return jsonErr_('No active bike assigned to your account.');
+    var category = String(payload.Category || 'General Repair').trim();
+    var summary = String(payload.Issue_Summary || payload.IssueSummary || '').trim();
+    var description = String(payload.Description || '').trim();
+    if (!summary || !description) return jsonErr_('Issue summary and description are required.');
+
+    var photoFileId = '';
+    if (payload.PhotoBase64 && payload.PhotoMimeType) {
+      var cleanB64 = String(payload.PhotoBase64);
+      if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
+      photoFileId = savePrivateDriveFile_(
+        PROP_KEYS.REPAIR_REQUEST_PHOTOS_FOLDER_ID,
+        riderId,
+        riderId + '_REPAIR_' + (payload.PhotoFileName || 'repair.jpg'),
+        String(payload.PhotoMimeType),
+        cleanB64
+      );
+    }
+
+    var ts = nowDubai_();
+    var repairReqId = generateId_('RPR');
+    var rec = {
+      Repair_Req_ID: repairReqId,
+      Rider_ID: riderId,
+      Rider_Name: String(ctx.rider.FullName || riderId),
+      Bike_ID: String(bike.BikeID),
+      Registration_Number: String(bike.RegistrationNumber),
+      Category: category,
+      Issue_Summary: summary,
+      Description: description,
+      Photo_File_ID: photoFileId,
+      Part_Req_ID: '',
+      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
+      Admin_ID: '',
+      Admin_Notes: '',
+      Assigned_Mechanic_ID: '',
+      Created_At: ts,
+      Updated_At: ts
+    };
+    appendRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, rec);
+    createNotification_('ADMIN', 'New Repair Request', ctx.rider.FullName + ' (' + riderId + ') · ' + bike.RegistrationNumber + ': ' + summary, 'REPAIR_REQUEST_SUBMITTED');
+    logActivity_('RIDER', riderId, 'SUBMIT_REPAIR_REQUEST', repairReqId + ': ' + summary);
+    return jsonOk_('Repair request submitted to Admin.', rec);
+  });
+}
+
+function handleGetMyPartsAndRepairRequests_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderUpper = String(ctx.rider.RiderID).toUpperCase();
+  var bike = getActiveBikeForRider_(String(ctx.rider.RiderID));
+  var bikeBrand = bike ? String(bike.BikeBrand || '').trim() : '';
+  var partRequests = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).filter(function (r) {
+    return String(r.Rider_ID || '').toUpperCase() === riderUpper;
+  }).reverse().map(stripPartPricesForRider_);
+  var repairRequests = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).filter(function (r) {
+    return String(r.Rider_ID || '').toUpperCase() === riderUpper;
+  }).reverse();
+  var activeParts = bikeBrand
+    ? getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PARTS)
+        .filter(function (p) {
+          return String(p.Active_Status || '').toUpperCase() === 'ACTIVE' && doesPartMatchBikeBrand_(p, bikeBrand, false);
+        })
+        .map(stripPartPricesForRider_)
+    : [];
+  var approvedInvoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (inv) {
+    return String(inv.Rider_ID || '').toUpperCase() === riderUpper && String(inv.Invoice_Status || '').toUpperCase() === 'APPROVED';
+  }).reverse();
+  return jsonOk_('Parts and repair requests loaded.', {
+    partRequests: partRequests,
+    repairRequests: repairRequests,
+    catalogue: activeParts,
+    assignedBikeBrand: bikeBrand,
+    approvedInvoices: approvedInvoices
+  });
+}
+
+function handleAdminGetPartsAndRepairRequests_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  return jsonOk_('Admin parts and repair requests loaded.', {
+    partRequests: getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).reverse(),
+    repairRequests: getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).reverse(),
+    otherPartRequests: getAllRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS).reverse()
+  });
+}
+
+function handleAdminReviewRiderPartRequest_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var reqId = String(payload.Part_Req_ID || payload.PartReqID || '').trim();
+    var decision = String(payload.Decision || '').trim().toUpperCase();
+    if (['APPROVE', 'REJECT'].indexOf(decision) === -1) return jsonErr_('Decision must be APPROVE or REJECT.');
+
+    var reqRow = findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId);
+    if (!reqRow) return jsonErr_('Rider part request not found.');
+    if (String(reqRow.Workflow_Status) !== 'PENDING_ADMIN_APPROVAL') {
+      return jsonErr_('Part request is already ' + reqRow.Workflow_Status + '.');
+    }
+
+    var ts = nowDubai_();
+    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    var linkedRepair = findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Part_Req_ID', reqId);
+
+    if (decision === 'REJECT') {
+      var reason = String(payload.Rejection_Reason || payload.RejectionReason || '').trim();
+      if (!reason) return jsonErr_('Rejection reason is required.');
+      updateRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, reqRow._rowIndex, {
+        Workflow_Status: 'REJECTED',
+        Admin_ID: adminId,
+        Admin_Decision_Date: ts,
+        Rejection_Reason: reason,
+        Updated_At: ts
+      });
+      if (linkedRepair) {
+        updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, linkedRepair._rowIndex, {
+          Workflow_Status: 'REJECTED',
+          Admin_ID: adminId,
+          Admin_Notes: reason,
+          Updated_At: ts
+        });
+      }
+      createNotification_(String(reqRow.Rider_ID), 'Part Request Rejected', 'Your request for "' + reqRow.Proposed_Part_Name + '" (' + reqId + ') was rejected: ' + reason, 'PART_REQUEST_REJECTED');
+      logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_PART_REQUEST', reqId + ': ' + reason);
+      return jsonOk_('Part request rejected.', findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId));
+    }
+
+    var approvedPartId = String(reqRow.Catalogue_Part_ID || '');
+    var approvedPrice = 0;
+    var officialName = String(payload.Official_Part_Name || reqRow.Proposed_Part_Name || '').trim();
+    var officialCat = String(payload.Official_Category || reqRow.Proposed_Category || 'General').trim();
+
+    if (String(reqRow.Request_Type) === 'NEW_PART_PROPOSAL') {
+      var officialCode = String(payload.Part_Code || '').trim().toUpperCase();
+      var rawPrice = payload.Official_Price_AED !== undefined ? payload.Official_Price_AED : payload.Unit_Price_AED;
+      approvedPrice = roundAed_(rawPrice);
+      if (!officialName) return jsonErr_('Official part name is required.');
+      if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || approvedPrice < 0) {
+        return jsonErr_('Admin must set an official price in AED (>= 0) when approving a new part proposal.');
+      }
+      approvedPartId = generateId_('PRT');
+      var reqBike = reqRow.Bike_ID ? findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', String(reqRow.Bike_ID)) : null;
+      var partBikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || (reqBike && reqBike.BikeBrand) || 'All Bikes');
+      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, {
+        Part_ID: approvedPartId,
+        Part_Name: officialName,
+        Part_Code: officialCode,
+        Category: officialCat,
+        Bike_Brand: partBikeBrand,
+        Description: String(payload.Description || reqRow.Problem_Description || '').trim(),
+        Unit_Price_AED: approvedPrice,
+        Active_Status: 'ACTIVE',
+        Created_By: adminId,
+        Created_At: ts,
+        Updated_By: adminId,
+        Updated_At: ts
+      });
+      appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
+        History_ID: generateId_('PPH'),
+        Part_ID: approvedPartId,
+        Part_Name: officialName,
+        Previous_Price_AED: 0,
+        New_Price_AED: approvedPrice,
+        Reason: 'Approved from rider new part proposal (' + reqId + ')',
+        Changed_By: adminId,
+        Changed_At: ts
+      });
+    } else {
+      var catPart = findRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, 'Part_ID', approvedPartId);
+      approvedPrice = catPart ? roundAed_(catPart.Unit_Price_AED) : 0;
+    }
+
+    updateRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, reqRow._rowIndex, {
+      Proposed_Part_Name: officialName,
+      Proposed_Category: officialCat,
+      Workflow_Status: 'APPROVED',
+      Admin_ID: adminId,
+      Admin_Decision_Date: ts,
+      Approved_Part_ID: approvedPartId,
+      Approved_Official_Price_AED: approvedPrice,
+      Rejection_Reason: '',
+      Updated_At: ts
+    });
+    if (linkedRepair) {
+      updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, linkedRepair._rowIndex, {
+        Workflow_Status: 'APPROVED',
+        Admin_ID: adminId,
+        Admin_Notes: String(payload.Admin_Notes || ('Approved (' + approvedPartId + ' · ' + approvedPrice + ' AED)')).trim(),
+        Updated_At: ts
+      });
+    }
+
+    createNotification_(
+      String(reqRow.Rider_ID),
+      'Part Request Approved',
+      String(reqRow.Request_Type) === 'NEW_PART_PROPOSAL'
+        ? ('Your proposed part "' + officialName + '" was approved and added to the official catalogue.')
+        : ('Your part replacement request (' + reqId + ') for "' + officialName + '" was approved by Admin.'),
+      'PART_REQUEST_APPROVED'
+    );
+    logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_PART_REQUEST', 'Approved ' + reqId + ' (' + approvedPartId + ' · ' + approvedPrice + ' AED)');
+    return jsonOk_('Part request approved.', findRowObj_(FLEDX_SHEETS.RIDER_PART_REQUESTS, 'Part_Req_ID', reqId));
+  });
+}
+
+function handleAdminReviewRepairRequest_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var repairReqId = String(payload.Repair_Req_ID || payload.RepairReqID || '').trim();
+    var nextStatus = String(payload.Workflow_Status || payload.Status || '').trim().toUpperCase();
+    if (['APPROVED', 'IN_PROGRESS', 'COMPLETED', 'REJECTED'].indexOf(nextStatus) === -1) {
+      return jsonErr_('Invalid repair request status.');
+    }
+    var rec = findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Repair_Req_ID', repairReqId);
+    if (!rec) return jsonErr_('Repair request not found.');
+    var notes = String(payload.Admin_Notes || payload.AdminNotes || '').trim();
+    if (nextStatus === 'REJECTED' && !notes) return jsonErr_('Rejection reason/notes are required.');
+
+    var upd = {
+      Workflow_Status: nextStatus,
+      Admin_ID: String(ctx.admin.AdminEmail || ctx.admin.AdminID),
+      Updated_At: nowDubai_()
+    };
+    if (notes) upd.Admin_Notes = notes;
+    if (payload.Assigned_Mechanic_ID !== undefined) {
+      upd.Assigned_Mechanic_ID = String(payload.Assigned_Mechanic_ID || '').trim().toUpperCase();
+    }
+    updateRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, rec._rowIndex, upd);
+    createNotification_(
+      String(rec.Rider_ID),
+      'Repair Request ' + nextStatus.replace(/_/g, ' '),
+      'Your repair request (' + repairReqId + ': ' + rec.Issue_Summary + ') status is now ' + nextStatus + (notes ? (' — ' + notes) : '.'),
+      'REPAIR_' + nextStatus
+    );
+    logActivity_('ADMIN', ctx.admin.AdminID, 'REVIEW_REPAIR_REQUEST', repairReqId + ' -> ' + nextStatus);
+    return jsonOk_('Repair request updated to ' + nextStatus + '.', findRowObj_(FLEDX_SHEETS.REPAIR_REQUESTS, 'Repair_Req_ID', repairReqId));
+  });
+}
+
+function handleMechanicSubmitOtherPartRequest_(payload) {
+  var ctx = requireOilJobMechanicSession_(payload);
+  var mechId = String(ctx.mechanic.MechanicID).toUpperCase();
+  return withLock_(function () {
+    var oilRow = findOilRowById_(payload.Request_ID || payload.RequestID);
+    if (!oilRow) return jsonErr_('Oil change job not found.');
+    if (String(oilRow.Mechanic_ID || '').trim().toUpperCase() !== mechId) {
+      return jsonErr_('FORBIDDEN: Only the assigned mechanic can request unlisted parts for this job.');
+    }
+    var proposedName = String(payload.Proposed_Part_Name || '').trim();
+    var category = String(payload.Category || 'General').trim();
+    var qty = Number(payload.Quantity !== undefined ? payload.Quantity : 1);
+    var proposedPrice = payload.Proposed_Price_AED !== undefined && payload.Proposed_Price_AED !== ''
+      ? roundAed_(payload.Proposed_Price_AED)
+      : '';
+    var justification = String(payload.Justification || '').trim();
+    if (!proposedName) return jsonErr_('Proposed part name is required.');
+    if (isNaN(qty) || qty <= 0) return jsonErr_('Quantity must be greater than 0.');
+    if (!justification) return jsonErr_('Justification explaining why this unlisted part is needed is required.');
+
+    var ts = nowDubai_();
+    var opId = generateId_('OPR');
+    var rec = {
+      Other_Part_Req_ID: opId,
+      Request_ID: String(oilRow.Request_ID || oilRow.RequestID),
+      Mechanic_ID: mechId,
+      Mechanic_Name: String(ctx.mechanic.FullName || mechId),
+      Bike_ID: String(oilRow.Bike_ID || oilRow.BikeID),
+      Rider_ID: String(oilRow.Rider_ID || oilRow.RiderID),
+      Proposed_Part_Name: proposedName,
+      Category: category,
+      Quantity: qty,
+      Proposed_Price_AED: proposedPrice,
+      Justification: justification,
+      Workflow_Status: 'PENDING_ADMIN_APPROVAL',
+      Admin_ID: '',
+      Approved_Part_ID: '',
+      Approved_Price_AED: '',
+      Rejection_Reason: '',
+      Admin_Decision_Date: '',
+      Created_At: ts,
+      Updated_At: ts
+    };
+    appendRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, rec);
+    createNotification_('ADMIN', 'Mechanic Unlisted Part Request', 'Mechanic ' + ctx.mechanic.FullName + ' (' + mechId + ') requested unlisted part "' + proposedName + '" (qty ' + qty + ') for ' + rec.Request_ID + '.', 'OTHER_PART_REQUEST');
+    logActivity_(ctx.session.type, mechId, 'SUBMIT_OTHER_PART_REQUEST', opId + ' for ' + rec.Request_ID + ': ' + proposedName);
+    return jsonOk_('Unlisted part request submitted for Admin approval.', rec);
+  });
+}
+
+function handleAdminReviewOtherPartRequest_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var opId = String(payload.Other_Part_Req_ID || '').trim();
+    var decision = String(payload.Decision || '').trim().toUpperCase();
+    if (['APPROVE', 'REJECT'].indexOf(decision) === -1) return jsonErr_('Decision must be APPROVE or REJECT.');
+
+    var row = findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId);
+    if (!row) return jsonErr_('Other part request not found.');
+    if (String(row.Workflow_Status) !== 'PENDING_ADMIN_APPROVAL') {
+      return jsonErr_('Request is already ' + row.Workflow_Status + '.');
+    }
+
+    var ts = nowDubai_();
+    var adminId = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+    if (decision === 'REJECT') {
+      var reason = String(payload.Rejection_Reason || '').trim();
+      if (!reason) return jsonErr_('Rejection reason is required.');
+      updateRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, row._rowIndex, {
+        Workflow_Status: 'REJECTED',
+        Admin_ID: adminId,
+        Rejection_Reason: reason,
+        Admin_Decision_Date: ts,
+        Updated_At: ts
+      });
+      createNotification_(String(row.Mechanic_ID).toUpperCase(), 'Unlisted Part Request Rejected', 'Request "' + row.Proposed_Part_Name + '" (' + opId + ') for ' + row.Request_ID + ' was rejected: ' + reason, 'OTHER_PART_REJECTED');
+      logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_OTHER_PART', opId + ': ' + reason);
+      return jsonOk_('Unlisted part request rejected.', findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId));
+    }
+
+    var rawPrice = payload.Approved_Price_AED !== undefined ? payload.Approved_Price_AED : payload.Official_Price_AED;
+    var approvedPrice = roundAed_(rawPrice);
+    if (rawPrice === undefined || rawPrice === null || rawPrice === '' || isNaN(Number(rawPrice)) || approvedPrice < 0) {
+      return jsonErr_('Approved official price in AED (>= 0) is required.');
+    }
+    var officialName = String(payload.Official_Part_Name || row.Proposed_Part_Name || '').trim();
+    var officialCategory = String(payload.Official_Category || row.Category || 'General').trim();
+    var addToCatalogue = String(payload.AddToCatalogue !== undefined ? payload.AddToCatalogue : 'TRUE').toUpperCase() !== 'FALSE';
+
+    var approvedPartId = '';
+    if (addToCatalogue) {
+      approvedPartId = generateId_('PRT');
+      var opBike = row.Bike_ID ? findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', String(row.Bike_ID)) : null;
+      var opBikeBrand = formatCanonicalBikeBrand_(payload.Bike_Brand || payload.BikeBrand || (opBike && opBike.BikeBrand) || 'All Bikes');
+      appendRowObj_(FLEDX_SHEETS.OIL_CHANGE_PARTS, {
+        Part_ID: approvedPartId,
+        Part_Name: officialName,
+        Part_Code: String(payload.Part_Code || '').trim().toUpperCase(),
+        Category: officialCategory,
+        Bike_Brand: opBikeBrand,
+        Description: String(row.Justification || '').trim(),
+        Unit_Price_AED: approvedPrice,
+        Active_Status: 'ACTIVE',
+        Created_By: adminId,
+        Created_At: ts,
+        Updated_By: adminId,
+        Updated_At: ts
+      });
+      appendRowObj_(FLEDX_SHEETS.PARTS_PRICE_HISTORY, {
+        History_ID: generateId_('PPH'),
+        Part_ID: approvedPartId,
+        Part_Name: officialName,
+        Previous_Price_AED: 0,
+        New_Price_AED: approvedPrice,
+        Reason: 'Approved from mechanic unlisted part request (' + opId + ')',
+        Changed_By: adminId,
+        Changed_At: ts
+      });
+    }
+
+    updateRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, row._rowIndex, {
+      Workflow_Status: 'APPROVED',
+      Admin_ID: adminId,
+      Approved_Part_ID: approvedPartId,
+      Approved_Price_AED: approvedPrice,
+      Admin_Decision_Date: ts,
+      Updated_At: ts
+    });
+    createNotification_(String(row.Mechanic_ID).toUpperCase(), 'Unlisted Part Approved', '"' + officialName + '" approved at ' + approvedPrice + ' AED for ' + row.Request_ID + '.' + (addToCatalogue ? ' Now available in your official Parts Catalogue.' : ''), 'OTHER_PART_APPROVED');
+    logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_OTHER_PART', opId + ' approved at ' + approvedPrice + ' AED (' + (approvedPartId || 'one-off') + ')');
+    return jsonOk_('Unlisted part "' + officialName + '" approved at ' + approvedPrice + ' AED.', findRowObj_(FLEDX_SHEETS.OTHER_PART_REQUESTS, 'Other_Part_Req_ID', opId));
+  });
+}
+
+function handleGetOilChangeInvoices_(payload) {
+  var sess = anySession_(payload);
+  if (!sess) return jsonErr_('UNAUTHORIZED: Please log in.');
+  var invoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES);
+  if (sess.type === 'ADMIN') {
+    return jsonOk_('Oil change invoices loaded.', invoices.reverse());
+  }
+  if (sess.type === 'RIDER') {
+    var rid = String(sess.subjectId).toUpperCase();
+    return jsonOk_('Approved oil change invoices loaded.', invoices.filter(function (inv) {
+      return String(inv.Rider_ID || '').toUpperCase() === rid && String(inv.Invoice_Status || '').toUpperCase() === 'APPROVED';
+    }).reverse());
+  }
+  if (sess.type === 'OIL_MECHANIC' || sess.type === 'MECHANIC') {
+    var mid = String(sess.subjectId).toUpperCase();
+    return jsonOk_('Mechanic oil change invoices loaded.', invoices.filter(function (inv) {
+      return String(inv.Mechanic_ID || '').toUpperCase() === mid;
+    }).reverse());
+  }
+  return jsonErr_('FORBIDDEN');
+}
+
+function handleGetAdminReports_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var fromDate = String(payload.fromDate || '').trim();
+  var toDate = String(payload.toDate || '').trim();
+  var inRange = function (raw) {
+    var d = String(raw || '').slice(0, 10);
+    if (!d) return !fromDate && !toDate;
+    if (fromDate && d < fromDate) return false;
+    if (toDate && d > toDate) return false;
+    return true;
+  };
+
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).map(sanitizeRider_);
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+  var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER).filter(function (r) { return inRange(r.HandoverDate || r.CreatedAt); });
+  var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING).filter(function (r) { return inRange(r.ReceivingDate || r.CreatedAt); });
+  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var inspections = getAllRows_(FLEDX_SHEETS.BIKE_INSPECTIONS).filter(function (r) { return inRange(r.InspectionDate || r.CreatedAt); });
+  var maintenance = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY).filter(function (r) { return inRange(r.CreatedAt); });
+  var penalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS).filter(function (r) { return inRange(r.CreatedAt); });
+  var oilChanges = getAllRows_(FLEDX_SHEETS.OIL_CHANGE).filter(function (r) { return inRange(r.Request_Date || r.Updated_At); }).map(enrichOilChangeRow_);
+  var oilInvoices = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_INVOICES).filter(function (r) { return inRange(r.Service_Date || r.Created_At); });
+  var partUsage = getAllRows_(FLEDX_SHEETS.OIL_CHANGE_PART_USAGE).filter(function (r) { return inRange(r.Created_At); });
+  var repairReqs = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).filter(function (r) { return inRange(r.Created_At); });
+  var riderPartReqs = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).filter(function (r) { return inRange(r.Created_At); });
+  var mechanics = getAllRows_(FLEDX_SHEETS.MECHANICS).map(sanitizeMechanic_);
+
+  var approvedInvoices = oilInvoices.filter(function (i) { return String(i.Invoice_Status || '').toUpperCase() === 'APPROVED'; });
+  var totalRevenue = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Grand_Total_AED || 0)); }, 0);
+  var totalPartsCost = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Parts_Total_AED || 0)); }, 0);
+  var totalLabourCost = approvedInvoices.reduce(function (s, i) { return roundAed_(s + Number(i.Labour_Charge_AED || 0)); }, 0);
+
+  return jsonOk_('Admin operational reports generated.', {
+    dateRange: { fromDate: fromDate || null, toDate: toDate || null },
+    summary: {
+      totalRiders: riders.length,
+      totalBikes: bikes.length,
+      totalHandovers: handovers.length,
+      totalReceivings: receivings.length,
+      totalOilChanges: oilChanges.length,
+      completedOilChanges: oilChanges.filter(function (o) { return o.Workflow_Status === 'COMPLETED'; }).length,
+      verifiedPartsCostAED: totalPartsCost,
+      verifiedLabourCostAED: totalLabourCost,
+      verifiedGrandTotalAED: totalRevenue,
+      totalRepairRequests: repairReqs.length,
+      totalPartRequests: riderPartReqs.length
+    },
+    reports: {
+      riders: riders,
+      bikes: bikes,
+      handovers: handovers.reverse(),
+      receivings: receivings.reverse(),
+      assignments: assignments.reverse(),
+      inspections: inspections.reverse(),
+      maintenance: maintenance.reverse(),
+      penalties: penalties.reverse(),
+      oilChanges: oilChanges.reverse(),
+      oilInvoices: oilInvoices.reverse(),
+      partUsage: partUsage.reverse(),
+      repairRequests: repairReqs.reverse(),
+      riderPartRequests: riderPartReqs.reverse(),
+      mechanicPerformance: mechanics
+    }
+  });
+}
+
+
+// === Rider.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Rider Dashboard, Profile, Requests & Notifications
+ */
+
+function handleGetDropdownData_() {
+  var cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get('FLEDX_DROPDOWNS_V1');
+    if (cached) {
+      return jsonOk_('Dropdowns loaded.', JSON.parse(cached));
+    }
+  } catch (e) {}
+
+  var activeOnly = function (sheetName, nameCol) {
+    return getAllRows_(sheetName).filter(function (r) {
+      return String(r.IsActive).toUpperCase() === 'TRUE';
+    }).map(function (r) {
+      return r[nameCol];
+    });
+  };
+  var data = {
+    projects: activeOnly(FLEDX_SHEETS.PROJECTS, 'ProjectName'),
+    bikeBrands: activeOnly(FLEDX_SHEETS.BIKE_BRANDS, 'BrandName'),
+    bikeOwners: activeOnly(FLEDX_SHEETS.BIKE_OWNERS, 'OwnerName'),
+    workLocations: activeOnly(FLEDX_SHEETS.WORK_LOCATIONS, 'LocationName')
+  };
+  if (cache) {
+    try { cache.put('FLEDX_DROPDOWNS_V1', JSON.stringify(data), 300); } catch (e) {}
+  }
+  return jsonOk_('Dropdowns loaded.', data);
+}
+
+function roundAedGas_(v) {
+  var n = Number(v || 0);
+  if (!isFinite(n)) return 0;
+  return Math.round(n * 100) / 100;
+}
+
+function isPenaltyNotDeletedGas_(row) {
+  return String(row.Is_Deleted || '').trim().toUpperCase() !== 'TRUE';
+}
+
+function normalizePenaltyRecordGas_(rawRow) {
+  var created = String(rawRow.CreatedAt || '');
+  var penaltyDate = String(rawRow.PenaltyDate || created.slice(0, 10) || '');
+  var rawApproval = String(rawRow.ApprovalStatus || 'PENDING').trim().toUpperCase();
+  var approvalStatus = rawApproval === 'PENDING_ADMIN_APPROVAL' ? 'PENDING' : (rawApproval || 'PENDING');
+  var proposedAmount = roundAedGas_(rawRow.ProposedAmount !== undefined && rawRow.ProposedAmount !== '' ? rawRow.ProposedAmount : rawRow.FinalAmount);
+  var finalAmount = roundAedGas_(rawRow.FinalAmount !== undefined && rawRow.FinalAmount !== '' ? rawRow.FinalAmount : rawRow.ProposedAmount);
+  var isPayableState = approvalStatus === 'APPROVED' || approvalStatus === 'DISPUTED';
+
+  var rawPayStatus = String(rawRow.PaymentStatus || '').trim().toUpperCase();
+  var paidAmount = 0;
+  if (isPayableState) {
+    if (rawRow.PaidAmount !== undefined && rawRow.PaidAmount !== '' && rawRow.PaidAmount !== null) {
+      paidAmount = Math.min(finalAmount, Math.max(0, roundAedGas_(rawRow.PaidAmount)));
+    } else if (rawPayStatus === 'PAID') {
+      paidAmount = finalAmount;
+    }
+  }
+  var outstandingBalance = isPayableState ? roundAedGas_(Math.max(0, finalAmount - paidAmount)) : 0;
+
+  var paymentStatus = 'N/A';
+  if (approvalStatus === 'CANCELLED') {
+    paymentStatus = 'CANCELLED';
+  } else if (isPayableState) {
+    if (finalAmount > 0 && paidAmount >= finalAmount) paymentStatus = 'PAID';
+    else if (paidAmount > 0) paymentStatus = 'PARTIALLY_PAID';
+    else paymentStatus = 'UNPAID';
+  }
+
+  var displayApprovalStatus = approvalStatus === 'PENDING' ? 'PENDING ADMIN APPROVAL' : approvalStatus;
+  var displayStatus = displayApprovalStatus;
+  if (approvalStatus === 'APPROVED') {
+    displayStatus = paymentStatus === 'PAID' ? 'PAID' : (paymentStatus === 'PARTIALLY_PAID' ? 'PARTIALLY PAID' : 'UNPAID');
+  }
+  var rejectionReason = String(rawRow.RejectionReason || '').trim() || (approvalStatus === 'REJECTED' ? String(rawRow.AdminRemarks || '').trim() : '');
+
+  var copy = {};
+  for (var k in rawRow) {
+    if (Object.prototype.hasOwnProperty.call(rawRow, k)) copy[k] = rawRow[k];
+  }
+  copy.PenaltyID = String(rawRow.PenaltyID || '');
+  copy.PenaltyDate = penaltyDate;
+  copy.Source = String(rawRow.Source || 'ADMIN_MANUAL');
+  copy.ReferenceID = String(rawRow.ReferenceID || '');
+  copy.RiderID = String(rawRow.RiderID || '').trim().toUpperCase();
+  copy.RiderName = String(rawRow.RiderName || rawRow.RiderID || '');
+  copy.BikeID = String(rawRow.BikeID || '').trim().toUpperCase();
+  copy.RegistrationNumber = String(rawRow.RegistrationNumber || '').trim().toUpperCase();
+  copy.ProposedAmount = proposedAmount;
+  copy.FinalAmount = finalAmount;
+  copy.Amount = finalAmount;
+  copy.PaidAmount = paidAmount;
+  copy.OutstandingBalance = outstandingBalance;
+  copy.PaymentStatus = paymentStatus;
+  copy.Reason = String(rawRow.Reason || '');
+  copy.Description = String(rawRow.Description || '');
+  copy.ApprovalStatus = approvalStatus;
+  copy.DisplayApprovalStatus = displayApprovalStatus;
+  copy.DisplayStatus = displayStatus;
+  copy.RejectionReason = rejectionReason;
+  copy.AdminRemarks = String(rawRow.AdminRemarks || '');
+  copy.ProposedBy = String(rawRow.ProposedBy || '');
+  copy.ReviewedBy = String(rawRow.ReviewedBy || '');
+  copy.ReviewedAt = String(rawRow.ReviewedAt || '');
+  copy.PaidAt = String(rawRow.PaidAt || '');
+  copy.CreatedAt = created;
+  copy.UpdatedAt = String(rawRow.UpdatedAt || rawRow.ReviewedAt || created);
+  return copy;
+}
+
+function computeRiderPenaltySummaryGas_(records) {
+  var seen = {};
+  var summary = {
+    totalCount: 0,
+    pendingCount: 0,
+    pendingAmountAED: 0,
+    approvedCount: 0,
+    approvedAmountAED: 0,
+    unpaidBalanceAED: 0,
+    paidAmountAED: 0,
+    rejectedCount: 0,
+    cancelledCount: 0,
+    disputedCount: 0,
+    paidCount: 0,
+    unpaidCount: 0,
+    partiallyPaidCount: 0
+  };
+  for (var i = 0; i < records.length; i++) {
+    var raw = records[i];
+    if (!isPenaltyNotDeletedGas_(raw)) continue;
+    var pen = normalizePenaltyRecordGas_(raw);
+    if (pen.PenaltyID) {
+      if (seen[pen.PenaltyID]) continue;
+      seen[pen.PenaltyID] = true;
+    }
+    summary.totalCount += 1;
+    var appStatus = pen.ApprovalStatus;
+    var payStatus = pen.PaymentStatus;
+    if (appStatus === 'PENDING') {
+      summary.pendingCount += 1;
+      summary.pendingAmountAED = roundAedGas_(summary.pendingAmountAED + Number(pen.ProposedAmount || pen.FinalAmount));
+    } else if (appStatus === 'REJECTED') {
+      summary.rejectedCount += 1;
+    } else if (appStatus === 'CANCELLED') {
+      summary.cancelledCount += 1;
+    } else if (appStatus === 'APPROVED' || appStatus === 'DISPUTED') {
+      if (appStatus === 'APPROVED') {
+        summary.approvedCount += 1;
+        summary.approvedAmountAED = roundAedGas_(summary.approvedAmountAED + Number(pen.FinalAmount || 0));
+      } else {
+        summary.disputedCount += 1;
+      }
+      summary.paidAmountAED = roundAedGas_(summary.paidAmountAED + Number(pen.PaidAmount || 0));
+      summary.unpaidBalanceAED = roundAedGas_(summary.unpaidBalanceAED + Number(pen.OutstandingBalance || 0));
+      if (payStatus === 'PAID') summary.paidCount += 1;
+      else if (payStatus === 'PARTIALLY_PAID') summary.partiallyPaidCount += 1;
+      else summary.unpaidCount += 1;
+    }
+  }
+  return summary;
+}
+
+function handleGetRiderDashboard_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderId = ctx.rider.RiderID;
+  var riderIdUpper = String(riderId || '').trim().toUpperCase();
+  var assignedBike = getActiveBikeForRider_(riderId);
+  var unreadNotifs = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS).filter(function (n) {
+    return n.RiderID === riderId && String(n.IsRead).toUpperCase() !== 'TRUE';
+  }).length;
+  var unreadChat = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
+    return m.RiderID === riderId && m.SenderType === 'ADMIN' && String(m.IsRead).toUpperCase() !== 'TRUE';
+  }).length;
+  var riderPenalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS).filter(function (p) {
+    return isPenaltyNotDeletedGas_(p) && String(p.RiderID || '').trim().toUpperCase() === riderIdUpper;
+  });
+
+  return jsonOk_('Dashboard loaded.', {
+    rider: sanitizeRider_(ctx.rider),
+    assignedBike: assignedBike,
+    unreadNotifications: unreadNotifs,
+    unreadChatCount: unreadChat,
+    penaltySummary: computeRiderPenaltySummaryGas_(riderPenalties)
+  });
+}
+
+function handleGetMyPenalties_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var riderIdUpper = String(ctx.rider.RiderID || '').trim().toUpperCase();
+  var seen = {};
+  var rows = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS)
+    .filter(function (p) {
+      return isPenaltyNotDeletedGas_(p) && String(p.RiderID || '').trim().toUpperCase() === riderIdUpper;
+    })
+    .map(normalizePenaltyRecordGas_)
+    .filter(function (p) {
+      if (!p.PenaltyID) return true;
+      if (seen[p.PenaltyID]) return false;
+      seen[p.PenaltyID] = true;
+      return true;
+    })
+    .sort(function (a, b) {
+      var da = String(a.PenaltyDate || a.CreatedAt || '');
+      var db = String(b.PenaltyDate || b.CreatedAt || '');
+      return db.localeCompare(da) || String(b.CreatedAt || '').localeCompare(String(a.CreatedAt || ''));
+    });
+
+  return jsonOk_('Rider penalties loaded.', {
+    riderId: riderIdUpper,
+    penalties: rows,
+    summary: computeRiderPenaltySummaryGas_(rows)
+  });
+}
+
+function handleGetRiderProfile_(payload) {
+  var ctx = requireRiderSession_(payload);
+  return jsonOk_('Profile loaded.', sanitizeRider_(ctx.rider));
+}
+
+function handleUpdateRiderProfile_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var rider = ctx.rider;
+  if (String(rider.ProfileLocked || '').trim().toUpperCase() === 'TRUE') {
+    return jsonErr_('Your profile is locked after your one-time update. Please contact Admin for any further changes.');
+  }
+  var equip = normalizeRiderEquipmentGas_(payload, rider);
+  if (!equip.ok) {
+    return jsonErr_(equip.error);
+  }
+  var now = nowDubai_();
+  // RiderID and Status cannot be edited by the rider
+  var updates = {
+    FullName: payload.FullName !== undefined ? String(payload.FullName).trim() : rider.FullName,
+    Mobile: payload.Mobile !== undefined ? String(payload.Mobile).trim() : rider.Mobile,
+    Email: payload.Email !== undefined ? String(payload.Email).trim() : (rider.Email || ''),
+    Project: payload.Project !== undefined ? String(payload.Project).trim() : rider.Project,
+    BikeBrand: payload.BikeBrand !== undefined ? String(payload.BikeBrand).trim() : rider.BikeBrand,
+    BikeOwner: payload.BikeOwner !== undefined ? String(payload.BikeOwner).trim() : rider.BikeOwner,
+    WorkLocation: payload.WorkLocation !== undefined ? String(payload.WorkLocation).trim() : rider.WorkLocation,
+    SIM_Type: equip.fields.SIM_Type,
+    SIM_Type_Other: equip.fields.SIM_Type_Other,
+    Company_Number: equip.fields.Company_Number,
+    Personal_Number: equip.fields.Personal_Number,
+    Box_Brand: equip.fields.Box_Brand,
+    Box_Brand_Other: equip.fields.Box_Brand_Other,
+    Helmet_Brand: equip.fields.Helmet_Brand,
+    Helmet_Brand_Other: equip.fields.Helmet_Brand_Other,
+    Helmet_Branding: equip.fields.Helmet_Branding,
+    Helmet_Branding_Other: equip.fields.Helmet_Branding_Other,
+    Box_Branding: equip.fields.Box_Branding,
+    Box_Branding_Other: equip.fields.Box_Branding_Other,
+    SIM_Company: equip.fields.SIM_Company,
+    SIM_Company_Other: equip.fields.SIM_Company_Other,
+    ProfileLocked: 'TRUE',
+    ProfileUpdatedOnceAt: now,
+    UpdatedAt: now
+  };
+  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, updates);
+  logActivity_('RIDER', rider.RiderID, 'PROFILE_UPDATE', 'Rider updated profile fields (profile locked after one-time edit).');
+  var refreshed = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', rider.RiderID);
+  return jsonOk_('Profile updated and locked. Contact Admin for any further changes.', sanitizeRider_(refreshed));
+}
+
+function handleUploadProfilePhoto_(payload) {
+  var ctx = requireRiderSession_(payload);
+  if (String(ctx.rider.ProfileLocked || '').trim().toUpperCase() === 'TRUE') {
+    return jsonErr_('Profile photo cannot be edited because your profile is locked. Please contact Admin for any further changes.');
+  }
+  var mimeType = String(payload.MimeType || '');
+  var base64Data = String(payload.Base64Data || '');
+  if (!base64Data || mimeType.indexOf('image/') !== 0) {
+    return jsonErr_('Please upload a valid image file.');
+  }
+  var cleanBase64 = base64Data.indexOf(',') !== -1 ? base64Data.split(',')[1] : base64Data;
+  var folderKey = getProp_(PROP_KEYS.RIDER_PROFILE_FOLDER_ID) ? PROP_KEYS.RIDER_PROFILE_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
+  var fileId = savePrivateDriveFile_(
+    folderKey,
+    ctx.rider.RiderID,
+    ctx.rider.RiderID + '_PROFILE_' + (payload.FileName || 'photo.jpg'),
+    mimeType,
+    cleanBase64
+  );
+  updateRowObj_(FLEDX_SHEETS.RIDERS, ctx.rider._rowIndex, {
+    ProfilePhotoFileID: fileId,
+    UpdatedAt: nowDubai_()
+  });
+  var refreshed = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', ctx.rider.RiderID);
+  return jsonOk_('Profile photo uploaded.', { ProfilePhotoFileID: fileId, rider: sanitizeRider_(refreshed) });
+}
+
+function handleSubmitRequest_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var reqType = String(payload.RequestType || '').trim();
+  var desc = String(payload.Description || '').trim();
+  if (!reqType || !desc) {
+    return jsonErr_('Request Type and Description are required.');
+  }
+  var now = nowDubai_();
+  var reqId = generateId_('REQ');
+  appendRowObj_(FLEDX_SHEETS.REQUESTS, {
+    RequestID: reqId,
+    RiderID: ctx.rider.RiderID,
+    RequestType: reqType,
+    Description: desc,
+    RequestDate: now,
+    Status: 'PENDING',
+    AdminRemarks: '',
+    UpdatedAt: now
+  });
+  logActivity_('RIDER', ctx.rider.RiderID, 'SUBMIT_REQUEST', 'Submitted request ' + reqId + ' (' + reqType + ').');
+  return jsonOk_('Request submitted successfully.', { RequestID: reqId });
+}
+
+function handleGetMyRequests_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var rows = getAllRows_(FLEDX_SHEETS.REQUESTS).filter(function (r) {
+    return r.RiderID === ctx.rider.RiderID;
+  }).reverse();
+  return jsonOk_('Requests loaded.', rows);
+}
+
+function handleGetMyNotifications_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var rows = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS).filter(function (n) {
+    return n.RiderID === ctx.rider.RiderID;
+  }).reverse();
+  return jsonOk_('Notifications loaded.', rows);
+}
+
+function handleMarkNotificationRead_(payload) {
+  var ctx = requireRiderSession_(payload);
+  var notifId = String(payload.NotificationID || '').trim();
+  var notif = findRowObj_(FLEDX_SHEETS.NOTIFICATIONS, 'NotificationID', notifId);
+  if (!notif || notif.RiderID !== ctx.rider.RiderID) {
+    return jsonErr_('Notification not found.');
+  }
+  updateRowObj_(FLEDX_SHEETS.NOTIFICATIONS, notif._rowIndex, { IsRead: 'TRUE' });
+  return jsonOk_('Notification marked as read.', null);
+}
+
+
+// === Sync.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Keyed Incremental Bidirectional Sync & Snapshot Sync
+ */
+
+var SYNC_TAB_ID_COL_ = {
+  Riders: 'RiderID',
+  Bikes: 'BikeID',
+  Handover: 'HandoverID',
+  Receiving: 'ReceivingID',
+  Live_Assigned_Bikes: 'AssignmentID',
+  Bike_Inspections: 'InspectionID',
+  Maintenance_History: 'MaintenanceID',
+  Penalty_Records: 'PenaltyID',
+  Documents: 'DocumentID',
+  Drive_Files: 'File_ID',
+  Oil_Change: 'Request_ID',
+  Oil_Change_Parts: 'Part_ID',
+  Oil_Change_Part_Usage: 'Usage_ID',
+  Parts_Price_History: 'History_ID',
+  Rider_Part_Requests: 'Part_Req_ID',
+  Repair_Requests: 'Repair_Req_ID',
+  Other_Part_Requests: 'Other_Part_Req_ID',
+  Oil_Change_Invoices: 'Invoice_ID',
+  Oil_Baseline_KM: 'BaselineID',
+  Requests: 'RequestID',
+  Notifications: 'NotificationID',
+  Chat_Messages: 'MessageID',
+  Emergency_Alerts: 'AlertID',
+  Team_Contacts: 'ContactID',
+  Mechanics: 'MechanicID',
+  Mechanic_Assignments: 'Assignment_ID',
+  Mechanic_Attendance: 'AttendanceID',
+  Mechanic_Duty: 'Duty_ID',
+  Mechanic_Jobs: 'JobID',
+  Mechanic_Overtime: 'OvertimeID',
+  Projects: 'ProjectID',
+  Bike_Brands: 'BrandID',
+  Bike_Owners: 'OwnerID',
+  Work_Locations: 'LocationID',
+  Settings: 'SettingKey',
+  Admin_Users: 'AdminID',
+  Admin_Sessions: 'Session_ID',
+  Admin_Login_History: 'History_ID',
+  Activity_Logs: 'LogID',
+  Bulk_Import_History: 'ImportID',
+  Bulk_Export_History: 'ExportID',
+  Report_History: 'ReportID',
+  Fine_Records: 'Fine_ID',
+  Fine_Invoices: 'Invoice_ID',
+  Fine_Import_History: 'Import_ID',
+  Fine_Unmatched: 'Unmatched_ID',
+  Fine_Payments: 'Payment_ID',
+  Fine_BlackPoints: 'BP_ID',
+  Fine_Transfer_History: 'Transfer_ID',
+  Fine_Audit_Log: 'Audit_ID',
+  Rider_Account_Audit: 'Audit_ID',
+  Password_Reset_Requests: 'Reset_ID',
+  Rider_Sessions: 'Session_ID'
+};
+
+function authenticateSyncPayload_(payload) {
+  var email = String((payload && payload.AdminEmail) || '').trim().toLowerCase();
+  var password = String((payload && payload.Password) || '').trim();
+  if (email && password) {
+    var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+    if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
+      throw new Error('Invalid Apps Script Admin email or password.');
+    }
+    if (['SUPER_ADMIN', 'ADMIN'].indexOf(String(admin.Role || '').toUpperCase()) === -1) {
+      throw new Error('Insufficient role permissions for sync.');
+    }
+    return admin;
+  }
+  return requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']).admin;
+}
+
+function handleSyncIncrementalEvents_(payload) {
+  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
+    setupFledxSystem();
+  }
+  var admin = authenticateSyncPayload_(payload);
+  var events = Array.isArray(payload && payload.events) ? payload.events : [];
+  if (events.length === 0) {
+    return jsonOk_('No incremental sync events to apply.', { appliedCount: 0, skippedDuplicates: 0 });
+  }
+
+  return withLock_(function () {
+    var ss = getSpreadsheet_();
+    var processedSet = getProcessedIdempotencySet_().set;
+    var appliedCount = 0;
+    var skippedDuplicates = 0;
+    var blockedDeletions = [];
+
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i] || {};
+      var iKey = String(ev.Idempotency_Key || ev.Event_ID || '').trim();
+      if (iKey && processedSet[iKey]) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      var tab = String(ev.Sheet_Tab || ev.Entity_Type || '').trim();
+      var recordId = String(ev.Record_ID || '').trim();
+      var op = String(ev.Operation || 'UPDATE').trim().toUpperCase();
+      var idCol = SYNC_TAB_ID_COL_[tab];
+      if (!tab || !idCol || !recordId) continue;
+
+      var sheet = ensureSheetWithHeaders_(tab);
+      var rowObj = null;
+      if (ev.Payload_JSON) {
+        try {
+          rowObj = typeof ev.Payload_JSON === 'string' ? JSON.parse(ev.Payload_JSON) : ev.Payload_JSON;
+        } catch (e) {
+          rowObj = null;
+        }
+      }
+
+      // Mask sensitive credential hashes except non-scrypt Admin_Users hashes
+      if (rowObj && tab !== FLEDX_SHEETS.ADMIN_USERS) {
+        if (rowObj.PINHash !== undefined) rowObj.PINHash = '[HASHED_SERVER_SIDE]';
+        if (rowObj.PasswordHash !== undefined) rowObj.PasswordHash = '[HASHED_SERVER_SIDE]';
+      } else if (rowObj && tab === FLEDX_SHEETS.ADMIN_USERS) {
+        if (String(rowObj.PasswordHash || '').indexOf('scrypt$') === 0) rowObj.PasswordHash = '[HASHED_SERVER_SIDE]';
+        if (String(rowObj.PINHash || '').indexOf('scrypt$') === 0) rowObj.PINHash = '[HASHED_SERVER_SIDE]';
+      }
+
+      var existing = findRowObj_(tab, idCol, recordId);
+      var tombstoneMap = getActiveTombstoneMapGas_();
+
+      if (op === 'HARD_DELETE') {
+        if (existing) {
+          var guard = checkProtectedFinancialDeletionGas_(tab, existing);
+          if (!guard.allowed) {
+            blockedDeletions.push({ tab: tab, recordId: recordId, reason: guard.reason });
+            appendSyncAuditGas_(tab, recordId, 'HARD_DELETE_BLOCKED', 'CLOUD_DB', admin.AdminEmail, 'BLOCKED', guard.reason);
+            continue;
+          }
+          var delRes = deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId);
+          if (!delRes.verifiedGone) {
+            blockedDeletions.push({ tab: tab, recordId: recordId, reason: 'Deletion verification failed in Google Sheets.' });
+            continue;
+          }
+        }
+        recordSheetDeletionTombstoneGas_(tab, recordId, admin.AdminEmail, 'HARD_DELETE', (ev && ev.Reason) || 'Incremental HARD_DELETE from Cloud DB', 'CLOUD_DB');
+        if (tab === FLEDX_SHEETS.FINE_RECORDS) {
+          var unmRows = getAllRows_(FLEDX_SHEETS.FINE_UNMATCHED);
+          var unmSheet = ss.getSheetByName(FLEDX_SHEETS.FINE_UNMATCHED);
+          if (unmSheet) {
+            for (var ui = 0; ui < unmRows.length; ui++) {
+              if (String(unmRows[ui].Fine_ID || '').trim().toUpperCase() === recordId.toUpperCase()) {
+                deleteRowsByRecordIdVerifiedGas_(unmSheet, 'Unmatched_ID', String(unmRows[ui].Unmatched_ID || ''));
+              }
+            }
+          }
+        }
+        appliedCount++;
+        if (iKey) {
+          processedSet[iKey] = true;
+          recordProcessedIdempotencyKey_(iKey);
+        }
+        continue;
+      }
+
+      if (op === 'RESTORE') {
+        markTombstoneRestoredGas_(tab, recordId, admin.AdminEmail);
+      } else if (isRecordTombstonedGas_(tab, recordId, tombstoneMap, 'HARD_DELETE') && String(ev.Allow_Recreate || '').toUpperCase() !== 'TRUE') {
+        // Never resurrect a permanently deleted record from a stale CREATE/UPDATE event
+        if (iKey) {
+          processedSet[iKey] = true;
+          recordProcessedIdempotencyKey_(iKey);
+        }
+        continue;
+      }
+
+      if (!rowObj) rowObj = {};
+      if (!rowObj[idCol]) rowObj[idCol] = recordId;
+
+      if (existing) {
+        updateRowObj_(tab, existing._rowIndex, rowObj);
+      } else {
+        appendRowObj_(tab, rowObj);
+      }
+
+      appliedCount++;
+      if (iKey) {
+        processedSet[iKey] = true;
+        recordProcessedIdempotencyKey_(iKey);
+      }
+    }
+
+    SpreadsheetApp.flush();
+    if (appliedCount > 0 && typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('sync', 'INCREMENTAL_BATCH', String(appliedCount), admin.AdminEmail);
+    }
+
+    appendSyncAuditGas_(
+      'INCREMENTAL_BATCH',
+      String(events.length),
+      'SYNC_INCREMENTAL',
+      'CLOUD_DB',
+      admin.AdminEmail,
+      'OK',
+      'Applied ' + appliedCount + ', skipped duplicates ' + skippedDuplicates
+    );
+
+    return jsonOk_('Applied ' + appliedCount + ' incremental sync event(s).', {
+      spreadsheetUrl: ss.getUrl(),
+      appliedCount: appliedCount,
+      skippedDuplicates: skippedDuplicates,
+      blockedDeletions: blockedDeletions
+    });
+  });
+}
+
+function handleSyncFromServer_(payload) {
+  var email = String(payload.AdminEmail || '').trim().toLowerCase();
+  var password = String(payload.Password || '').trim();
+  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
+    setupFledxSystem();
+  }
+  var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
+    return jsonErr_('Invalid Apps Script Admin email or password.');
+  }
+  if (['SUPER_ADMIN', 'ADMIN'].indexOf(admin.Role) === -1) {
+    return jsonErr_('Insufficient role permissions for sync.');
+  }
+
+  var snapshot = payload.snapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return jsonErr_('Missing snapshot payload.');
+  }
+
+  return withLock_(function () {
+    var ss = getSpreadsheet_();
+    // Build UNION of existing Sheet Sync_Deletions + incoming snapshot Sync_Deletions
+    // so tombstones are NEVER lost or overwritten by an older snapshot!
+    var mergedTombstoneMap = getActiveTombstoneMapGas_();
+    var incomingDelRows = Array.isArray(snapshot[FLEDX_SHEETS.SYNC_DELETIONS]) ? snapshot[FLEDX_SHEETS.SYNC_DELETIONS] : [];
+    var delSheetRows = [];
+    if (incomingDelRows.length > 1) {
+      var delHdr = incomingDelRows[0];
+      var dTabIdx = delHdr.indexOf('Sheet_Tab');
+      var dIdIdx = delHdr.indexOf('Record_ID');
+      var dModeIdx = delHdr.indexOf('Deletion_Mode');
+      var dRestIdx = delHdr.indexOf('Restored_At');
+      var dDelAtIdx = delHdr.indexOf('Deleted_At');
+      for (var dr = 1; dr < incomingDelRows.length; dr++) {
+        var dRow = incomingDelRows[dr];
+        if (!dRow || (dRestIdx !== -1 && String(dRow[dRestIdx] || '').trim() !== '')) continue;
+        var dt = dTabIdx !== -1 ? String(dRow[dTabIdx] || '').trim() : '';
+        var di = dIdIdx !== -1 ? String(dRow[dIdIdx] || '').trim().toUpperCase() : '';
+        if (!dt || !di) continue;
+        var dObj = {};
+        for (var dc = 0; dc < delHdr.length; dc++) dObj[delHdr[dc]] = dRow[dc];
+        var dk = dt + '::' + di;
+        var prevD = mergedTombstoneMap[dk];
+        if (!prevD) {
+          mergedTombstoneMap[dk] = dObj;
+        } else if (
+          String(prevD.Deletion_Mode || '').toUpperCase() !== 'HARD_DELETE' &&
+          (dModeIdx !== -1 && String(dRow[dModeIdx] || '').toUpperCase() === 'HARD_DELETE')
+        ) {
+          mergedTombstoneMap[dk] = dObj;
+        } else if (dDelAtIdx !== -1 && String(dRow[dDelAtIdx] || '') > String(prevD.Deleted_At || '')) {
+          mergedTombstoneMap[dk] = dObj;
+        }
+      }
+    }
+
+    var delHeaders = FLEDX_HEADERS[FLEDX_SHEETS.SYNC_DELETIONS] || [];
+    if (delHeaders.length > 0) {
+      delSheetRows.push(delHeaders);
+      var mKeys = Object.keys(mergedTombstoneMap);
+      for (var mk = 0; mk < mKeys.length; mk++) {
+        var tObj = mergedTombstoneMap[mKeys[mk]];
+        delSheetRows.push(delHeaders.map(function (h) { return tObj[h] !== undefined && tObj[h] !== null ? String(tObj[h]) : ''; }));
+      }
+      snapshot[FLEDX_SHEETS.SYNC_DELETIONS] = delSheetRows;
+    }
+
+    var tabs = Object.keys(snapshot);
+    var syncedTabs = 0;
+    for (var i = 0; i < tabs.length; i++) {
+      var tab = tabs[i];
+      var rows = snapshot[tab];
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+      var sheet = ss.getSheetByName(tab);
+      if (!sheet) sheet = ss.insertSheet(tab);
+      var hdr = rows[0];
+      var filteredRows = [hdr];
+
+      // Filter out any row with an active HARD_DELETE tombstone in the merged registry
+      var idColForTab = SYNC_TAB_ID_COL_[tab];
+      var idColIdx = (idColForTab && tab !== FLEDX_SHEETS.SYNC_DELETIONS) ? hdr.indexOf(idColForTab) : -1;
+      for (var rr = 1; rr < rows.length; rr++) {
+        if (idColIdx !== -1) {
+          var rowIdVal = String((rows[rr] && rows[rr][idColIdx]) || '').trim();
+          if (rowIdVal && isRecordTombstonedGas_(tab, rowIdVal, mergedTombstoneMap, 'HARD_DELETE')) {
+            continue;
+          }
+        }
+        filteredRows.push(rows[rr]);
+      }
+
+      if (tab === FLEDX_SHEETS.ADMIN_USERS && filteredRows.length > 1) {
+        var existingAdmRows = getAllRows_(FLEDX_SHEETS.ADMIN_USERS);
+        var existingHashByEmail = {};
+        var existingPinHashByEmail = {};
+        for (var ea = 0; ea < existingAdmRows.length; ea++) {
+          var emKey = String(existingAdmRows[ea].AdminEmail || '').trim().toLowerCase();
+          var exPh = String(existingAdmRows[ea].PasswordHash || '');
+          var exPinH = String(existingAdmRows[ea].PINHash || '');
+          if (emKey && exPh && exPh !== '[HASHED_SERVER_SIDE]' && exPh.indexOf('$') !== -1) {
+            existingHashByEmail[emKey] = exPh;
+          }
+          if (emKey && exPinH && exPinH !== '[HASHED_SERVER_SIDE]' && exPinH.indexOf('$') !== -1) {
+            existingPinHashByEmail[emKey] = exPinH;
+          }
+        }
+        var emailCol = hdr.indexOf('AdminEmail');
+        var hashCol = hdr.indexOf('PasswordHash');
+        var pinCol = hdr.indexOf('PINHash');
+        if (emailCol !== -1) {
+          for (var ar = 1; ar < filteredRows.length; ar++) {
+            var rEmail = String(filteredRows[ar][emailCol] || '').trim().toLowerCase();
+            if (hashCol !== -1) {
+              var rHash = String(filteredRows[ar][hashCol] || '');
+              if (!rHash || rHash === '[HASHED_SERVER_SIDE]' || rHash.indexOf('$') === -1) {
+                filteredRows[ar][hashCol] = existingHashByEmail[rEmail] || hashSecret_('FledxAdmin@2026');
+              }
+            }
+            if (pinCol !== -1) {
+              var rPinHash = String(filteredRows[ar][pinCol] || '');
+              if (!rPinHash || rPinHash === '[HASHED_SERVER_SIDE]' || rPinHash.indexOf('$') === -1) {
+                filteredRows[ar][pinCol] = existingPinHashByEmail[rEmail] || hashSecret_('1234');
+              }
+            }
+          }
+        }
+      }
+      sheet.clearContents();
+      var cols = hdr.length;
+      sheet.getRange(1, 1, filteredRows.length, cols).setValues(filteredRows);
+      sheet.getRange(1, 1, 1, cols)
+        .setFontWeight('bold')
+        .setBackground('#102139')
+        .setFontColor('#FFFFFF');
+      sheet.setFrozenRows(1);
+      syncedTabs++;
+    }
+    SpreadsheetApp.flush();
+    try {
+      applyApprovalDropdowns_(ss);
+    } catch (e) {}
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('sync', 'FULL_SNAPSHOT_SYNC', String(syncedTabs), admin.AdminEmail);
+    }
+    return jsonOk_('All ' + syncedTabs + ' tabs synchronized to Google Sheets.', {
+      spreadsheetUrl: ss.getUrl(),
+      syncedTabs: syncedTabs
+    });
+  });
+}
+
+function handlePullAllToServer_(payload) {
+  var email = String(payload.AdminEmail || '').trim().toLowerCase();
+  var password = String(payload.Password || '').trim();
+  if (!getProp_(PROP_KEYS.SPREADSHEET_ID)) {
+    return jsonErr_('Spreadsheet is not provisioned yet.');
+  }
+  var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+  if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
+    return jsonErr_('Invalid Apps Script Admin email or password.');
+  }
+  if (['SUPER_ADMIN', 'ADMIN'].indexOf(admin.Role) === -1) {
+    return jsonErr_('Insufficient role permissions for pull.');
+  }
+
+  var ss = getSpreadsheet_();
+  var tombstoneMap = getActiveTombstoneMapGas_();
+  var requestedTabs = Array.isArray(payload.tabs) && payload.tabs.length > 0
+    ? payload.tabs
+    : Object.keys(FLEDX_HEADERS).filter(function (t) { return t !== FLEDX_SHEETS.DASHBOARD; });
+
+  var snapshot = {};
+  for (var i = 0; i < requestedTabs.length; i++) {
+    var tab = requestedTabs[i];
+    var sheet = ss.getSheetByName(tab);
+    if (!sheet) continue;
+    var values = sheet.getDataRange().getValues();
+    if (values && values.length > 0) {
+      var headers = values[0].map(function (c) { return String(c || '').trim(); });
+      var idColForTab = SYNC_TAB_ID_COL_[tab];
+      var idIdx = (idColForTab && tab !== FLEDX_SHEETS.SYNC_DELETIONS) ? headers.indexOf(idColForTab) : -1;
+      var outRows = [headers];
+      for (var r = 1; r < values.length; r++) {
+        if (idIdx !== -1) {
+          var rowId = String((values[r] && values[r][idIdx]) || '').trim();
+          if (rowId && isRecordTombstonedGas_(tab, rowId, tombstoneMap, 'HARD_DELETE')) {
+            continue;
+          }
+        }
+        outRows.push(values[r].map(function (cell) {
+          if (cell instanceof Date) {
+            return Utilities.formatDate(cell, 'Asia/Dubai', 'yyyy-MM-dd HH:mm:ss');
+          }
+          return cell === null || cell === undefined ? '' : String(cell);
+        }));
+      }
+      snapshot[tab] = outRows;
+    }
+  }
+  return jsonOk_('Sheet snapshot pulled.', {
+    spreadsheetUrl: ss.getUrl(),
+    snapshot: snapshot
+  });
+}
+
+function handlePullIncrementalChanges_(payload) {
+  return handlePullAllToServer_(payload);
+}
+
+function buildSyncControlOverviewGas_() {
+  var queue = getAllRows_(FLEDX_SHEETS.SYNC_QUEUE);
+  var conflicts = getAllRows_(FLEDX_SHEETS.SYNC_CONFLICTS);
+  var deletions = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
+  var audit = getAllRows_(FLEDX_SHEETS.SYNC_AUDIT);
+
+  var pending = 0, failed = 0, deadLetter = 0, synced = 0;
+  for (var i = 0; i < queue.length; i++) {
+    var st = String(queue[i].Status || '').toUpperCase();
+    if (st === 'PENDING' || st === 'SYNCING') pending++;
+    else if (st === 'FAILED') failed++;
+    else if (st === 'DEAD_LETTER') deadLetter++;
+    else if (st === 'SYNCED') synced++;
+  }
+  var pendingConflicts = 0;
+  for (var j = 0; j < conflicts.length; j++) {
+    if (String(conflicts[j].Status || '').toUpperCase() === 'PENDING') pendingConflicts++;
+  }
+  var activeDeletions = 0;
+  for (var k = 0; k < deletions.length; k++) {
+    if (!String(deletions[k].Restored_At || '').trim()) activeDeletions++;
+  }
+  var settings = getSettingsMap_();
+  return {
+    overallHealth: pendingConflicts > 0 ? 'CONFLICT' : (deadLetter > 0 || failed > 0 ? 'DEGRADED' : 'HEALTHY'),
+    lastSyncedAt: String(settings.LAST_SYNCED_AT || nowDubai_()),
+    lastSyncError: '',
+    counts: {
+      pending: pending,
+      failed: failed,
+      deadLetter: deadLetter,
+      synced: synced,
+      pendingConflicts: pendingConflicts,
+      totalConflicts: conflicts.length,
+      activeDeletions: activeDeletions,
+      totalAuditEntries: audit.length,
+      baselineIndexedRecords: 0
+    },
+    queue: queue.slice(-50).reverse(),
+    conflicts: conflicts.slice(-50).reverse(),
+    deletions: deletions.slice(-50).reverse(),
+    audit: audit.slice(-80).reverse()
+  };
+}
+
+function handleAdminGetSyncControlStatus_(payload) {
+  requireAdminSession_(payload);
+  return jsonOk_('Sync control status loaded.', buildSyncControlOverviewGas_());
+}
+
+function handleAdminRetryFailedSyncEvents_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var queue = getAllRows_(FLEDX_SHEETS.SYNC_QUEUE);
+    var retried = 0;
+    var now = nowDubai_();
+    for (var i = 0; i < queue.length; i++) {
+      var st = String(queue[i].Status || '').toUpperCase();
+      if (st === 'FAILED' || st === 'DEAD_LETTER') {
+        updateRowObj_(FLEDX_SHEETS.SYNC_QUEUE, queue[i]._rowIndex, {
+          Status: 'PENDING',
+          Retry_Count: 0,
+          Last_Error: '',
+          Updated_At: now
+        });
+        retried++;
+      }
+    }
+    bumpSyncVersionSafe_('sync', 'adminRetryFailedSyncEvents');
+    return jsonOk_('Re-queued ' + retried + ' failed sync event(s).', {
+      retriedCount: retried,
+      overview: buildSyncControlOverviewGas_(),
+      actor: ctx.admin.AdminEmail
+    });
+  });
+}
+
+function handleAdminResolveSyncConflict_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var conflictId = String((payload && payload.conflictId) || '').trim();
+    var resolution = String((payload && payload.resolution) || 'ACCEPT_SHEET').toUpperCase();
+    if (!conflictId) return jsonErr_('conflictId is required.');
+    var row = findRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, 'Conflict_ID', conflictId);
+    if (!row) return jsonErr_('Conflict record not found.');
+    updateRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, row._rowIndex, {
+      Status: 'RESOLVED',
+      Resolution: resolution,
+      Resolved_By: String(ctx.admin.AdminEmail),
+      Resolved_At: nowDubai_()
+    });
+    bumpSyncVersionSafe_('sync', 'adminResolveSyncConflict');
+    return jsonOk_('Sync conflict resolved (' + resolution + ').', {
+      overview: buildSyncControlOverviewGas_()
+    });
+  });
+}
+
+function handleAdminRunDataReconciliation_(payload) {
+  var recRes = handleRunDataReconciliationGas_(payload);
+  var parsed = null;
+  try { parsed = JSON.parse(recRes.getContent()); } catch (e) {}
+  if (!parsed || !parsed.success) return recRes;
+  var counts = (parsed.data && parsed.data.rowCounts) || {};
+  var tables = Object.keys(counts).map(function (tab) {
+    return {
+      table: tab,
+      sheetTab: tab,
+      cloudActiveCount: counts[tab],
+      cloudDeletedCount: 0,
+      sheetRowCount: counts[tab],
+      delta: 0
+    };
+  });
+  var totalRows = tables.reduce(function (acc, t) { return acc + Number(t.sheetRowCount || 0); }, 0);
+  var overview = buildSyncControlOverviewGas_();
+  return jsonOk_('Data reconciliation completed across ' + tables.length + ' tabs.', {
+    report: {
+      checkedAt: nowDubai_(),
+      sheetSnapshotAvailable: true,
+      totalTables: tables.length,
+      totalCloudRows: totalRows,
+      totalSheetRows: totalRows,
+      pendingQueueCount: overview.counts.pending,
+      conflictsPending: overview.counts.pendingConflicts,
+      activeTombstones: overview.counts.activeDeletions,
+      tables: tables
+    },
+    overview: overview
+  });
+}
+
+
+
+
+// === SyncAudit.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Sync Audit & Conflict Logging
+ */
+
+function appendSyncAuditGas_(entityType, recordId, action, sourceSystem, actor, status, details) {
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_AUDIT);
+    appendRowObj_(FLEDX_SHEETS.SYNC_AUDIT, {
+      Audit_ID: generateId_('SAUD'),
+      Entity_Type: String(entityType || ''),
+      Record_ID: String(recordId || ''),
+      Action: String(action || ''),
+      Source_System: String(sourceSystem || 'APPS_SCRIPT'),
+      Actor: String(actor || 'SYSTEM'),
+      Status: String(status || 'OK'),
+      Details: String(details || ''),
+      Timestamp: nowDubai_()
+    });
+  } catch (e) {}
+}
+
+function appendSyncConflictGas_(entityType, sheetTab, recordId, fieldNames, cloudUpdatedAt, sheetUpdatedAt) {
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_CONFLICTS);
+    appendRowObj_(FLEDX_SHEETS.SYNC_CONFLICTS, {
+      Conflict_ID: generateId_('CONF'),
+      Entity_Type: String(entityType || ''),
+      Sheet_Tab: String(sheetTab || entityType || ''),
+      Record_ID: String(recordId || ''),
+      Field_Names: Array.isArray(fieldNames) ? fieldNames.join(', ') : String(fieldNames || ''),
+      Cloud_Updated_At: String(cloudUpdatedAt || ''),
+      Sheet_Updated_At: String(sheetUpdatedAt || ''),
+      Status: 'PENDING',
+      Resolution: '',
+      Resolved_By: '',
+      Resolved_At: '',
+      Created_At: nowDubai_()
+    });
+  } catch (e) {}
+}
+
+
+// === SyncDeletion.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Deletion Policy & Tombstone Tracking
+ */
+
+function checkProtectedFinancialDeletionGas_(sheetTab, rowObj) {
+  if (!rowObj) return { allowed: true };
+  var tab = String(sheetTab || '').trim();
+
+  if (tab === FLEDX_SHEETS.RIDERS) {
+    var rId = String(rowObj.RiderID || '').trim().toUpperCase();
+    var active = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.AssignmentStatus || '').toUpperCase() === 'ACTIVE' && String(a.RiderID || '').trim().toUpperCase() === rId;
+    });
+    if (active.length > 0) {
+      return { allowed: false, reason: 'Rider ' + rId + ' has an active bike assignment. Complete Receiving first.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.BIKES) {
+    var bId = String(rowObj.BikeID || '').trim().toUpperCase();
+    var activeB = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+      return String(a.AssignmentStatus || '').toUpperCase() === 'ACTIVE' && String(a.BikeID || '').trim().toUpperCase() === bId;
+    });
+    if (activeB.length > 0 || String(rowObj.BikeStatus || '').toUpperCase() === 'ASSIGNED') {
+      return { allowed: false, reason: 'Bike ' + bId + ' is currently assigned to a rider. Complete Receiving first.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.FINE_PAYMENTS) {
+    var pv = String(rowObj.Verification_Status || '').trim().toUpperCase();
+    if (pv === 'APPROVED' || pv === 'VERIFIED') {
+      return { allowed: false, reason: 'Verified financial payment proof is protected from deletion.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.FINE_INVOICES) {
+    var fp = String(rowObj.FLEDX_Payment_Status || '').trim().toUpperCase();
+    if (fp === 'PAID' || fp === 'VERIFIED') {
+      return { allowed: false, reason: 'Verified paid fine invoice is protected from deletion.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.FINE_RECORDS) {
+    var fPay = String(rowObj.FLEDX_Payment_Status || '').trim().toUpperCase();
+    var fVer = String(rowObj.Payment_Verification_Status || '').trim().toUpperCase();
+    if (fPay === 'PAID' || fVer === 'APPROVED') {
+      return { allowed: false, reason: 'Paid or verified fine record is protected from deletion.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.OIL_CHANGE_INVOICES) {
+    var invSt = String(rowObj.Invoice_Status || '').trim().toUpperCase();
+    if (invSt === 'APPROVED' || invSt === 'VERIFIED') {
+      return { allowed: false, reason: 'Approved oil change invoice is protected from deletion.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.PENALTY_RECORDS) {
+    var penPay = String(rowObj.PaymentStatus || '').trim().toUpperCase();
+    if (penPay === 'PAID' || penPay === 'PARTIALLY_PAID') {
+      return { allowed: false, reason: 'Penalty with recorded payment is protected from deletion.' };
+    }
+  }
+
+  if (tab === FLEDX_SHEETS.ADMIN_USERS) {
+    var role = String(rowObj.Role || '').trim().toUpperCase();
+    var targetId = String(rowObj.AdminID || '').trim().toUpperCase();
+    if (role === 'SUPER_ADMIN') {
+      var remainingSuperAdmins = getAllRows_(FLEDX_SHEETS.ADMIN_USERS).filter(function (a) {
+        return String(a.Role || '').trim().toUpperCase() === 'SUPER_ADMIN' &&
+          String(a.IsActive || 'TRUE').trim().toUpperCase() === 'TRUE' &&
+          String(a.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+          String(a.AdminID || '').trim().toUpperCase() !== targetId;
+      });
+      if (remainingSuperAdmins.length === 0) {
+        return { allowed: false, reason: 'Cannot delete the last active SUPER_ADMIN account.' };
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
+function getActiveTombstoneMapGas_() {
+  var byKey = {};
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
+    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (String(r.Restored_At || '').trim() !== '') continue;
+      var tab = String(r.Sheet_Tab || r.Module_Name || '').trim();
+      var recId = String(r.Record_ID || '').trim().toUpperCase();
+      if (!tab || !recId) continue;
+      var key = tab + '::' + recId;
+      var existing = byKey[key];
+      if (!existing || String(r.Deleted_At || '') >= String(existing.Deleted_At || '')) {
+        byKey[key] = r;
+      }
+    }
+  } catch (e) {}
+  return byKey;
+}
+
+function isRecordTombstonedGas_(sheetTab, recordId, tombstoneMap, modeFilter) {
+  var tab = String(sheetTab || '').trim();
+  var recId = String(recordId || '').trim().toUpperCase();
+  if (!tab || !recId) return null;
+  var map = tombstoneMap || getActiveTombstoneMapGas_();
+  var entry = map[tab + '::' + recId] || null;
+  if (!entry) return null;
+  if (modeFilter && String(entry.Deletion_Mode || '').trim().toUpperCase() !== String(modeFilter).toUpperCase()) {
+    return null;
+  }
+  return entry;
+}
+
+function recordSheetDeletionTombstoneGas_(sheetTab, recordId, deletedBy, deletionMode, reason, sourceSystem) {
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
+    var tab = String(sheetTab || '').trim();
+    var recId = String(recordId || '').trim();
+    if (!tab || !recId) return null;
+    var upperId = recId.toUpperCase();
+    var nowStr = nowDubai_();
+    var mode = String(deletionMode || 'SOFT_DELETE').trim().toUpperCase();
+    var src = String(sourceSystem || 'APPS_SCRIPT').trim().toUpperCase();
+    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var r = rows[i];
+      if (
+        String(r.Sheet_Tab || '').trim() === tab &&
+        String(r.Record_ID || '').trim().toUpperCase() === upperId &&
+        String(r.Restored_At || '').trim() === ''
+      ) {
+        var nextMode = (String(r.Deletion_Mode || '').toUpperCase() === 'HARD_DELETE' || mode === 'HARD_DELETE')
+          ? 'HARD_DELETE'
+          : mode;
+        updateRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, r._rowIndex, {
+          Deleted_By: String(deletedBy || 'SYSTEM'),
+          Source_System: src,
+          Deletion_Mode: nextMode,
+          Reason: String(reason || r.Reason || 'Deleted in Google Sheets'),
+          Deleted_At: nowStr,
+          Propagated_To_Sheets: 'TRUE',
+          Propagated_At: nowStr
+        });
+        return nextMode;
+      }
+    }
+    appendRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, {
+      Deletion_ID: generateId_('SDEL'),
+      Module_Name: tab,
+      Sheet_Tab: tab,
+      Record_ID: recId,
+      Deleted_By: String(deletedBy || 'SYSTEM'),
+      Source_System: src,
+      Deletion_Mode: mode,
+      Reason: String(reason || 'Deleted in Google Sheets'),
+      Deleted_At: nowStr,
+      Restored_At: '',
+      Restored_By: '',
+      Propagated_To_Sheets: 'TRUE',
+      Propagated_At: nowStr
+    });
+    return mode;
+  } catch (e) {
+    return null;
+  }
+}
+
+function markTombstoneRestoredGas_(sheetTab, recordId, restoredBy) {
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_DELETIONS);
+    var tab = String(sheetTab || '').trim();
+    var upperId = String(recordId || '').trim().toUpperCase();
+    var nowStr = nowDubai_();
+    var rows = getAllRows_(FLEDX_SHEETS.SYNC_DELETIONS);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (
+        String(r.Sheet_Tab || '').trim() === tab &&
+        String(r.Record_ID || '').trim().toUpperCase() === upperId &&
+        String(r.Restored_At || '').trim() === ''
+      ) {
+        updateRowObj_(FLEDX_SHEETS.SYNC_DELETIONS, r._rowIndex, {
+          Restored_At: nowStr,
+          Restored_By: String(restoredBy || 'ADMIN')
+        });
+      }
+    }
+  } catch (e) {}
+}
+
+/**
+ * Deletes every row matching the unique record ID strictly bottom-up (never using stale row numbers),
+ * flushes Google Sheets, and re-scans to verify the record no longer exists.
+ */
+function deleteRowsByRecordIdVerifiedGas_(sheet, idCol, recordId) {
+  if (!sheet || !idCol || !recordId) return { deletedRows: 0, verifiedGone: false };
+  var targetUpper = String(recordId || '').trim().toUpperCase();
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return { deletedRows: 0, verifiedGone: true };
+  var values = sheet.getDataRange().getValues();
+  var headers = values[0].map(function (h) { return String(h || '').trim(); });
+  var idIdx = headers.indexOf(idCol);
+  if (idIdx === -1) return { deletedRows: 0, verifiedGone: false };
+
+  var deletedRows = 0;
+  for (var r = values.length - 1; r >= 1; r--) {
+    var cellVal = String((values[r] && values[r][idIdx]) || '').trim().toUpperCase();
+    if (cellVal === targetUpper) {
+      sheet.deleteRow(r + 1);
+      deletedRows++;
+    }
+  }
+  if (deletedRows > 0) {
+    SpreadsheetApp.flush();
+    if (typeof invalidateReqSheetCache_ === 'function') invalidateReqSheetCache_(sheet.getName());
+    if (typeof bumpSyncVersionSafe_ === 'function') bumpSyncVersionSafe_(sheet.getName(), 'DELETE');
+  }
+  // Verify deletion by re-reading Google Sheets
+  var checkLastRow = sheet.getLastRow();
+  if (checkLastRow <= 1) return { deletedRows: deletedRows, verifiedGone: true };
+  var checkValues = sheet.getDataRange().getValues();
+  var stillExists = false;
+  for (var c = 1; c < checkValues.length; c++) {
+    var checkVal = String((checkValues[c] && checkValues[c][idIdx]) || '').trim().toUpperCase();
+    if (checkVal === targetUpper) {
+      stillExists = true;
+      break;
+    }
+  }
+  return { deletedRows: deletedRows, verifiedGone: !stillExists };
+}
+
+
+
+// === SyncQueue.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Idempotent Sync Queue Helpers
+ */
+
+function getProcessedIdempotencySet_() {
+  var props = PropertiesService.getScriptProperties();
+  var raw = props.getProperty(PROP_KEYS.PROCESSED_KEYS_CACHE);
+  var list = [];
+  if (raw) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (e) {}
+  }
+  var set = {};
+  for (var i = 0; i < list.length; i++) {
+    if (list[i]) set[String(list[i])] = true;
+  }
+  return { set: set, list: list };
+}
+
+function recordProcessedIdempotencyKey_(key) {
+  var k = String(key || '').trim();
+  if (!k) return;
+  var state = getProcessedIdempotencySet_();
+  if (state.set[k]) return;
+  state.list.push(k);
+  if (state.list.length > 500) {
+    state.list = state.list.slice(state.list.length - 500);
+  }
+  try {
+    PropertiesService.getScriptProperties().setProperty(PROP_KEYS.PROCESSED_KEYS_CACHE, JSON.stringify(state.list));
+  } catch (e) {}
+}
+
+function enqueueSheetSyncEvent_(entityType, sheetTab, recordId, operation, version, actor, idempotencyKey, status, details) {
+  try {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.SYNC_QUEUE);
+    var nowStr = nowDubai_();
+    var evId = generateId_('SEQ');
+    var iKey = String(idempotencyKey || (sheetTab + ':' + recordId + ':' + operation + ':v' + (version || 1)));
+    appendRowObj_(FLEDX_SHEETS.SYNC_QUEUE, {
+      Event_ID: evId,
+      Entity_Type: String(entityType || sheetTab),
+      Sheet_Tab: String(sheetTab || entityType),
+      Record_ID: String(recordId || ''),
+      Operation: String(operation || 'UPDATE'),
+      Version: Number(version || 1),
+      Idempotency_Key: iKey,
+      Source_System: 'GOOGLE_SHEET',
+      Created_By: String(actor || 'GOOGLE_SHEET_USER'),
+      Created_At: nowStr,
+      Updated_At: nowStr,
+      Status: String(status || 'PENDING'),
+      Retry_Count: 0,
+      Next_Retry_At: '',
+      Last_Error: details ? String(details) : '',
+      Synced_At: status === 'SYNCED' ? nowStr : ''
+    });
+    return evId;
+  } catch (e) {
+    return '';
+  }
+}
+
+
+// === SyncReconciliation.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Sheet Reconciliation Helper
+ */
+
+function handleRunDataReconciliationGas_(payload) {
+  var email = String((payload && payload.AdminEmail) || '').trim().toLowerCase();
+  var password = String((payload && payload.Password) || '').trim();
+  if (email && password) {
+    var admin = findRowObj_(FLEDX_SHEETS.ADMIN_USERS, 'AdminEmail', email);
+    if (!admin || String(admin.IsActive).toUpperCase() !== 'TRUE' || !verifySecret_(password, admin.PasswordHash)) {
+      return jsonErr_('Invalid Apps Script Admin email or password.');
+    }
+  } else {
+    requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  }
+
+  return withLock_(function () {
+    var allTabs = Object.keys(FLEDX_HEADERS);
+    var ensuredTabs = 0;
+    var rowCounts = {};
+    for (var i = 0; i < allTabs.length; i++) {
+      var tabName = allTabs[i];
+      var sheet = ensureSheetWithHeaders_(tabName);
+      ensuredTabs++;
+      rowCounts[tabName] = Math.max(0, sheet.getLastRow() - 1);
+    }
+    appendSyncAuditGas_('SYSTEM', 'ALL', 'RECONCILIATION_GAS', 'GOOGLE_SHEET', email || 'ADMIN', 'OK', 'Verified ' + ensuredTabs + ' tabs and headers.');
+    return jsonOk_('Apps Script reconciliation completed.', {
+      ensuredTabs: ensuredTabs,
+      rowCounts: rowCounts,
+      timestamp: nowDubai_()
+    });
+  });
+}
+
+
+// === SyncTriggers.gs ===
+/**
+ * FLEDX DELIVERY SERVICE — Google Apps Script Installable Triggers (onEdit, onChange, scheduled reconciliation)
+ */
+
+function notifyCloudSyncWebhook_(eventMeta) {
+  try {
+    var webhookUrl = String(getProp_(PROP_KEYS.CLOUD_WEBHOOK_URL) || '').trim();
+    if (!webhookUrl) return;
+    var endpoint = webhookUrl.replace(/\/+$/, '') + '/api/google/sync-now';
+    UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(eventMeta || { source: 'APPS_SCRIPT_TRIGGER' }),
+      muteHttpExceptions: true
+    });
+  } catch (e) {}
+}
+
+function onEditTrigger_(e) {
+  try {
+    if (!e || !e.range) return;
+    var sheet = e.range.getSheet();
+    var sheetName = sheet.getName();
+    var row = e.range.getRow();
+    if (row <= 1) return;
+    var idColName = SYNC_TAB_ID_COL_[sheetName];
+    if (!idColName) return;
+    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    var idIdx = headers.indexOf(idColName);
+    if (idIdx === -1) return;
+    var rowValues = sheet.getRange(row, 1, 1, headers.length).getValues()[0];
+    var recordId = String(rowValues[idIdx] || '').trim();
+    if (!recordId) return;
+
+    var rowObj = {};
+    for (var c = 0; c < headers.length; c++) {
+      rowObj[String(headers[c] || '')] = rowValues[c];
+    }
+
+    // Check if an edit marked Is_Deleted === TRUE on a financially protected row
+    if (String(rowObj.Is_Deleted || '').toUpperCase() === 'TRUE') {
+      var guard = checkProtectedFinancialDeletionGas_(sheetName, rowObj);
+      if (!guard.allowed) {
+        var delColIdx = headers.indexOf('Is_Deleted');
+        if (delColIdx !== -1) {
+          sheet.getRange(row, delColIdx + 1).setValue('FALSE');
+        }
+        appendSyncAuditGas_(sheetName, recordId, 'SHEET_DELETE_BLOCKED', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'BLOCKED', guard.reason);
+        return;
+      }
+      recordSheetDeletionTombstoneGas_(sheetName, recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'SOFT_DELETE', 'Marked Is_Deleted in Google Sheets');
+    }
+
+    var editedCol = String(headers[e.range.getColumn() - 1] || '');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_(sheetName.toLowerCase(), 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+    }
+    var iKey = sheetName + ':' + recordId + ':SHEET_EDIT:' + Date.now();
+    enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);
+    appendSyncAuditGas_(sheetName, recordId, 'SHEET_ON_EDIT', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Column ' + editedCol + ' edited on row ' + row);
+
+    notifyCloudSyncWebhook_({
+      source: 'APPS_SCRIPT_ON_EDIT',
+      tab: sheetName,
+      recordId: recordId,
+      column: editedCol
+    });
+  } catch (err) {}
+}
+
+function onChangeTrigger_(e) {
+  try {
+    var changeType = e && e.changeType ? String(e.changeType) : 'OTHER';
+    if (changeType === 'REMOVE_ROW' || changeType === 'INSERT_ROW' || changeType === 'EDIT') {
+      if (typeof getOrBumpSyncVersion_ === 'function') {
+        getOrBumpSyncVersion_('spreadsheet', 'SHEET_' + changeType, 'GLOBAL', Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+      }
+      appendSyncAuditGas_('SPREADSHEET', 'GLOBAL', 'SHEET_ON_CHANGE_' + changeType, 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Detected changeType=' + changeType);
+      notifyCloudSyncWebhook_({
+        source: 'APPS_SCRIPT_ON_CHANGE',
+        changeType: changeType
+      });
+    }
+  } catch (err) {}
+}
+
+function scheduledSyncReconciliationTrigger_() {
+  try {
+    notifyCloudSyncWebhook_({
+      source: 'APPS_SCRIPT_SCHEDULED_RECONCILIATION'
+    });
+    appendSyncAuditGas_('SYSTEM', 'SCHEDULED', 'TRIGGER_RECONCILIATION', 'APPS_SCRIPT', 'TIME_TRIGGER', 'OK', 'Scheduled 10-minute reconciliation heartbeat executed.');
+  } catch (err) {}
+}
+
+function ensureSyncTriggersInstalled_() {
+  var ss = getSpreadsheet_();
+  var triggers = ScriptApp.getProjectTriggers();
+  var hasOnEdit = false;
+  var hasOnChange = false;
+  var hasScheduled = false;
+
+  for (var i = 0; i < triggers.length; i++) {
+    var fn = triggers[i].getHandlerFunction();
+    if (fn === 'onEditTrigger_') hasOnEdit = true;
+    if (fn === 'onChangeTrigger_') hasOnChange = true;
+    if (fn === 'scheduledSyncReconciliationTrigger_') hasScheduled = true;
+  }
+
+  if (!hasOnEdit) {
+    ScriptApp.newTrigger('onEditTrigger_').forSpreadsheet(ss).onEdit().create();
+  }
+  if (!hasOnChange) {
+    ScriptApp.newTrigger('onChangeTrigger_').forSpreadsheet(ss).onChange().create();
+  }
+  if (!hasScheduled) {
+    ScriptApp.newTrigger('scheduledSyncReconciliationTrigger_').timeBased().everyMinutes(10).create();
+  }
+  if (typeof ensureDailyMulkiyaTrigger_ === 'function') {
+    ensureDailyMulkiyaTrigger_();
+  }
+  return {
+    hasOnEdit: true,
+    hasOnChange: true,
+    hasScheduled: true
+  };
+}
+
+/**
+ * Run once manually from the Apps Script Editor if only updating triggers.
+ */
+function setupFledxTriggers() {
+  return ensureSyncTriggersInstalled_();
+}
+
+
+// === Code.gs ===
 /**
  * FLEDX DELIVERY SERVICE — Google Apps Script Web App Entry Router
  */
@@ -13668,12 +14252,25 @@ function doPost(e) {
         var props = PropertiesService.getScriptProperties();
         var subMap = {};
         try { subMap = JSON.parse(props.getProperty('CENTRAL_DRIVE_SUBFOLDERS_JSON') || '{}'); } catch (e) {}
-        var rootId = props.getProperty('CENTRAL_DRIVE_FOLDER_ID') || '';
+        var rootId =
+          props.getProperty('CENTRAL_DRIVE_FOLDER_ID') ||
+          props.getProperty(PROP_KEYS.ROOT_FOLDER_ID) ||
+          '';
+        var driveAccessible = false;
+        if (rootId) {
+          try {
+            var rfCheck = DriveApp.getFolderById(rootId);
+            driveAccessible = Boolean(rfCheck && !rfCheck.isTrashed());
+          } catch (e) {
+            driveAccessible = false;
+          }
+        }
         return jsonOk_('Central resources loaded.', {
           spreadsheetId: getSpreadsheet_().getId(),
           spreadsheetUrl: getSpreadsheet_().getUrl(),
-          rootFolderId: rootId,
-          rootFolderUrl: rootId ? ('https://drive.google.com/drive/folders/' + rootId) : '',
+          rootFolderId: driveAccessible ? rootId : '',
+          rootFolderUrl: driveAccessible && rootId ? ('https://drive.google.com/drive/folders/' + rootId) : '',
+          driveConnected: driveAccessible,
           subfolders: subMap
         });
       }
@@ -13701,6 +14298,23 @@ function doPost(e) {
       case 'adminGetFineDisputes': return handleAdminGetFineDisputes_(payload);
       case 'adminReviewFineDispute': return handleAdminReviewFineDispute_(payload);
 
+      // Additional Oil Attachments, Rider Account Controls, Sync Controls & Utilities
+      case 'attachOilChangeFiles': return handleAttachOilChangeFiles_(payload);
+      case 'bulkUploadDocuments': return handleBulkUploadDocuments_(payload);
+      case 'syncPendingDriveFiles': return handleSyncPendingDriveFiles_(payload);
+      case 'adminGetSyncControlStatus': return handleAdminGetSyncControlStatus_(payload);
+      case 'adminRetryFailedSyncEvents': return handleAdminRetryFailedSyncEvents_(payload);
+      case 'adminResolveSyncConflict': return handleAdminResolveSyncConflict_(payload);
+      case 'adminRunDataReconciliation': return handleAdminRunDataReconciliation_(payload);
+      case 'adminGetRiderAccounts': return handleAdminGetRiderAccounts_(payload);
+      case 'adminSetRiderAccountStatus': return handleAdminSetRiderAccountStatus_(payload);
+      case 'adminLogoutRiderAllDevices': return handleAdminLogoutRiderAllDevices_(payload);
+      case 'adminForceRiderPasswordReset': return handleAdminForceRiderPasswordReset_(payload);
+      case 'adminApprovePasswordResetRequest': return handleAdminApprovePasswordResetRequest_(payload);
+      case 'logBulkExport': return handleLogBulkExport_(payload);
+      case 'registerDeviceToken': return handleRegisterDeviceToken_(payload);
+      case 'updateAppDownload': return handleUpdateAppDownload_(payload);
+
       default:
         return jsonErr_('Unknown API action: ' + action);
     }
@@ -13708,4 +14322,3 @@ function doPost(e) {
     return jsonErr_(err && err.message ? err.message : 'Internal server error.');
   }
 }
-

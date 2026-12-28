@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isStaticOrExternalGasBackend, resolveDefaultApiEndpoint } from '../utils/appRouting.ts';
-import { invalidateFledxReadCache } from '../utils/gasCache.ts';
+import { getTargetedInvalidationActions, invalidateFledxReadCache } from '../utils/gasCache.ts';
 import { isSafeReadAction } from '../utils/startupResilience.ts';
 
 export type RealtimeConnectionStatus = 'LIVE' | 'SYNCING' | 'RECONNECTING' | 'OFFLINE';
@@ -19,7 +19,7 @@ export interface RealtimeChangePayload {
 
 const BROADCAST_CHANNEL_NAME = 'fledx_realtime_sync_v1';
 const LOCAL_STORAGE_PING_KEY = 'fledx_sync_ping_v1';
-const GAS_VERSION_POLL_MS = 6000;
+const GAS_VERSION_POLL_MS = 12000;
 const EXPRESS_VERSION_POLL_MS = 3000;
 const LONG_REF_CLEAR_ACTIONS = new Set(['manageDropdowns', 'updateSettings', 'adminSavePart', 'FULL_RESYNC']);
 
@@ -175,10 +175,7 @@ export function useRealtimeSync(
     setStatus('SYNCING');
     const evtAction = String(evt?.action || '');
     const clearsLongRef = Boolean(evtAction && LONG_REF_CLEAR_ACTIONS.has(evtAction));
-    const targetedActions =
-      evtAction === 'sendChatMessage' || evtAction === 'sendAdminMessage'
-        ? ['getMyConversation', 'getAllConversations']
-        : undefined;
+    const targetedActions = getTargetedInvalidationActions(evtAction, evt?.module);
     invalidateFledxReadCache(clearsLongRef, targetedActions, !clearsLongRef && !targetedActions);
     Promise.resolve(callbackRef.current(evt))
       .catch(() => {})
@@ -320,7 +317,8 @@ export function useRealtimeSync(
       if (isGasMode && gasVersionUnsupported) return;
       if (versionCheckInFlight) return;
       const now = Date.now();
-      if (!force && now - lastVersionCheckAt < 1800) return;
+      const minGapMs = isGasMode ? 4000 : 1800;
+      if (!force && now - lastVersionCheckAt < minGapMs) return;
 
       versionCheckInFlight = true;
       lastVersionCheckAt = now;

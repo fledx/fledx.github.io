@@ -206,6 +206,11 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
   const [confirmAction, setConfirmAction] = useState<PendingAction>(null);
   const [showWorkspaceTools, setShowWorkspaceTools] = useState(false);
   const [showErrorLogs, setShowErrorLogs] = useState(false);
+  const [directDriveInfo, setDirectDriveInfo] = useState<{
+    rootFolderId: string;
+    rootFolderUrl: string;
+    subfoldersCount: number;
+  }>({ rootFolderId: '', rootFolderUrl: '', subfoldersCount: 0 });
   const bridgeFormDirtyRef = useRef(false);
 
   const applyServerState = (data: unknown, forceHydrateBridgeInputs = false) => {
@@ -253,16 +258,23 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
     (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
     isUsingAppsScriptBackend();
 
-  const buildDirectGasState = (lastSyncedLabel?: string) => {
+  const buildDirectGasState = (
+    lastSyncedLabel?: string,
+    driveOverride?: { rootFolderId?: string; rootFolderUrl?: string }
+  ) => {
     const gasUrl = getApiEndpoint();
     const sheetId = existingSheetId || '1VqPmA_P8tn2XsDZEegXUuKRbo4wGNStilxuPuduVIaQ';
+    const rootFolderId = driveOverride?.rootFolderId ?? directDriveInfo.rootFolderId;
+    const rootFolderUrl =
+      driveOverride?.rootFolderUrl ??
+      (rootFolderId ? `https://drive.google.com/drive/folders/${rootFolderId}` : directDriveInfo.rootFolderUrl);
     return {
       config: {
         spreadsheetName: 'FLEDX_Rider_Management_DB (Live Apps Script)',
         spreadsheetId: sheetId,
         spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
-        rootFolderId: '',
-        rootFolderUrl: '',
+        rootFolderId,
+        rootFolderUrl,
         lastSyncedAt: lastSyncedLabel || syncConfig?.lastSyncedAt || 'Live 24/7 Direct Sheet',
         connectedEmail: googleUserEmail || 'admin@fledx.ae',
         appsScriptUrl: gasUrl,
@@ -273,7 +285,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
       runtime: {
         syncState: 'CONNECTED' as const,
         spreadsheetName: 'FLEDX_Rider_Management_DB (Live Apps Script)',
-        driveConfigured: true,
+        driveConfigured: Boolean(rootFolderId),
         hasLiveOAuthToken: isGoogleTokenValid(),
         hasAppsScriptUrl: true,
         permanentSaved: true,
@@ -290,10 +302,28 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
     try {
       if (isDirectGasMode()) {
         applyServerState(buildDirectGasState(), !bridgeFormDirtyRef.current);
-        const settingsRes = await callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin');
-        if (settingsRes?.success) {
+        const [settingsRes, centralRes] = await Promise.all([
+          callFledxApi<Array<Record<string, unknown>>>('getSettings', {}, 'admin'),
+          callFledxApi<{
+            rootFolderId?: string;
+            rootFolderUrl?: string;
+            subfolders?: Record<string, string>;
+          }>('getCentralResources', {}, 'admin'),
+        ]);
+        const nextDrive = {
+          rootFolderId: String(centralRes?.data?.rootFolderId || '').trim(),
+          rootFolderUrl: String(centralRes?.data?.rootFolderUrl || '').trim(),
+          subfoldersCount: centralRes?.data?.subfolders ? Object.keys(centralRes.data.subfolders).length : 0,
+        };
+        if (centralRes?.success) {
+          setDirectDriveInfo(nextDrive);
+        }
+        if (settingsRes?.success || centralRes?.success) {
           applyServerState(
-            buildDirectGasState(`Live (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`),
+            buildDirectGasState(
+              `Live (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`,
+              centralRes?.success ? nextDrive : undefined
+            ),
             !bridgeFormDirtyRef.current
           );
         }
@@ -479,11 +509,22 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
     try {
       if (isDirectGasMode()) {
         const gasUrl = getApiEndpoint();
-        const [getRes, authRes, ddRes] = await Promise.all([
+        const [getRes, authRes, ddRes, centralRes] = await Promise.all([
           fetch(gasUrl).then((r) => r.json()).catch(() => null),
           callFledxApi<Record<string, unknown>>('validateAdminSession', {}, 'admin'),
           callFledxApi<Record<string, unknown>>('getDropdownData'),
+          callFledxApi<{
+            rootFolderId?: string;
+            rootFolderUrl?: string;
+            subfolders?: Record<string, string>;
+          }>('getCentralResources', {}, 'admin'),
         ]);
+        const rootFolderId = String(centralRes?.data?.rootFolderId || '').trim();
+        const rootFolderUrl = String(centralRes?.data?.rootFolderUrl || '').trim();
+        const subfoldersCount = centralRes?.data?.subfolders ? Object.keys(centralRes.data.subfolders).length : 0;
+        if (centralRes?.success) {
+          setDirectDriveInfo({ rootFolderId, rootFolderUrl, subfoldersCount });
+        }
         const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         const checks: ConnectionCheckItem[] = [
           {
@@ -510,15 +551,30 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
               ? 'Google Sheet data loaded directly with 24/7 access.'
               : ddRes?.message || 'Failed to read Google Sheet dropdowns.',
           },
+          {
+            key: 'drive_folders',
+            label: 'Private Google Drive Storage Folder',
+            passed: Boolean(centralRes?.success && rootFolderId),
+            detail: rootFolderId
+              ? `Connected to Drive folder ${rootFolderId} (${subfoldersCount} subfolders).`
+              : 'Central Drive folder not linked yet — click "Setup Drive Folders Now" to create/connect it automatically via Apps Script.',
+          },
         ];
         const allOk = checks.every((c) => c.passed);
         setTestChecks(checks);
         setLastTestedAt(nowStr);
-        applyServerState(buildDirectGasState(allOk ? `Live (${nowStr})` : undefined));
+        applyServerState(
+          buildDirectGasState(
+            allOk ? `Live (${nowStr})` : undefined,
+            centralRes?.success ? { rootFolderId, rootFolderUrl } : undefined
+          )
+        );
         setStatusMsg({
           ok: allOk,
           text: allOk
-            ? 'All Apps Script & Google Sheet live connection checks passed!'
+            ? 'All Apps Script, Google Sheet & Google Drive checks passed!'
+            : !rootFolderId && authRes?.success
+            ? 'Google Sheet connected, but Google Drive folder is not linked yet. Click "Setup Drive Folders Now" below.'
             : 'Some Apps Script connection checks reported issues — see details below.',
         });
         return;
@@ -634,6 +690,47 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
     if (!action) return;
 
     const directGas = isDirectGasMode();
+    if (directGas && action.type === 'provision-drive') {
+      setBusy(true);
+      setStatusMsg(null);
+      try {
+        const res = await callFledxApi<{
+          rootFolderId?: string;
+          rootFolderUrl?: string;
+          subfolders?: Record<string, string>;
+        }>('ensureCentralDriveFolders', {}, 'admin');
+        if (res.success && res.data?.rootFolderId) {
+          const nextDrive = {
+            rootFolderId: String(res.data.rootFolderId || '').trim(),
+            rootFolderUrl:
+              String(res.data.rootFolderUrl || '').trim() ||
+              `https://drive.google.com/drive/folders/${String(res.data.rootFolderId).trim()}`,
+            subfoldersCount: res.data.subfolders ? Object.keys(res.data.subfolders).length : 0,
+          };
+          setDirectDriveInfo(nextDrive);
+          applyServerState(buildDirectGasState(undefined, nextDrive));
+          setStatusMsg({
+            ok: true,
+            text: `Google Drive connected! Root folder ${nextDrive.rootFolderId} (${nextDrive.subfoldersCount} subfolders) is ready.`,
+          });
+          await handleTestConnection();
+        } else {
+          setStatusMsg({
+            ok: false,
+            text: res.message || 'Could not initialize Google Drive folders via Apps Script.',
+          });
+        }
+      } catch (err) {
+        setStatusMsg({
+          ok: false,
+          text: err instanceof Error ? err.message : 'Google Drive setup request failed.',
+        });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     if (directGas && (action.type === 'sync-now' || action.type === 'push' || action.type === 'pull')) {
       setBusy(true);
       setStatusMsg(null);
@@ -988,9 +1085,9 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
             {statusMsg.ok ? <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" /> : <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />}
             <span className="break-words">{statusMsg.text}</span>
           </div>
-          {!statusMsg.ok && hasGoogleAuth && testChecks && (
+          {!statusMsg.ok && (hasGoogleAuth || isDirectGasMode()) && testChecks && (
             <div className="flex flex-wrap gap-2 shrink-0">
-              {testChecks.some((c) => c.key === 'required_tabs' && !c.passed) && (
+              {hasGoogleAuth && testChecks.some((c) => c.key === 'required_tabs' && !c.passed) && (
                 <button
                   type="button"
                   disabled={busy}
@@ -1041,7 +1138,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
                 <div className="min-w-0 flex-1">
                   <div className="font-bold">{chk.label}</div>
                   <div className="text-[11px] opacity-85 break-words mt-0.5">{chk.detail}</div>
-                  {!chk.passed && chk.key === 'drive_folders' && (!needsGoogleAuth || runtime?.hasLiveOAuthToken) && (
+                  {!chk.passed && chk.key === 'drive_folders' && (!needsGoogleAuth || runtime?.hasLiveOAuthToken || isDirectGasMode()) && (
                     <button
                       type="button"
                       disabled={busy}
@@ -1162,7 +1259,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
               {syncConfig?.rootFolderId
                 ? `Folder ID: ${syncConfig.rootFolderId}`
                 : runtime?.hasAppsScriptUrl
-                ? 'Configured in Apps Script Properties'
+                ? 'Not linked yet — click Setup Drive Folders'
                 : 'Not created yet — sign in with Google & setup folders'}
             </div>
             {syncConfig?.rootFolderUrl ? (
@@ -1176,7 +1273,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
                 Open Private Drive Root
               </a>
             ) : (
-              hasGoogleAuth && (
+              (hasGoogleAuth || isDirectGasMode()) && (
                 <button
                   type="button"
                   disabled={busy}
@@ -1225,7 +1322,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
           </div>
         </div>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Paste your deployed Google Apps Script Web App <code className="font-mono-num">/exec</code> URL once and click Save. It is stored permanently on the server (never auto-removed) and runs continuous 24/7 two-way sync with your Google Sheet every 20 seconds. Default bridge login: <code className="font-mono-num font-semibold">admin@fledx.ae</code> / <code className="font-mono-num font-semibold">FledxAdmin@2026</code> (leave password blank to use saved/default password).
+          Paste your deployed Google Apps Script Web App <code className="font-mono-num">/exec</code> URL once and click Save. It is stored permanently on the server (never auto-removed) and runs continuous 24/7 two-way sync with your Google Sheet. Enter your bridge Admin email (e.g. <code className="font-mono-num font-semibold">admin@fledx.ae</code>) and leave password blank to reuse the saved server password.
         </p>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div className="md:col-span-3 space-y-1">
@@ -1274,7 +1371,7 @@ export default function GoogleSheetsSyncPanel({ onSyncStateChange }: { onSyncSta
               placeholder={
                 syncConfig?.hasAppsScriptPassword
                   ? 'Saved on server (leave blank to keep)'
-                  : 'Optional (defaults to FledxAdmin@2026)'
+                  : 'Enter Admin password'
               }
               className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
             />

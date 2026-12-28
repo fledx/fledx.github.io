@@ -104,3 +104,86 @@ function handleGetDocumentSecurely_(payload) {
     Base64Data: Utilities.base64Encode(blob.getBytes())
   });
 }
+
+function handleBulkUploadDocuments_(payload) {
+  return withLock_(function () {
+    var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+    var files = Array.isArray(payload.files) ? payload.files : [];
+    if (!files.length) return jsonErr_('No files provided for bulk document upload.');
+
+    var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+    var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+    var now = nowDubai_();
+    var uploadedCount = 0;
+    var results = [];
+
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i] || {};
+      var fileName = String(f.fileName || f.FileName || ('doc_' + (i + 1))).trim();
+      var mimeType = String(f.mimeType || f.MimeType || 'application/octet-stream');
+      var b64 = String(f.base64 || f.Base64Data || '');
+      if (b64.indexOf(',') !== -1) b64 = b64.split(',')[1];
+      if (!b64) {
+        results.push({ FileName: fileName, matchedTo: '', status: 'SKIPPED_EMPTY' });
+        continue;
+      }
+
+      var upperName = fileName.toUpperCase();
+      var matchedRider = null;
+      var matchedBike = null;
+      if (f.RiderID) {
+        matchedRider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(f.RiderID).trim());
+      } else {
+        for (var r = 0; r < riders.length; r++) {
+          var rid = String(riders[r].RiderID || '').trim().toUpperCase();
+          if (rid && upperName.indexOf(rid) !== -1) { matchedRider = riders[r]; break; }
+        }
+      }
+      if (!matchedRider) {
+        for (var b = 0; b < bikes.length; b++) {
+          var reg = String(bikes[b].RegistrationNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+          if (reg && reg.length >= 3 && upperName.replace(/[^A-Z0-9]/gi, '').indexOf(reg) !== -1) {
+            matchedBike = bikes[b];
+            break;
+          }
+        }
+      }
+
+      var docType = String(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER')).toUpperCase();
+      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.RIDER_DOCS_FOLDER_ID;
+      var ownerId = matchedRider ? String(matchedRider.RiderID) : (matchedBike ? String(matchedBike.BikeID) : 'UNMATCHED');
+      var fileId = savePrivateDriveFile_(folderKey, ownerId, fileName, mimeType, b64);
+
+      appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
+        DocumentID: generateId_('DOC'),
+        RiderID: matchedRider ? String(matchedRider.RiderID) : '',
+        BikeID: matchedBike ? String(matchedBike.BikeID) : '',
+        DocumentType: docType,
+        FileName: fileName,
+        DriveFileID: fileId,
+        UploadedAt: now,
+        UploadedBy: String(ctx.admin.AdminEmail),
+        Status: 'APPROVED'
+      });
+      uploadedCount++;
+      results.push({ FileName: fileName, matchedTo: ownerId, status: 'UPLOADED' });
+    }
+
+    logActivity_('ADMIN', ctx.admin.AdminEmail, 'BULK_UPLOAD_DOCS', 'Uploaded ' + uploadedCount + ' document(s) to private Google Drive.');
+    bumpSyncVersionSafe_('documents', 'bulkUploadDocuments');
+    return jsonOk_('Uploaded ' + uploadedCount + ' document(s) to private Google Drive.', {
+      uploadedCount: uploadedCount,
+      results: results
+    });
+  });
+}
+
+function handleSyncPendingDriveFiles_(payload) {
+  requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return jsonOk_('All Apps Script uploads save directly to private Google Drive.', {
+    syncedCount: 0,
+    remainingPending: 0,
+    errors: []
+  });
+}
+
