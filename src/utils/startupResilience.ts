@@ -109,6 +109,7 @@ const SAFE_READ_ACTIONS = new Set<string>([
   'adminGetSyncControlStatus',
   'getCentralResources',
   'getCompleteBikeInventory',
+  'getDocumentSecurely',
   'getPushConfig',
 ]);
 

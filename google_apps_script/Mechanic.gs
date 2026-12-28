@@ -144,17 +144,30 @@ function handleGetOilMechanicDashboard_(payload) {
 
 function handleGetMechanicDashboard_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
   var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
-  var jobsSheet = ss.getSheetByName('Mechanic_Jobs');
-
-  var jobs = jobsSheet ? jobsSheet.getDataRange().getValues() : [];
+  var jobRows = getAllRows_(FLEDX_SHEETS.MECHANIC_JOBS);
   var myJobs = [];
-  for (var i = 1; i < jobs.length; i++) {
-    if (String(jobs[i][1]).toUpperCase() === mechId) {
-      myJobs.push({ Status: jobs[i][9] });
+  for (var i = 0; i < jobRows.length; i++) {
+    if (String(jobRows[i].MechanicID || '').trim().toUpperCase() === mechId) {
+      myJobs.push({ Status: String(jobRows[i].Status || '').trim().toUpperCase() });
     }
   }
+
+  var today = todayDubai_();
+  var attRows = getAllRows_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+  var todayAttendance = null;
+  for (var a = attRows.length - 1; a >= 0; a--) {
+    if (String(attRows[a].MechanicID || '').trim().toUpperCase() === mechId &&
+        String(attRows[a].Date || '').slice(0, 10) === today) {
+      todayAttendance = attRows[a];
+      break;
+    }
+  }
+
+  var unreadNotifs = getAllRows_(FLEDX_SHEETS.NOTIFICATIONS).filter(function (n) {
+    return String(n.RiderID || '').trim().toUpperCase() === mechId &&
+      String(n.IsRead || '').trim().toUpperCase() !== 'TRUE';
+  }).reverse();
 
   var activeDuty = findActiveMechanicDutyGas_(mechId);
 
@@ -163,6 +176,9 @@ function handleGetMechanicDashboard_(payload) {
     assigned: myJobs.filter(function(j) { return j.Status === 'ASSIGNED'; }).length,
     inProgress: myJobs.filter(function(j) { return j.Status === 'IN_PROGRESS'; }).length,
     completed: myJobs.filter(function(j) { return j.Status === 'COMPLETED'; }).length,
+    todayAttendance: todayAttendance,
+    unreadNotifications: unreadNotifs.length,
+    latestNotification: unreadNotifs[0] || null,
     activeDuty: activeDuty,
     serverTimestampMs: Date.now()
   });
@@ -236,54 +252,94 @@ function handleMechanicUpdateJob_(payload) {
 
 function handleMechanicCheckIn_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
-  var mechId = ctx.mechanic.MechanicID;
-  var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
-  var today = new Date().toISOString().slice(0, 10);
-  var nowTime = new Date().toLocaleTimeString();
-
-  sheet.appendRow([
-    'ATT-' + Date.now(),
-    mechId,
-    mechName,
-    today,
-    nowTime,
-    '',
-    '',
-    '',
-    0,
-    'ON_DUTY',
-    new Date().toISOString()
-  ]);
-
-  return jsonOk_('Clocked in successfully.', { MechanicID: mechId, Status: 'ON_DUTY' });
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var mechName = String(ctx.mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
+    var today = todayDubai_();
+    var nowTime = Utilities.formatDate(new Date(), 'Asia/Dubai', 'HH:mm:ss');
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId &&
+          String(rows[i].Date || '').slice(0, 10) === today &&
+          !String(rows[i].CheckOutTime || '').trim()) {
+        return jsonOk_('Already clocked in for today.', rows[i]);
+      }
+    }
+    var rec = {
+      AttendanceID: generateId_('ATT'),
+      MechanicID: mechId,
+      MechanicName: mechName,
+      Date: today,
+      CheckInTime: nowTime,
+      CheckOutTime: '',
+      BreakStartTime: '',
+      BreakEndTime: '',
+      DutyHours: 0,
+      Status: 'ON_DUTY',
+      CreatedAt: nowDubai_()
+    };
+    appendRowObj_(FLEDX_SHEETS.MECHANIC_ATTENDANCE, rec);
+    return jsonOk_('Clocked in successfully.', rec);
+  });
 }
 
 function handleMechanicCheckOut_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance') || ss.insertSheet('Mechanic_Attendance');
-  var mechId = ctx.mechanic.MechanicID;
-  var today = new Date().toISOString().slice(0, 10);
-  var data = sheet.getDataRange().getValues();
-
-  for (var i = data.length - 1; i >= 1; i--) {
-    if (String(data[i][1]).toUpperCase() === mechId && String(data[i][3]).slice(0, 10) === today) {
-      var row = i + 1;
-      var nowTime = new Date().toLocaleTimeString();
-      sheet.getRange(row, 6).setValue(nowTime);
-      sheet.getRange(row, 9).setValue(8.0);
-      sheet.getRange(row, 10).setValue('COMPLETED');
-      return jsonOk_('Clocked out successfully.', { MechanicID: mechId, Status: 'COMPLETED' });
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var today = todayDubai_();
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId &&
+          String(rows[i].Date || '').slice(0, 10) === today &&
+          !String(rows[i].CheckOutTime || '').trim()) {
+        var nowObj = new Date();
+        var nowTime = Utilities.formatDate(nowObj, 'Asia/Dubai', 'HH:mm:ss');
+        var startMs = parseDutyTimestampMsGas_(rows[i].CreatedAt, rows[i].Date, rows[i].CheckInTime) || nowObj.getTime();
+        var dutyHours = Math.max(0, Math.round(((nowObj.getTime() - startMs) / 3600000) * 100) / 100);
+        updateRowObj_(FLEDX_SHEETS.MECHANIC_ATTENDANCE, rows[i]._rowIndex, {
+          CheckOutTime: nowTime,
+          DutyHours: dutyHours,
+          Status: 'COMPLETED'
+        });
+        return jsonOk_('Clocked out successfully.', {
+          MechanicID: mechId,
+          CheckOutTime: nowTime,
+          DutyHours: dutyHours,
+          Status: 'COMPLETED'
+        });
+      }
     }
-  }
-  return jsonErr_('No active check-in record found.');
+    return jsonErr_('No active check-in record found.');
+  });
 }
 
 function handleMechanicBreakToggle_(payload) {
-  requireMechanicSession_(payload);
-  return jsonOk_('Break status updated.', { Status: 'ON_BREAK' });
+  var ctx = requireMechanicSession_(payload);
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var today = todayDubai_();
+    var nowTime = Utilities.formatDate(new Date(), 'Asia/Dubai', 'HH:mm:ss');
+    var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId &&
+          String(rows[i].Date || '').slice(0, 10) === today &&
+          !String(rows[i].CheckOutTime || '').trim()) {
+        var curStatus = String(rows[i].Status || '').trim().toUpperCase();
+        var goingOnBreak = curStatus !== 'ON_BREAK';
+        var nextStatus = goingOnBreak ? 'ON_BREAK' : 'ON_DUTY';
+        var updates = { Status: nextStatus };
+        if (goingOnBreak) updates.BreakStartTime = nowTime;
+        else updates.BreakEndTime = nowTime;
+        updateRowObj_(FLEDX_SHEETS.MECHANIC_ATTENDANCE, rows[i]._rowIndex, updates);
+        return jsonOk_(goingOnBreak ? 'Break started.' : 'Break ended.', { Status: nextStatus });
+      }
+    }
+    return jsonErr_('Please check in before toggling break status.');
+  });
 }
 
 function handleMechanicRequestOvertime_(payload) {
@@ -449,7 +505,7 @@ function findActiveMechanicDutyGas_(mechId) {
     var row = rows[i];
     if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
     if (String(row.Mechanic_ID || '').trim().toUpperCase() === target &&
-        String(row.Duty_Status || '').trim().toUpperCase() === 'ON DUTY') {
+        String(row.Duty_Status || '').trim().toUpperCase().replace(/_/g, ' ') === 'ON DUTY') {
       return normalizeDutyRowGas_(row);
     }
   }
@@ -1159,29 +1215,27 @@ function handleAdminSendAlertNotification_(payload) {
   var recipients = [];
 
   if (targetGroup === 'ALL_RIDERS') {
-    var ridersSheet = ss.getSheetByName('Riders');
-    if (ridersSheet) {
-      var rData = ridersSheet.getDataRange().getValues();
-      for (var i = 1; i < rData.length; i++) {
-        if (String(rData[i][10]).toUpperCase() === 'APPROVED') {
-          recipients.push(String(rData[i][0]));
-        }
+    var rRows = getAllRows_(FLEDX_SHEETS.RIDERS);
+    for (var i = 0; i < rRows.length; i++) {
+      if (String(rRows[i].Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (String(rRows[i].Status || '').trim().toUpperCase() === 'APPROVED' && rRows[i].RiderID) {
+        recipients.push(String(rRows[i].RiderID).trim().toUpperCase());
       }
     }
   } else if (targetGroup === 'SINGLE_RIDER') {
-    recipients.push(targetId);
+    if (targetId) recipients.push(targetId);
   } else if (targetGroup === 'ALL_MECHANICS') {
-    var mechSheet = ss.getSheetByName('Mechanics');
-    if (mechSheet) {
-      var mData = mechSheet.getDataRange().getValues();
-      for (var j = 1; j < mData.length; j++) {
-        if (String(mData[j][7]).toUpperCase() === 'APPROVED') {
-          recipients.push(String(mData[j][0]).toUpperCase());
-        }
+    var mRows = getAllRows_(FLEDX_SHEETS.MECHANICS);
+    for (var j = 0; j < mRows.length; j++) {
+      if (String(mRows[j].Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (String(mRows[j].Status || '').trim().toUpperCase() === 'APPROVED' &&
+          String(mRows[j].IsActive || 'TRUE').trim().toUpperCase() !== 'FALSE' &&
+          mRows[j].MechanicID) {
+        recipients.push(String(mRows[j].MechanicID).trim().toUpperCase());
       }
     }
   } else if (targetGroup === 'SINGLE_MECHANIC') {
-    recipients.push(targetId);
+    if (targetId) recipients.push(targetId);
   }
 
   var now = new Date().toISOString();

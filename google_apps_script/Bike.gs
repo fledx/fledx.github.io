@@ -121,6 +121,10 @@ function handleGetCompleteBikeInventory_(payload) {
   try { historyRows = getAllRows_(FLEDX_SHEETS.BIKE_HISTORY); } catch (e) {}
   var transferRows = [];
   try { transferRows = getAllRows_(FLEDX_SHEETS.PARKING_TRANSFERS); } catch (e) {}
+  var handoverRows = [];
+  try { handoverRows = getAllRows_(FLEDX_SHEETS.HANDOVER); } catch (e) {}
+  var receivingRows = [];
+  try { receivingRows = getAllRows_(FLEDX_SHEETS.RECEIVING); } catch (e) {}
 
   var allItems = [];
   for (var i = 0; i < bikes.length; i++) {
@@ -136,26 +140,28 @@ function handleGetCompleteBikeInventory_(payload) {
       return String(d.Status || 'OPEN').trim().toUpperCase() !== 'RESOLVED';
     });
     var damageStatus = openDamages.length > 0 ? 'OPEN_DAMAGE' : (bikeDamages.length > 0 ? 'RESOLVED' : 'NONE');
-    var latestMaint = null;
-    for (var m = maintRows.length - 1; m >= 0; m--) {
-      if (String(maintRows[m].BikeID || '').trim().toUpperCase() === bid) {
-        latestMaint = maintRows[m];
-        break;
-      }
-    }
-    var latestOil = null;
-    for (var o = oilRows.length - 1; o >= 0; o--) {
-      if (String(oilRows[o].BikeID || '').trim().toUpperCase() === bid) {
-        latestOil = oilRows[o];
-        break;
-      }
-    }
+    var bMaint = maintRows.filter(function (m) {
+      return String(m.BikeID || '').trim().toUpperCase() === bid;
+    });
+    var latestMaint = bMaint.length > 0 ? bMaint[bMaint.length - 1] : null;
+    var bOil = oilRows.filter(function (o) {
+      return String(o.Bike_ID || o.BikeID || '').trim().toUpperCase() === bid;
+    });
+    var latestOil = bOil.length > 0 ? bOil[bOil.length - 1] : null;
     var bHist = historyRows.filter(function (h) {
       return String(h.BikeID || '').trim().toUpperCase() === bid;
     }).reverse();
     var bTrans = transferRows.filter(function (t) {
       return String(t.BikeID || '').trim().toUpperCase() === bid;
     }).reverse();
+    var bHandoverCount = handoverRows.filter(function (h) {
+      return String(h.BikeID || '').trim().toUpperCase() === bid;
+    }).length;
+    var bReceivingCount = receivingRows.filter(function (rc) {
+      return String(rc.BikeID || '').trim().toUpperCase() === bid;
+    }).length;
+    var rawOilKm = latestOil ? (latestOil.Actual_Service_KM !== '' && latestOil.Actual_Service_KM !== undefined ? latestOil.Actual_Service_KM : (latestOil.Submitted_Current_KM !== undefined ? latestOil.Submitted_Current_KM : latestOil.OdometerKM)) : '';
+    var parsedOilKm = (rawOilKm !== '' && rawOilKm !== null && rawOilKm !== undefined && isFinite(Number(rawOilKm))) ? Number(rawOilKm) : null;
 
     allItems.push({
       BikeID: String(b.BikeID || ''),
@@ -165,7 +171,7 @@ function handleGetCompleteBikeInventory_(payload) {
       BikeOwner: String(b.BikeOwner || ''),
       WorkLocation: String(b.WorkLocation || ''),
       ParkingLocation: String(b.ParkingLocation || ''),
-      BikeStatus: String(b.BikeStatus || 'AVAILABLE').toUpperCase(),
+      BikeStatus: String(b.BikeStatus || 'AVAILABLE').trim().toUpperCase() || 'AVAILABLE',
       CurrentKM: Number(b.CurrentKM || 0),
       CurrentRiderID: rId,
       CurrentRiderName: String((active && active.RiderName) || (rider && rider.FullName) || ''),
@@ -173,11 +179,15 @@ function handleGetCompleteBikeInventory_(payload) {
       Project: String((rider && rider.Project) || ''),
       DamageStatus: damageStatus,
       DamageCount: openDamages.length,
-      CurrentMechanicName: String((latestMaint && (latestMaint.MechanicName || latestMaint.Mechanic_Name)) || ''),
-      CurrentRepairWork: String((latestMaint && (latestMaint.WorkDone || latestMaint.IssueDescription)) || ''),
-      LastServiceDate: String((latestOil && (latestOil.ServiceDate || latestOil.RequestDate)) || (latestMaint && latestMaint.ServiceDate) || ''),
-      LastServiceKM: (latestOil && latestOil.OdometerKM !== '') ? Number(latestOil.OdometerKM) : null,
+      CurrentMechanicName: String((latestOil && latestOil.Mechanic_Name) || (latestMaint && (latestMaint.ResolvedBy || latestMaint.ReportedBy || latestMaint.MechanicName || latestMaint.Mechanic_Name)) || ''),
+      CurrentRepairWork: String((latestMaint && (latestMaint.IssueSummary || latestMaint.ResolutionNotes || latestMaint.WorkDone || latestMaint.IssueDescription)) || (latestOil && latestOil.Service_Remarks) || ''),
+      LastServiceDate: String((latestOil && (latestOil.Service_Completion_Date || latestOil.Request_Date || latestOil.ServiceDate || latestOil.RequestDate)) || (latestMaint && (latestMaint.ResolvedAt || latestMaint.CreatedAt || latestMaint.ServiceDate)) || ''),
+      LastServiceKM: parsedOilKm,
       MulkiyaExpiry: String(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date || ''),
+      HandoverCount: bHandoverCount,
+      ReceivingCount: bReceivingCount,
+      RepairCount: bMaint.length + bOil.length,
+      TransferCount: bTrans.length,
       Damages: bikeDamages,
       Transfers: bTrans,
       History: bHist

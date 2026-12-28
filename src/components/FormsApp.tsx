@@ -356,14 +356,24 @@ export default function FormsApp() {
         callFledxApi<Array<Record<string, unknown>>>('searchBikes', { query: '' }, 'forms'),
         callFledxApi<typeof dropdowns>('getDropdownData'),
       ]);
-      if (ridersRes.success && Array.isArray(ridersRes.data)) setRidersList(ridersRes.data);
+      const loadErrors: string[] = [];
+      if (ridersRes.success && Array.isArray(ridersRes.data)) {
+        setRidersList(ridersRes.data);
+      } else if (!ridersRes.success && ridersRes.message) {
+        loadErrors.push(`Riders: ${ridersRes.message}`);
+      }
       if (bikesRes.success && Array.isArray(bikesRes.data)) {
         setAllBikes(bikesRes.data);
         setAvailableBikes(
-          bikesRes.data.filter((b) => String(b.BikeStatus || '').toUpperCase() === 'AVAILABLE')
+          bikesRes.data.filter((b) => String(b.BikeStatus || '').trim().toUpperCase() === 'AVAILABLE')
         );
+      } else if (!bikesRes.success && bikesRes.message) {
+        loadErrors.push(`Bikes: ${bikesRes.message}`);
       }
       if (ddRes.success && ddRes.data) setDropdowns(ddRes.data);
+      if (loadErrors.length > 0) {
+        showBanner(false, `Unable to load fleet data — ${loadErrors.join(' | ')}`);
+      }
     } finally {
       setLoadingData(false);
     }
@@ -1068,6 +1078,10 @@ export default function FormsApp() {
                             alt={String(r.FullName)}
                             className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0"
                             referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
+                            }}
                           />
                           <div className="min-w-0">
                             <div className="font-semibold text-sm text-[#102139] truncate">{String(r.FullName)}</div>
@@ -1105,6 +1119,10 @@ export default function FormsApp() {
                         alt={String(hSelectedRider.FullName)}
                         className="w-14 h-14 rounded-xl object-cover border-2 border-[#16C5AC] bg-white shrink-0"
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.onerror = null;
+                          e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
+                        }}
                       />
                       <div>
                         <div className="font-display font-bold text-base">{String(hSelectedRider.FullName)}</div>
@@ -1226,6 +1244,21 @@ export default function FormsApp() {
                       </option>
                     ))}
                   </select>
+                  {availableBikes.length === 0 && allBikes.length > 0 && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        No bikes are currently marked <strong>AVAILABLE</strong>. {allBikes.length} total bike
+                        {allBikes.length === 1 ? '' : 's'} exist in other statuses (ASSIGNED / PARKING / MAINTENANCE).
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('allBikes')}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0"
+                      >
+                        View All Bikes ({allBikes.length})
+                      </button>
+                    </div>
+                  )}
                   {(() => {
                     const selBike = availableBikes.find((b) => String(b.BikeID) === hForm.BikeID);
                     if (!selBike) return null;
@@ -1437,6 +1470,10 @@ export default function FormsApp() {
                             alt={String(r.FullName)}
                             className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0"
                             referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
+                            }}
                           />
                           <div className="min-w-0">
                             <div className="font-semibold text-sm text-[#102139] truncate">{String(r.FullName)}</div>
@@ -1471,6 +1508,10 @@ export default function FormsApp() {
                         alt={String(rSelectedRider.FullName)}
                         className="w-14 h-14 rounded-xl object-cover border-2 border-[#16C5AC] bg-white shrink-0"
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.onerror = null;
+                          e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
+                        }}
                       />
                       <div>
                         <div className="font-display font-bold text-base">{String(rSelectedRider.FullName)}</div>

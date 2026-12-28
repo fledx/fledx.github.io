@@ -567,6 +567,10 @@ function getAllRows_(sheetName) {
   return cloneRowListFast_(result);
 }
 
+function getSheet_(sheetName) {
+  return getSpreadsheet_().getSheetByName(sheetName);
+}
+
 function ensureSheetWithHeaders_(sheetName) {
   if (_REQ_ENSURED_SHEETS[sheetName]) {
     return _REQ_ENSURED_SHEETS[sheetName];

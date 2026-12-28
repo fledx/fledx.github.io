@@ -541,7 +541,42 @@ export async function fetchSecureFileBlobWithMeta(
   fileId: string,
   scope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic',
   options?: { download?: boolean }
-): Promise<{ blobUrl: string; mimeType: string; fileName?: string }> {
+): Promise<{ blobUrl: string; mimeType: string; fileName?: string; driveFileId?: string; uploadDate?: string }> {
+  if (isUsingAppsScriptBackend()) {
+    const res = await callFledxApi<{
+      DocumentID?: string;
+      FileID?: string;
+      DriveFileID?: string;
+      FileName?: string;
+      MimeType?: string;
+      UploadDate?: string;
+      Base64Data?: string;
+    }>('getDocumentSecurely', { DocumentID: fileId, FileID: fileId }, scope);
+
+    if (!res.success || !res.data?.Base64Data) {
+      throw new Error(
+        res.message || 'Unable to access protected document file. Check your session or assignment permissions.'
+      );
+    }
+
+    const rawBase64 = String(res.data.Base64Data || '').trim();
+    const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64;
+    const binary = atob(cleanBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const mimeType = String(res.data.MimeType || 'application/octet-stream').split(';')[0].trim();
+    const blob = new Blob([bytes], { type: mimeType });
+    return {
+      blobUrl: URL.createObjectURL(blob),
+      mimeType,
+      fileName: res.data.FileName ? String(res.data.FileName) : undefined,
+      driveFileId: res.data.DriveFileID ? String(res.data.DriveFileID) : undefined,
+      uploadDate: res.data.UploadDate ? String(res.data.UploadDate) : undefined,
+    };
+  }
+
   const token =
     scope === 'rider'
       ? getRiderToken()
@@ -603,6 +638,9 @@ export async function fetchFileServerMeta(
   fileId: string,
   scope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic'
 ): Promise<FileServerMeta | null> {
+  if (isUsingAppsScriptBackend()) {
+    return null;
+  }
   const token =
     scope === 'rider'
       ? getRiderToken()

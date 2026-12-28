@@ -125,6 +125,29 @@ export default function MulkiyaDocumentViewer({
         setBlobUrl(meta.blobUrl);
         setMimeType(meta.mimeType || 'application/octet-stream');
         setFileName(meta.fileName || `${fileId}`);
+        if (meta.driveFileId) {
+          setServerMeta((prev) =>
+            prev || {
+              fileId,
+              fileName: meta.fileName || `${fileId}`,
+              mimeType: meta.mimeType || 'application/octet-stream',
+              driveFileId: meta.driveFileId || '',
+              driveSyncStatus: 'SYNCED',
+              uploadError: '',
+              fileUrl: '',
+              uploadDate: meta.uploadDate || '',
+              bikeNumber: '',
+              riderId: '',
+              oilChangeRecordId: '',
+              hasLocalDiskFile: false,
+              driveAccess: {
+                checked: true,
+                accessible: true,
+                mimeType: meta.mimeType || undefined,
+              },
+            }
+          );
+        }
 
         const pdfCheck =
           meta.mimeType.toLowerCase().includes('pdf') ||

@@ -356,6 +356,8 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             null
         );
       }
+    } else if (wantDuty && !dutyStateRes.success && dutyStateRes.message && !isDutyNetworkErrorMessage(dutyStateRes.message)) {
+      showToast(false, dutyStateRes.message);
     }
 
     if (!dashRes.success) {
@@ -852,7 +854,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.clockInSuccess);
-      loadAllMechanicData('attendance');
+      loadAllMechanicData('active');
     } else {
       showToast(false, res.message);
     }
@@ -865,7 +867,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.clockOutSuccess);
-      loadAllMechanicData('attendance');
+      loadAllMechanicData('active');
     } else {
       showToast(false, res.message);
     }
@@ -878,7 +880,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     }, 'mechanic');
     if (res.success) {
       showToast(true, t.breakUpdated);
-      loadAllMechanicData('attendance');
+      loadAllMechanicData('active');
     } else {
       showToast(false, res.message);
     }

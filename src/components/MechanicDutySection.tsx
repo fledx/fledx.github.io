@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   History,
+  Loader2,
   Play,
   RefreshCw,
   Square,
@@ -207,7 +208,11 @@ export function MechanicDutyCard({
                   onClick={onStartDuty}
                   className="w-full min-h-12 px-5 py-3 rounded-xl bg-[#16C5AC] text-[#102139] font-extrabold text-sm shadow-lg hover:bg-[#14b29b] active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                 >
-                  <Play className="w-4 h-4 fill-current shrink-0" />
+                  {submitting === 'START' ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current shrink-0" />
+                  )}
                   <span>{submitting === 'START' ? t.startingDutyBtn : t.startDutyBtn}</span>
                 </button>
               ) : (
@@ -218,7 +223,11 @@ export function MechanicDutyCard({
                   onClick={() => setShowEndConfirm(true)}
                   className="w-full min-h-12 px-5 py-3 rounded-xl bg-red-600 text-white font-extrabold text-sm shadow-lg hover:bg-red-700 active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                 >
-                  <Square className="w-4 h-4 fill-current shrink-0" />
+                  {submitting === 'END' ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Square className="w-4 h-4 fill-current shrink-0" />
+                  )}
                   <span>{submitting === 'END' ? t.endingDutyBtn : t.endDutyBtn}</span>
                 </button>
               )}

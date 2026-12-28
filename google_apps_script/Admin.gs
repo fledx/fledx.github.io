@@ -136,19 +136,41 @@ function handleSearchRiders_(payload) {
 
 function handleGetAvailableBikes_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
-    return String(b.BikeStatus || '').toUpperCase() === 'AVAILABLE';
-  });
+  var tombMap = getActiveTombstoneMapGas_();
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES)
+    .filter(function (b) {
+      return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+        !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE') &&
+        String(b.BikeStatus || '').trim().toUpperCase() === 'AVAILABLE';
+    })
+    .map(function (b) {
+      var info = computeMulkiyaInfo_(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date, b.MulkiyaFileID || b.Mulkiya_Drive_File_ID);
+      b.BikeStatus = String(b.BikeStatus || '').trim().toUpperCase();
+      b.Mulkiya_Expiry_Date = info.Mulkiya_Expiry_Date;
+      b.Mulkiya_Status = info.Mulkiya_Status;
+      b.Days_To_Expiry = info.Days_To_Expiry;
+      b.Indicator_Color = info.Indicator_Color;
+      return b;
+    });
   return jsonOk_('Available bikes loaded.', bikes);
 }
 
 function handleSearchBikes_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
   var q = String(payload.query || '').trim().toLowerCase();
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
-  var activeList = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-    return a.AssignmentStatus === 'ACTIVE';
+  var tombMap = getActiveTombstoneMapGas_();
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
+    return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE');
   });
+  var activeList = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+    return String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
+  });
+  var activeByBike = {};
+  for (var j = 0; j < activeList.length; j++) {
+    var abid = String(activeList[j].BikeID || '').trim().toUpperCase();
+    if (abid) activeByBike[abid] = activeList[j];
+  }
   var out = [];
   for (var i = 0; i < bikes.length; i++) {
     var b = bikes[i];
@@ -158,14 +180,14 @@ function handleSearchBikes_(payload) {
       String(b.RegistrationNumber || '').toLowerCase().indexOf(q) !== -1 ||
       String(b.BikeBrand || '').toLowerCase().indexOf(q) !== -1
     ) {
-      var asn = null;
-      for (var j = 0; j < activeList.length; j++) {
-        if (activeList[j].BikeID === b.BikeID) {
-          asn = activeList[j];
-          break;
-        }
-      }
-      b.CurrentAssignment = asn;
+      var bid = String(b.BikeID || '').trim().toUpperCase();
+      var info = computeMulkiyaInfo_(b.MulkiyaExpiry || b.Mulkiya_Expiry_Date, b.MulkiyaFileID || b.Mulkiya_Drive_File_ID);
+      b.BikeStatus = String(b.BikeStatus || 'AVAILABLE').trim().toUpperCase() || 'AVAILABLE';
+      b.Mulkiya_Expiry_Date = info.Mulkiya_Expiry_Date;
+      b.Mulkiya_Status = info.Mulkiya_Status;
+      b.Days_To_Expiry = info.Days_To_Expiry;
+      b.Indicator_Color = info.Indicator_Color;
+      b.CurrentAssignment = activeByBike[bid] || null;
       out.push(b);
     }
   }
