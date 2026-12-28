@@ -5,6 +5,7 @@ import {
   Download,
   FileSpreadsheet,
   FileUp,
+  Loader2,
   Upload,
   X,
 } from 'lucide-react';
@@ -304,6 +305,7 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
   const [previewRows, setPreviewRows] = useState<Array<Record<string, string>>>([]);
   const [headers, setHeaders] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
+  const [parsingFile, setParsingFile] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [importErrors, setImportErrors] = useState<Array<{ rowNumber: number; error: string }>>([]);
@@ -354,8 +356,16 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
     setErrorMsg(null);
     setImportErrors([]);
 
-    if (file.name.toLowerCase().endsWith('.xlsx')) {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.xls') && !lower.endsWith('.xlsx')) {
+      setErrorMsg('Legacy binary Excel (.xls) format is not supported. Please Save As .xlsx or .csv and upload again.');
+      e.target.value = '';
+      return;
+    }
+
+    if (lower.endsWith('.xlsx')) {
       try {
+        setParsingFile(true);
         setSourceType('XLSX');
         const parsed = await parseExcelFileToRows(file);
         const norm = normalizeRowsWithAliases(parsed.headers, parsed.rows);
@@ -363,16 +373,24 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
         setPreviewRows(norm.rows);
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to parse Excel (.xlsx) workbook.');
+      } finally {
+        setParsingFile(false);
       }
       return;
     }
 
     setSourceType('CSV');
+    setParsingFile(true);
     const reader = new FileReader();
     reader.onload = (event) => {
       const text = String(event.target?.result || '');
       setPastedData(text);
       parseCsvText(text, 'CSV');
+      setParsingFile(false);
+    };
+    reader.onerror = () => {
+      setParsingFile(false);
+      setErrorMsg(`Failed to read file ${file.name}`);
     };
     reader.readAsText(file);
   };
@@ -779,13 +797,19 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={importing || (isDocsMode ? docFiles.length === 0 : previewRows.length === 0)}
+            disabled={importing || parsingFile || (isDocsMode ? docFiles.length === 0 : previewRows.length === 0)}
             onClick={handleConfirmImport}
             className="px-6 h-11 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-extrabold flex items-center gap-2 hover:bg-[#13b099] disabled:opacity-50 shadow-sm"
           >
-            <Upload className="w-4 h-4 shrink-0" />
+            {importing || parsingFile ? (
+              <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+            ) : (
+              <Upload className="w-4 h-4 shrink-0" />
+            )}
             <span>
-              {importing
+              {parsingFile
+                ? 'Reading file...'
+                : importing
                 ? 'Saving & Syncing Front Sheet...'
                 : isDocsMode
                 ? `Upload ${docFiles.length} Document(s)`

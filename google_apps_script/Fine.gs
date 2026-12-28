@@ -513,7 +513,17 @@ function parseXlsxMatrixGas_(bytes, fileName) {
         var isEl = cellEl.getChild('is', wsNs);
         if (isEl) {
           var isT = isEl.getChild('t', wsNs);
-          if (isT) val = isT.getText();
+          if (isT) {
+            val = isT.getText();
+          } else {
+            var isRuns = isEl.getChildren('r', wsNs);
+            var isBuf = '';
+            for (var ir = 0; ir < isRuns.length; ir++) {
+              var irT = isRuns[ir].getChild('t', wsNs);
+              if (irT) isBuf += irT.getText();
+            }
+            val = isBuf;
+          }
         }
       } else {
         var vEl = cellEl.getChild('v', wsNs);
@@ -629,12 +639,21 @@ function parseIncomingFinePayloadGas_(payload) {
   }
 
   var lowerName = fileName.toLowerCase();
-  var isZip = bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4B;
+  var isZip = bytes.length >= 2 && (bytes[0] & 0xFF) === 0x50 && (bytes[1] & 0xFF) === 0x4B;
+  var isOle2Xls = bytes.length >= 4 &&
+    (bytes[0] & 0xFF) === 0xD0 &&
+    (bytes[1] & 0xFF) === 0xCF &&
+    (bytes[2] & 0xFF) === 0x11 &&
+    (bytes[3] & 0xFF) === 0xE0;
+  var isCsvOrTxt = lowerName.indexOf('.csv', lowerName.length - 4) !== -1 || lowerName.indexOf('.txt', lowerName.length - 4) !== -1;
+  if (isOle2Xls || (!isZip && !isCsvOrTxt && lowerName.indexOf('.xls', lowerName.length - 4) !== -1)) {
+    throw new Error('Legacy binary Excel (.xls) format is not supported. Please open the file in Excel or Google Sheets and Save As .xlsx or .csv, then upload again.');
+  }
   var headerRow = [];
   var rawObjects = [];
   var wsName = 'report';
 
-  if (!isZip || lowerName.indexOf('.csv', lowerName.length - 4) !== -1 || lowerName.indexOf('.txt', lowerName.length - 4) !== -1) {
+  if (!isZip || isCsvOrTxt) {
     wsName = 'csv';
     var text = Utilities.newBlob(bytes).getDataAsString('UTF-8');
     var matrixCsv = parseFineCsvLines_(text, ',');
@@ -1618,12 +1637,32 @@ function handleAdminCommitFineImport_(payload) {
     var settings = getFineSettingsGas_();
 
     var fineById = {};
+    var existingActiveCount = 0;
+    var existingFineByKey = {};
+    var existingFineByNumNoSrc = {};
     for (var fi = 0; fi < existingFines.length; fi++) {
-      fineById[String(existingFines[fi].Fine_ID || '')] = existingFines[fi];
+      var exF = existingFines[fi];
+      fineById[String(exF.Fine_ID || '')] = exF;
+      if (String(exF.Is_Deleted || '').toUpperCase() !== 'TRUE') {
+        existingActiveCount++;
+        var exNum = String(exF.Fine_Number || exF.FineNumber || '').trim().toUpperCase();
+        var exSrc = String(exF.Source || '').trim().toUpperCase();
+        if (exNum) {
+          var exKey = exNum + '||' + exSrc;
+          if (!existingFineByKey[exKey]) existingFineByKey[exKey] = exF;
+          if (!existingFineByNumNoSrc[exNum]) existingFineByNumNoSrc[exNum] = exF;
+        }
+      }
     }
     var invByFineId = {};
+    var maxInvSeq = existingInvoices.length + 1000;
     for (var ii = 0; ii < existingInvoices.length; ii++) {
       invByFineId[String(existingInvoices[ii].Fine_ID || '')] = existingInvoices[ii];
+      var mInv = String(existingInvoices[ii].Invoice_Number || '').match(/(\d+)$/);
+      if (mInv) {
+        var invNum = Number(mInv[1]);
+        if (isFinite(invNum) && invNum > maxInvSeq) maxInvSeq = invNum;
+      }
     }
     var bpByFineId = {};
     for (var bi = 0; bi < existingBps.length; bi++) {
@@ -1639,7 +1678,7 @@ function handleAdminCommitFineImport_(payload) {
     var unmatchedCount = 0;
     var duplicateSkippedCount = 0;
     var invalidCount = 0;
-    var invSeq = existingInvoices.length + 1001;
+    var invSeq = maxInvSeq + 1;
 
     var newFinesBatch = [];
     var newInvoicesBatch = [];
@@ -1657,14 +1696,28 @@ function handleAdminCommitFineImport_(payload) {
         continue;
       }
 
-      var fileKey = String(row.fineNumber || '').toUpperCase() + '||' + String(row.source || '').toUpperCase();
+      var rNumUp = String(row.fineNumber || '').trim().toUpperCase();
+      var rSrcUp = String(row.source || '').trim().toUpperCase();
+      var fileKey = rNumUp + '||' + rSrcUp;
       if (seenInFile[fileKey]) {
         duplicateSkippedCount++;
         continue;
       }
       seenInFile[fileKey] = true;
 
-      var dup = detectDuplicateFineGas_(existingFines, row.fineNumber, row.source);
+      var dupHit = rNumUp
+        ? (existingFineByKey[fileKey] || (rSrcUp ? existingFineByKey[rNumUp + '||'] : existingFineByNumNoSrc[rNumUp]) || null)
+        : null;
+      var dup = dupHit
+        ? {
+            isDuplicate: true,
+            existingFineId: String(dupHit.Fine_ID || ''),
+            existingFineNumber: String(dupHit.Fine_Number || row.fineNumber),
+            existingSource: String(dupHit.Source || row.source),
+            previousImportId: String(dupHit.Import_ID || ''),
+            existingInvoiceNumber: String(dupHit.Invoice_Number || '')
+          }
+        : { isDuplicate: false, existingFineId: '', existingFineNumber: '', existingSource: '', previousImportId: '', existingInvoiceNumber: '' };
       if (dup.isDuplicate) {
         duplicateDetails.push({
           Fine_Number: row.fineNumber,
@@ -1957,11 +2010,7 @@ function handleAdminCommitFineImport_(payload) {
       importId + ' (' + period.reportingPeriod + '): ' + insertedCount + ' matched, ' + unmatchedCount + ' unmatched, ' + duplicateSkippedCount + ' skipped, ' + updatedCount + ' updated' + (replacedArchivedCount > 0 ? ', ' + replacedArchivedCount + ' replaced/archived' : '') + '.'
     );
 
-    var finalActiveCount = 0;
-    var postFines = getAllRows_(FLEDX_SHEETS.FINE_RECORDS);
-    for (var pfi = 0; pfi < postFines.length; pfi++) {
-      if (String(postFines[pfi].Is_Deleted || '').toUpperCase() !== 'TRUE') finalActiveCount++;
-    }
+    var finalActiveCount = Math.max(0, existingActiveCount + newFinesBatch.length - replacedArchivedCount);
 
     return jsonOk_(
       'Saved ' + insertedCount + ' matched and ' + unmatchedCount + ' unmatched fines (' + updatedCount + ' updated, ' + duplicateSkippedCount + ' duplicate skipped' + (replacedArchivedCount > 0 ? ', ' + replacedArchivedCount + ' replaced/archived' : '') + ') for ' + period.reportingPeriod + '.',
@@ -2255,6 +2304,7 @@ function handleAdminBulkFineAction_(payload) {
     var failed = 0;
     var errors = [];
     var exportedRows = [];
+    var bulkAuditBatch = [];
 
     for (var i = 0; i < fineIds.length; i++) {
       var fid = fineIds[i];
@@ -2266,7 +2316,12 @@ function handleAdminBulkFineAction_(payload) {
       }
       try {
         if (bulkType === 'EXPORT_SELECTED') {
-          exportedRows.push(fine);
+          var cleanExp = {};
+          var eks = Object.keys(fine);
+          for (var eki = 0; eki < eks.length; eki++) {
+            if (eks[eki] !== '_rowIndex') cleanExp[eks[eki]] = fine[eks[eki]];
+          }
+          exportedRows.push(cleanExp);
         } else if (bulkType === 'GENERATE_INVOICES') {
           ensureInvoiceForFineGas_(fine, ts);
         } else if (bulkType === 'ASSIGN_COMPANY') {
@@ -2336,19 +2391,26 @@ function handleAdminBulkFineAction_(payload) {
           throw new Error('Unsupported bulk action: ' + bulkType);
         }
 
-        appendFineAuditGas_({
-          fineId: fid,
-          fineNumber: String(fine.Fine_Number || ''),
-          action: 'BULK_' + bulkType,
-          performedBy: actor,
-          details: value ? ('Value: ' + String(value)) : bulkType,
-          ts: ts
+        bulkAuditBatch.push({
+          Audit_ID: generateId_('FAUD') + '-' + (i + 1),
+          Fine_ID: fid,
+          Fine_Number: String(fine.Fine_Number || ''),
+          Action: 'BULK_' + bulkType,
+          Performed_By: actor,
+          Details: value ? ('Value: ' + String(value)) : bulkType,
+          Previous_Value: '',
+          New_Value: '',
+          Created_At: ts
         });
         succeeded++;
       } catch (e) {
         failed++;
         errors.push(fid + ': ' + (e && e.message ? e.message : 'Failed'));
       }
+    }
+
+    if (bulkAuditBatch.length > 0) {
+      appendRowsBatchGas_(FLEDX_SHEETS.FINE_AUDIT_LOG, bulkAuditBatch);
     }
 
     return jsonOk_('Bulk action completed: ' + succeeded + ' succeeded, ' + failed + ' failed.', {

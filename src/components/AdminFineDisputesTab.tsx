@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
+  Loader2,
   MessageSquare,
   RefreshCw,
   ShieldAlert,
@@ -282,10 +283,21 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setActive(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold">{t('common.cancel')}</button>
-              <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">
-                <CheckCircle2 className="w-4 h-4" />
-                {t('admin.saveDecision')}
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setActive(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold disabled:opacity-50"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-60"
+              >
+                {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                {saving ? 'Saving...' : t('admin.saveDecision')}
               </button>
             </div>
           </form>

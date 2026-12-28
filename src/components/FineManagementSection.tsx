@@ -23,6 +23,7 @@ import {
   AlertTriangle,
   FileSpreadsheet,
   Trash2,
+  Loader2,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -38,6 +39,7 @@ import {
 } from 'recharts';
 import { type FineSettingsConfig } from '../utils/fineInvoiceData.ts';
 import { MONTH_NAMES } from '../utils/fineImportParser.ts';
+import { downloadCsvRows } from '../utils/excelExport.ts';
 import { FineInvoiceModal } from './FineInvoiceModal.tsx';
 import { AdminFineDisputesTab } from './AdminFineDisputesTab.tsx';
 import { callFledxApi, getSecureFileUrl, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
@@ -115,8 +117,11 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
   };
 
   const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [parsingFile, setParsingFile] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const isBusy = (key: string) => busyAction === key;
 
   // Dashboard Data
   const [dashboardData, setDashboardData] = useState<any>(null);
@@ -279,9 +284,36 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     }
   };
 
+  const [debouncedSearch, setDebouncedSearch] = useState(filters.search);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(filters.search), 300);
+    return () => clearTimeout(t);
+  }, [filters.search]);
+
   useEffect(() => {
     loadAllData();
-  }, [filters, activeSubTab === 'matched']);
+  }, [
+    debouncedSearch,
+    filters.reportingMonth,
+    filters.reportingYear,
+    filters.company,
+    filters.project,
+    filters.source,
+    filters.authorityStatus,
+    filters.fledxPaymentStatus,
+    filters.verificationStatus,
+    filters.hasBlackPoints,
+    filters.transferEligibility,
+    filters.transferStatus,
+    filters.matchStatus,
+    activeSubTab === 'matched',
+  ]);
+
+  const stripRawFields = (rows: Array<Record<string, unknown>>) =>
+    rows.map((r) => {
+      const { rawFields: _omit, ...lean } = r;
+      return lean;
+    });
 
   const runPreviewUpload = async (fileName: string, base64Data: string, month: string, year: number) => {
     if (!base64Data || !fileName) {
@@ -289,7 +321,8 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       return;
     }
     try {
-      setLoading(true);
+      setBusyAction('preview');
+      setParsingFile(true);
       setErrorMsg('');
       setSuccessMsg('');
 
@@ -301,17 +334,18 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
         rows: Array<Record<string, unknown>>;
       } | null = null;
       let localPreviewData: Awaited<ReturnType<typeof buildClientFineImportPreview>> | null = null;
+      let localParseError = '';
 
       try {
         const bytes = base64ToUint8Array(base64Data);
         const [ridersRes, bikesRes, asnRes] = await Promise.all([
-          callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin').catch(() => null),
-          callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin').catch(() => null),
+          callFledxApi<Array<Record<string, unknown>>>('getAllRiders', { token }, 'admin').catch(() => null),
+          callFledxApi<Array<Record<string, unknown>>>('getAllBikes', { token }, 'admin').catch(() => null),
           callFledxApi<{
             active?: Array<Record<string, unknown>>;
             handovers?: Array<Record<string, unknown>>;
             receivings?: Array<Record<string, unknown>>;
-          }>('getLiveAssignments', {}, 'admin').catch(() => null),
+          }>('getLiveAssignments', { token }, 'admin').catch(() => null),
         ]);
         localPreviewData = await buildClientFineImportPreview({
           fileBuffer: bytes,
@@ -325,15 +359,21 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
           handovers: asnRes?.success && asnRes.data?.handovers ? asnRes.data.handovers : [],
           receivings: asnRes?.success && asnRes.data?.receivings ? asnRes.data.receivings : [],
         });
+        const leanRows = stripRawFields(localPreviewData.parsed.rows as unknown as Array<Record<string, unknown>>);
         localParsedMeta = {
           worksheetName: localPreviewData.parsed.worksheetName,
           detectedColumns: localPreviewData.parsed.detectedColumns,
           missingColumns: localPreviewData.parsed.missingColumns,
-          rows: localPreviewData.parsed.rows as unknown as Array<Record<string, unknown>>,
+          rows: leanRows,
         };
         setParsedUploadMeta(localParsedMeta);
-      } catch {
-        // Ignore browser pre-parse error and let backend try raw Base64Data
+      } catch (parseErr) {
+        localParseError = parseErr instanceof Error ? parseErr.message : String(parseErr || '');
+        if (/legacy binary excel|\.xls/i.test(localParseError)) {
+          throw new Error(localParseError);
+        }
+      } finally {
+        setParsingFile(false);
       }
 
       const json = await callFledxApi<any>(
@@ -366,7 +406,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
           };
           usedLocalFallback = true;
         } else {
-          throw new Error(json.message || 'Preview failed.');
+          throw new Error(json.message || localParseError || 'Preview failed.');
         }
       }
 
@@ -374,8 +414,9 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       const validRowsCount =
         Number(resolvedPreview?.summary?.totalRows || 0) - Number(resolvedPreview?.summary?.invalidCount || 0);
       if (validRowsCount === 0) {
+        const extra = localParseError ? ` (${localParseError})` : '';
         setErrorMsg(
-          `0 valid fine rows detected in "${fileName}". Ensure the file has Fine Number, Plate Number, and Date columns.`
+          `0 valid fine rows detected in "${fileName}"${extra}. Ensure the file has Fine Number, Plate Number, and Date columns.`
         );
       } else if (usedLocalFallback) {
         setSuccessMsg(
@@ -390,27 +431,43 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       setPreviewResult(null);
       setErrorMsg(e instanceof Error ? e.message : 'Preview failed.');
     } finally {
-      setLoading(false);
+      setParsingFile(false);
+      setBusyAction(null);
     }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setUploadFile(file);
     setPreviewResult(null);
     setParsedUploadMeta(null);
+    setUploadBase64('');
     setErrorMsg('');
     setSuccessMsg('');
+
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.xls') && !lower.endsWith('.xlsx')) {
+      setUploadFile(null);
+      setErrorMsg('Legacy binary Excel (.xls) is not supported. Please open the file in Excel or Google Sheets, Save As .xlsx or .csv, and upload again.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    setUploadFile(file);
+    setParsingFile(true);
     const reader = new FileReader();
     reader.onload = () => {
       const b64 = String(reader.result || '');
       setUploadBase64(b64);
       if (b64) {
         void runPreviewUpload(file.name, b64, uploadMonth, Number(uploadYear));
+      } else {
+        setParsingFile(false);
+        setErrorMsg('Selected file appears empty.');
       }
     };
     reader.onerror = () => {
+      setParsingFile(false);
       setErrorMsg('Failed to read the selected file.');
     };
     reader.readAsDataURL(file);
@@ -425,43 +482,100 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
   };
 
   const handleCommitUpload = async () => {
-    if (!uploadBase64 || !uploadFile) {
+    if ((!uploadBase64 && !parsedUploadMeta) || !uploadFile) {
       setErrorMsg('Please select an Abu Dhabi Excel (.xlsx) or CSV file first.');
       return;
     }
-    if (committingUpload) return;
+    if (committingUpload || busyAction === 'commit') return;
     try {
       setCommittingUpload(true);
-      setLoading(true);
+      setBusyAction('commit');
       setErrorMsg('');
       setSuccessMsg('');
-      const json = await callFledxApi<any>(
-        'adminCommitFineImport',
-        {
-          token,
-          FileName: uploadFile.name,
-          Base64Data: uploadBase64,
-          ...(parsedUploadMeta
-            ? {
-                ParsedRows: parsedUploadMeta.rows,
-                WorksheetName: parsedUploadMeta.worksheetName,
-                DetectedColumns: parsedUploadMeta.detectedColumns,
-                MissingColumns: parsedUploadMeta.missingColumns,
-              }
-            : {}),
-          ReportingMonth: uploadMonth,
-          ReportingYear: Number(uploadYear),
-          DuplicateMode: duplicateMode,
-        },
-        'admin'
-      );
-      if (!json.success) {
-        if (isUnknownActionError(json.message)) {
-          throw new Error(
-            'Google Apps Script is still on the older version without Fine handlers. Paste google_apps_script/FledxMasterScript.gs into Apps Script and Deploy -> New version, then click Commit & Save Fines again.'
-          );
+
+      const basePayload = parsedUploadMeta
+        ? {
+            ParsedRows: parsedUploadMeta.rows,
+            WorksheetName: parsedUploadMeta.worksheetName,
+            DetectedColumns: parsedUploadMeta.detectedColumns,
+            MissingColumns: parsedUploadMeta.missingColumns,
+          }
+        : { Base64Data: uploadBase64 };
+
+      const CHUNK_SIZE = 150;
+      const shouldChunk =
+        Boolean(parsedUploadMeta) &&
+        duplicateMode !== 'REPLACE_EXISTING' &&
+        (parsedUploadMeta?.rows.length || 0) > CHUNK_SIZE;
+
+      let totalMatched = 0;
+      let totalUnmatched = 0;
+      let totalUpdated = 0;
+      let totalSkipped = 0;
+      let totalReplaced = 0;
+      let lastMessage = '';
+      let lastSheetSync: any = null;
+
+      if (shouldChunk && parsedUploadMeta) {
+        const chunks: Array<Array<Record<string, unknown>>> = [];
+        for (let i = 0; i < parsedUploadMeta.rows.length; i += CHUNK_SIZE) {
+          chunks.push(parsedUploadMeta.rows.slice(i, i + CHUNK_SIZE));
         }
-        throw new Error(json.message);
+        for (let c = 0; c < chunks.length; c++) {
+          const json = await callFledxApi<any>(
+            'adminCommitFineImport',
+            {
+              token,
+              FileName: uploadFile.name,
+              ParsedRows: chunks[c],
+              WorksheetName: parsedUploadMeta.worksheetName,
+              DetectedColumns: parsedUploadMeta.detectedColumns,
+              MissingColumns: parsedUploadMeta.missingColumns,
+              ReportingMonth: uploadMonth,
+              ReportingYear: Number(uploadYear),
+              DuplicateMode: duplicateMode,
+            },
+            'admin'
+          );
+          if (!json.success) {
+            if (isUnknownActionError(json.message)) {
+              throw new Error(
+                'Google Apps Script is still on the older version without Fine handlers. Paste google_apps_script/FledxMasterScript.gs into Apps Script and Deploy -> New version, then click Commit & Save Fines again.'
+              );
+            }
+            throw new Error(`Batch ${c + 1}/${chunks.length} failed: ${json.message}`);
+          }
+          totalMatched += Number(json.data?.matchedCount || 0);
+          totalUnmatched += Number(json.data?.unmatchedCount || 0);
+          totalUpdated += Number(json.data?.updatedCount || 0);
+          totalSkipped += Number(json.data?.duplicateSkippedCount || 0);
+          totalReplaced += Number(json.data?.replacedArchivedCount || 0);
+          lastSheetSync = json.data?.sheetSync || lastSheetSync;
+        }
+        lastMessage = `Saved ${totalMatched} matched and ${totalUnmatched} unmatched fines (${totalUpdated} updated, ${totalSkipped} skipped${totalReplaced ? `, ${totalReplaced} replaced` : ''}) across ${chunks.length} batches for ${uploadMonth} ${uploadYear}.`;
+      } else {
+        const json = await callFledxApi<any>(
+          'adminCommitFineImport',
+          {
+            token,
+            FileName: uploadFile.name,
+            ...basePayload,
+            ReportingMonth: uploadMonth,
+            ReportingYear: Number(uploadYear),
+            DuplicateMode: duplicateMode,
+          },
+          'admin'
+        );
+        if (!json.success) {
+          if (isUnknownActionError(json.message)) {
+            throw new Error(
+              'Google Apps Script is still on the older version without Fine handlers. Paste google_apps_script/FledxMasterScript.gs into Apps Script and Deploy -> New version, then click Commit & Save Fines again.'
+            );
+          }
+          throw new Error(json.message);
+        }
+        lastMessage = json.message || 'Fines saved & synced with Front Google Sheet.';
+        lastSheetSync = json.data?.sheetSync || null;
       }
 
       setPreviewResult(null);
@@ -472,24 +586,24 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
         fileInputRef.current.value = '';
       }
       await loadAllData({ preserveMessages: true });
-      const sheetSync = json.data?.sheetSync;
-      if (sheetSync?.configured && !sheetSync?.pushedToSheet && sheetSync?.error) {
-        setErrorMsg(`Fines saved in Cloud DB, but Front Google Sheet sync hit an issue: ${sheetSync.error}`);
+      if (lastSheetSync?.configured && !lastSheetSync?.pushedToSheet && lastSheetSync?.error) {
+        setErrorMsg(`Fines saved in Cloud DB, but Front Google Sheet sync hit an issue: ${lastSheetSync.error}`);
       } else {
-        setSuccessMsg(json.message || 'Fines saved & synced with Front Google Sheet.');
+        setSuccessMsg(lastMessage);
       }
       selectSubTab('records');
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to save uploaded fines.');
     } finally {
       setCommittingUpload(false);
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleOpenInvoice = async (fineId: string) => {
+    if (busyAction === `invoice:${fineId}`) return;
     try {
-      setLoading(true);
+      setBusyAction(`invoice:${fineId}`);
       setErrorMsg('');
       const json = await callFledxApi<any>('getFineInvoiceDetail', { token, Fine_ID: fineId }, 'admin');
       if (!json.success) throw new Error(json.message);
@@ -498,11 +612,12 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to load invoice.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleExecuteBulkAction = async (confirmedArchive = false) => {
+    if (busyAction === 'bulk') return;
     if (selectedFineIds.length === 0) {
       setErrorMsg('Please select at least one fine record.');
       return;
@@ -517,7 +632,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     }
 
     try {
-      setLoading(true);
+      setBusyAction('bulk');
       setErrorMsg('');
       setConfirmBulkArchive(false);
       const json = await callFledxApi<any>(
@@ -531,23 +646,54 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
         'admin'
       );
       if (!json.success) throw new Error(json.message);
-      setSelectedFineIds([]);
-      await loadAllData({ preserveMessages: true });
-      setSuccessMsg(json.message);
+      if (bulkActionType === 'EXPORT_SELECTED') {
+        const exported: Array<Record<string, any>> = Array.isArray(json.data?.exportedRows)
+          ? json.data.exportedRows
+          : finesList.filter((f) => selectedFineIds.includes(f.Fine_ID));
+        if (exported.length > 0) {
+          const colSet = new Set<string>();
+          exported.forEach((row) => {
+            Object.keys(row || {}).forEach((k) => {
+              if (k !== '_rowIndex') colSet.add(k);
+            });
+          });
+          const cols = Array.from(colSet);
+          downloadCsvRows(
+            cols,
+            exported.map((row) =>
+              cols.reduce<Record<string, string>>((acc, col) => {
+                acc[col] = row[col] === undefined || row[col] === null ? '' : String(row[col]);
+                return acc;
+              }, {})
+            ),
+            `FLEDX_Selected_Fines_${new Date().toISOString().slice(0, 10)}.csv`
+          );
+          setSuccessMsg(`Exported ${exported.length} selected fine(s) to CSV.`);
+        } else {
+          setSuccessMsg(json.message);
+        }
+        setSelectedFineIds([]);
+      } else {
+        setSelectedFineIds([]);
+        await loadAllData({ preserveMessages: true });
+        setSuccessMsg(json.message);
+      }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Bulk action failed.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleVerifyPayment = async (paymentId: string, decision: 'APPROVE' | 'REJECT') => {
+    const key = decision === 'APPROVE' ? `pay-approve:${paymentId}` : `pay-reject:${paymentId}`;
+    if (busyAction === key) return;
     if (decision === 'REJECT' && !paymentDecisionReason.trim()) {
       setErrorMsg('Rejection reason is mandatory when rejecting a payment submission.');
       return;
     }
     try {
-      setLoading(true);
+      setBusyAction(key);
       setErrorMsg('');
       const json = await callFledxApi<any>(
         'adminVerifyFinePayment',
@@ -567,17 +713,18 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Payment verification failed.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleResolveUnmatched = async () => {
+    if (busyAction === 'resolve-unmatched') return;
     if (!resolvingUnmatched || !resolveRiderId.trim()) {
       setErrorMsg('Please enter a target Rider ID.');
       return;
     }
     try {
-      setLoading(true);
+      setBusyAction('resolve-unmatched');
       setErrorMsg('');
       const json = await callFledxApi<any>(
         'adminResolveUnmatchedFine',
@@ -598,15 +745,15 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Resolution failed.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleRematchAllUnmatched = async () => {
-    if (rematchingAll) return;
+    if (rematchingAll || busyAction === 'rematch') return;
     try {
       setRematchingAll(true);
-      setLoading(true);
+      setBusyAction('rematch');
       setErrorMsg('');
       setSuccessMsg('');
       const json = await callFledxApi<{ matchedNow: number; stillUnmatched: number }>(
@@ -621,13 +768,15 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
       setErrorMsg(e instanceof Error ? e.message : 'Failed to re-match unmatched fines.');
     } finally {
       setRematchingAll(false);
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeleteSingleFine = async (fineId: string, fineNumber: string) => {
+    const key = `delete:${fineId}`;
+    if (busyAction === key) return;
     try {
-      setLoading(true);
+      setBusyAction(key);
       setErrorMsg('');
       setSuccessMsg('');
       const json = await callFledxApi<any>(
@@ -648,13 +797,15 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to delete fine.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handlePermanentDeleteSingleFine = async (fineId: string, fineNumber: string) => {
+    const key = `permdelete:${fineId}`;
+    if (busyAction === key) return;
     try {
-      setLoading(true);
+      setBusyAction(key);
       setErrorMsg('');
       setSuccessMsg('');
       const json = await callFledxApi<any>(
@@ -675,14 +826,14 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to permanently delete fine.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleUpdateBlackPoints = async () => {
-    if (!editingBpFine) return;
+    if (!editingBpFine || busyAction === 'update-bp') return;
     try {
-      setLoading(true);
+      setBusyAction('update-bp');
       setErrorMsg('');
       const json = await callFledxApi<any>(
         'adminUpdateBlackPoints',
@@ -703,14 +854,15 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Update failed.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction === 'save-settings') return;
     try {
-      setLoading(true);
+      setBusyAction('save-settings');
       setErrorMsg('');
       const json = await callFledxApi<any>(
         'adminSaveFineSettings',
@@ -729,7 +881,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Failed to save settings.');
     } finally {
-      setLoading(false);
+      setBusyAction(null);
     }
   };
 
@@ -774,6 +926,16 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={() => void loadAllData()}
+          disabled={loading}
+          title="Refresh Fine Data"
+          className="ml-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 transition shrink-0"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          {loading ? 'Refreshing...' : 'Refresh'}
+        </button>
       </div>
 
       {/* Global Success / Error Banners */}
@@ -917,30 +1079,48 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="md:col-span-2 space-y-4">
               <div
-                onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500 dark:hover:border-blue-400 rounded-2xl p-8 text-center cursor-pointer transition bg-slate-50 dark:bg-slate-900/40"
+                onClick={() => {
+                  if (!parsingFile && !isBusy('preview') && !isBusy('commit')) fileInputRef.current?.click();
+                }}
+                className={`border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500 dark:hover:border-blue-400 rounded-2xl p-8 text-center transition bg-slate-50 dark:bg-slate-900/40 ${
+                  parsingFile || isBusy('preview') || isBusy('commit') ? 'opacity-80 cursor-wait' : 'cursor-pointer'
+                }`}
               >
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".xlsx, .xls, .csv"
+                  accept=".xlsx, .csv"
                   className="hidden"
                   onChange={handleFileChange}
                 />
-                <FileSpreadsheet className="w-12 h-12 text-blue-500 mx-auto mb-3" />
-                <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
-                  {uploadFile ? uploadFile.name : 'Click to select Abu Dhabi Traffic Fine file (.xlsx or .csv)'}
-                </div>
-                <p className="text-xs text-slate-500 mt-1">
-                  {uploadFile
-                    ? 'File loaded. Click "Commit & Save Fines" below to save permanently to the database.'
-                    : 'Reads worksheet "report" or CSV headers automatically, then matches bikes and riders.'}
-                </p>
+                {parsingFile || isBusy('preview') ? (
+                  <>
+                    <Loader2 className="w-12 h-12 text-blue-500 mx-auto mb-3 animate-spin" />
+                    <div className="text-sm font-bold text-blue-700 dark:text-blue-300">
+                      Reading &amp; Matching {uploadFile?.name || 'file'}...
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Parsing rows and matching bike plates to active riders. Please wait...
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <FileSpreadsheet className="w-12 h-12 text-blue-500 mx-auto mb-3" />
+                    <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                      {uploadFile ? uploadFile.name : 'Click to select Abu Dhabi Traffic Fine file (.xlsx or .csv)'}
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">
+                      {uploadFile
+                        ? 'File loaded. Click "Commit & Save Fines" below to save permanently to the database.'
+                        : 'Reads worksheet "report" or CSV headers automatically, then matches bikes and riders. (.xls must be saved as .xlsx or .csv)'}
+                    </p>
+                  </>
+                )}
               </div>
 
-              {uploadFile && !previewResult && !loading && (
+              {uploadFile && !previewResult && !parsingFile && !isBusy('preview') && !isBusy('commit') && (
                 <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-xs font-medium">
-                  Not saved yet — click &ldquo;Commit &amp; Save Fines&rdquo; below before navigating away to store these fines in the database.
+                  Not saved yet — click &ldquo;Preview Import&rdquo; or &ldquo;Commit &amp; Save Fines&rdquo; below before navigating away to store these fines in the database.
                 </div>
               )}
 
@@ -962,22 +1142,38 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                   <button
                     type="button"
                     onClick={handlePreviewUpload}
-                    disabled={!uploadBase64 || loading || committingUpload}
-                    className="px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold transition disabled:opacity-50"
+                    disabled={!uploadBase64 || parsingFile || isBusy('preview') || isBusy('commit') || committingUpload}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold transition disabled:opacity-50"
                   >
-                    Preview Import
+                    {isBusy('preview') ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Previewing...
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        Preview Import
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
                     onClick={handleCommitUpload}
-                    disabled={!uploadBase64 || loading || committingUpload}
-                    className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-md transition disabled:opacity-50"
+                    disabled={(!uploadBase64 && !parsedUploadMeta) || parsingFile || isBusy('preview') || isBusy('commit') || committingUpload}
+                    className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-md transition disabled:opacity-50"
                   >
-                    {committingUpload
-                      ? 'Saving Fines...'
-                      : duplicateMode === 'REPLACE_EXISTING'
-                      ? 'Replace & Save Fines'
-                      : 'Commit & Save Fines'}
+                    {committingUpload || isBusy('commit') ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Saving Fines...
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        {duplicateMode === 'REPLACE_EXISTING' ? 'Replace & Save Fines' : 'Commit & Save Fines'}
+                      </>
+                    )}
                   </button>
                 </div>
               </div>
@@ -1156,15 +1352,22 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                     </span>
                     <button
                       type="button"
+                      disabled={isBusy('bulk')}
                       onClick={() => handleExecuteBulkAction(true)}
-                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold transition"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold transition disabled:opacity-50"
                     >
-                      {bulkActionType === 'PERMANENT_DELETE' ? 'Delete Permanently' : 'Confirm Archive'}
+                      {isBusy('bulk') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {isBusy('bulk')
+                        ? 'Processing...'
+                        : bulkActionType === 'PERMANENT_DELETE'
+                        ? 'Delete Permanently'
+                        : 'Confirm Archive'}
                     </button>
                     <button
                       type="button"
+                      disabled={isBusy('bulk')}
                       onClick={() => setConfirmBulkArchive(false)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold transition"
+                      className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold transition disabled:opacity-50"
                     >
                       Cancel
                     </button>
@@ -1172,10 +1375,12 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                 ) : (
                   <button
                     type="button"
+                    disabled={isBusy('bulk')}
                     onClick={() => handleExecuteBulkAction(false)}
-                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold transition"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold transition disabled:opacity-50"
                   >
-                    Apply Bulk Action
+                    {isBusy('bulk') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {isBusy('bulk') ? 'Applying...' : 'Apply Bulk Action'}
                   </button>
                 )}
               </div>
@@ -1282,34 +1487,45 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            disabled={isBusy(`invoice:${f.Fine_ID}`)}
                             onClick={() => handleOpenInvoice(f.Fine_ID)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 hover:bg-blue-100 font-bold transition"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 hover:bg-blue-100 font-bold transition disabled:opacity-50"
                           >
-                            <Eye className="w-3.5 h-3.5" /> Invoice
+                            {isBusy(`invoice:${f.Fine_ID}`) ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                            {isBusy(`invoice:${f.Fine_ID}`) ? 'Loading...' : 'Invoice'}
                           </button>
                           {!isPaid && (
                             confirmDeleteFineId === f.Fine_ID ? (
                               <>
                                 <button
                                   type="button"
+                                  disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                   onClick={() => handleDeleteSingleFine(f.Fine_ID, String(f.Fine_Number || f.Fine_ID))}
-                                  className="px-2 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold transition"
+                                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold transition disabled:opacity-50"
                                 >
-                                  Recycle Bin
+                                  {isBusy(`delete:${f.Fine_ID}`) && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  {isBusy(`delete:${f.Fine_ID}`) ? 'Deleting...' : 'Recycle Bin'}
                                 </button>
                                 {isSuperAdmin && (
                                   <button
                                     type="button"
+                                    disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                     onClick={() => handlePermanentDeleteSingleFine(f.Fine_ID, String(f.Fine_Number || f.Fine_ID))}
-                                    className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold transition"
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold transition disabled:opacity-50"
                                   >
-                                    Delete Forever
+                                    {isBusy(`permdelete:${f.Fine_ID}`) && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    {isBusy(`permdelete:${f.Fine_ID}`) ? 'Deleting...' : 'Delete Forever'}
                                   </button>
                                 )}
                                 <button
                                   type="button"
+                                  disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                   onClick={() => setConfirmDeleteFineId(null)}
-                                  className="px-2 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-bold"
+                                  className="px-2 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-bold disabled:opacity-50"
                                 >
                                   Cancel
                                 </button>
@@ -1408,10 +1624,17 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                 </div>
                 <div className="flex gap-2 pt-2">
                   <button
+                    type="button"
+                    disabled={isBusy(`invoice:${inv.Fine_ID}`)}
                     onClick={() => handleOpenInvoice(inv.Fine_ID)}
-                    className="flex-1 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition flex items-center justify-center gap-1.5"
+                    className="flex-1 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 disabled:opacity-50"
                   >
-                    <FileText className="w-3.5 h-3.5" /> View A4 Invoice
+                    {isBusy(`invoice:${inv.Fine_ID}`) ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5" />
+                    )}
+                    {isBusy(`invoice:${inv.Fine_ID}`) ? 'Loading Invoice...' : 'View A4 Invoice'}
                   </button>
                   {!isUsingAppsScriptBackend() && inv.PDF_URL ? (
                     <a
@@ -1425,11 +1648,16 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                   ) : (
                     <button
                       type="button"
+                      disabled={isBusy(`invoice:${inv.Fine_ID}`)}
                       onClick={() => handleOpenInvoice(inv.Fine_ID)}
                       title="Print / Save PDF"
-                      className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+                      className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition disabled:opacity-50"
                     >
-                      <Download className="w-4 h-4" />
+                      {isBusy(`invoice:${inv.Fine_ID}`) ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Download className="w-4 h-4" />
+                      )}
                     </button>
                   )}
                 </div>
@@ -1483,14 +1711,19 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                     {isPending && (
                       <>
                         <button
+                          type="button"
+                          disabled={isBusy(`pay-approve:${p.Payment_ID}`) || isBusy(`pay-reject:${p.Payment_ID}`)}
                           onClick={() => handleVerifyPayment(p.Payment_ID, 'APPROVE')}
-                          className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow transition"
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow transition disabled:opacity-50"
                         >
-                          Approve Payment
+                          {isBusy(`pay-approve:${p.Payment_ID}`) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {isBusy(`pay-approve:${p.Payment_ID}`) ? 'Approving...' : 'Approve Payment'}
                         </button>
                         <button
+                          type="button"
+                          disabled={isBusy(`pay-approve:${p.Payment_ID}`) || isBusy(`pay-reject:${p.Payment_ID}`)}
                           onClick={() => setVerifyingPayment(p)}
-                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow transition"
+                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow transition disabled:opacity-50"
                         >
                           Reject
                         </button>
@@ -1701,34 +1934,45 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                         <div className="inline-flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
+                            disabled={isBusy(`invoice:${f.Fine_ID}`)}
                             onClick={() => handleOpenInvoice(f.Fine_ID)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 hover:bg-blue-100 font-bold transition"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 hover:bg-blue-100 font-bold transition disabled:opacity-50"
                           >
-                            <Eye className="w-3.5 h-3.5" /> Invoice
+                            {isBusy(`invoice:${f.Fine_ID}`) ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                            {isBusy(`invoice:${f.Fine_ID}`) ? 'Loading...' : 'Invoice'}
                           </button>
                           {!isPaid && (
                             confirmDeleteFineId === f.Fine_ID ? (
                               <>
                                 <button
                                   type="button"
+                                  disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                   onClick={() => handleDeleteSingleFine(f.Fine_ID, String(f.Fine_Number || f.Fine_ID))}
-                                  className="px-2 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold"
+                                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold disabled:opacity-50"
                                 >
-                                  Recycle Bin
+                                  {isBusy(`delete:${f.Fine_ID}`) && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  {isBusy(`delete:${f.Fine_ID}`) ? 'Deleting...' : 'Recycle Bin'}
                                 </button>
                                 {isSuperAdmin && (
                                   <button
                                     type="button"
+                                    disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                     onClick={() => handlePermanentDeleteSingleFine(f.Fine_ID, String(f.Fine_Number || f.Fine_ID))}
-                                    className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold"
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold disabled:opacity-50"
                                   >
-                                    Delete Forever
+                                    {isBusy(`permdelete:${f.Fine_ID}`) && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    {isBusy(`permdelete:${f.Fine_ID}`) ? 'Deleting...' : 'Delete Forever'}
                                   </button>
                                 )}
                                 <button
                                   type="button"
+                                  disabled={isBusy(`delete:${f.Fine_ID}`) || isBusy(`permdelete:${f.Fine_ID}`)}
                                   onClick={() => setConfirmDeleteFineId(null)}
-                                  className="px-2 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-bold"
+                                  className="px-2 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-bold disabled:opacity-50"
                                 >
                                   Cancel
                                 </button>
@@ -1797,24 +2041,29 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                       <>
                         <button
                           type="button"
+                          disabled={isBusy(`delete:${String(unm.Fine_ID)}`) || isBusy(`permdelete:${String(unm.Fine_ID)}`)}
                           onClick={() => handleDeleteSingleFine(String(unm.Fine_ID), String(unm.Fine_Number || unm.Fine_ID))}
-                          className="px-2.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-50"
                         >
-                          Recycle Bin
+                          {isBusy(`delete:${String(unm.Fine_ID)}`) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {isBusy(`delete:${String(unm.Fine_ID)}`) ? 'Deleting...' : 'Recycle Bin'}
                         </button>
                         {isSuperAdmin && (
                           <button
                             type="button"
+                            disabled={isBusy(`delete:${String(unm.Fine_ID)}`) || isBusy(`permdelete:${String(unm.Fine_ID)}`)}
                             onClick={() => handlePermanentDeleteSingleFine(String(unm.Fine_ID), String(unm.Fine_Number || unm.Fine_ID))}
-                            className="px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
                           >
-                            Delete Forever
+                            {isBusy(`permdelete:${String(unm.Fine_ID)}`) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            {isBusy(`permdelete:${String(unm.Fine_ID)}`) ? 'Deleting...' : 'Delete Forever'}
                           </button>
                         )}
                         <button
                           type="button"
+                          disabled={isBusy(`delete:${String(unm.Fine_ID)}`) || isBusy(`permdelete:${String(unm.Fine_ID)}`)}
                           onClick={() => setConfirmDeleteFineId(null)}
-                          className="px-2.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold"
+                          className="px-2.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold disabled:opacity-50"
                         >
                           Cancel
                         </button>
@@ -1947,10 +2196,11 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
             <div className="pt-4 flex justify-end">
               <button
                 type="submit"
-                disabled={loading}
-                className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold shadow transition"
+                disabled={isBusy('save-settings')}
+                className="inline-flex items-center gap-1.5 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold shadow transition disabled:opacity-50"
               >
-                Save Fine Settings
+                {isBusy('save-settings') && <Loader2 className="w-4 h-4 animate-spin" />}
+                {isBusy('save-settings') ? 'Saving Settings...' : 'Save Fine Settings'}
               </button>
             </div>
           </form>
@@ -1979,8 +2229,23 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
               className="w-full p-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
             />
             <div className="flex justify-end gap-2">
-              <button onClick={() => setVerifyingPayment(null)} className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold">Cancel</button>
-              <button onClick={() => handleVerifyPayment(verifyingPayment.Payment_ID, 'REJECT')} className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold">Confirm Rejection</button>
+              <button
+                type="button"
+                disabled={isBusy(`pay-reject:${verifyingPayment.Payment_ID}`)}
+                onClick={() => setVerifyingPayment(null)}
+                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBusy(`pay-reject:${verifyingPayment.Payment_ID}`)}
+                onClick={() => handleVerifyPayment(verifyingPayment.Payment_ID, 'REJECT')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {isBusy(`pay-reject:${verifyingPayment.Payment_ID}`) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isBusy(`pay-reject:${verifyingPayment.Payment_ID}`) ? 'Rejecting...' : 'Confirm Rejection'}
+              </button>
             </div>
           </div>
         </div>
@@ -2013,8 +2278,23 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
               />
             </div>
             <div className="flex justify-end gap-2">
-              <button onClick={() => setResolvingUnmatched(null)} className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold">Cancel</button>
-              <button onClick={handleResolveUnmatched} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">Assign Fine</button>
+              <button
+                type="button"
+                disabled={isBusy('resolve-unmatched')}
+                onClick={() => setResolvingUnmatched(null)}
+                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBusy('resolve-unmatched')}
+                onClick={handleResolveUnmatched}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {isBusy('resolve-unmatched') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isBusy('resolve-unmatched') ? 'Assigning...' : 'Assign Fine'}
+              </button>
             </div>
           </div>
         </div>
@@ -2070,8 +2350,23 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
               />
             </div>
             <div className="flex justify-end gap-2">
-              <button onClick={() => setEditingBpFine(null)} className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold">Cancel</button>
-              <button onClick={handleUpdateBlackPoints} className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">Save Changes</button>
+              <button
+                type="button"
+                disabled={isBusy('update-bp')}
+                onClick={() => setEditingBpFine(null)}
+                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBusy('update-bp')}
+                onClick={handleUpdateBlackPoints}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {isBusy('update-bp') && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isBusy('update-bp') ? 'Saving...' : 'Save Changes'}
+              </button>
             </div>
           </div>
         </div>

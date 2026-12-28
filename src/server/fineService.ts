@@ -273,13 +273,52 @@ export async function handleFineAction(
       ctx.requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
       const fileName = String(payload.FileName || 'fines.xlsx').trim();
       const base64Data = String(payload.Base64Data || '').trim();
-      if (!base64Data) return ctx.err('Please upload a valid Abu Dhabi Excel (.xlsx) or .csv file.');
+      const hasParsedRows = Array.isArray(payload.ParsedRows) && payload.ParsedRows.length > 0;
+      if (!base64Data && !hasParsedRows) return ctx.err('Please upload a valid Abu Dhabi Excel (.xlsx) or .csv file.');
 
       const period = buildReportingPeriod(String(payload.ReportingMonth || ''), payload.ReportingYear);
-      const parsed = await parseAbuDhabiFineFile({
-        fileBuffer: decodeBase64Upload(base64Data),
-        fileName,
-      });
+      const parsed: Awaited<ReturnType<typeof parseAbuDhabiFineFile>> = hasParsedRows
+        ? {
+            worksheetName: String(payload.WorksheetName || 'report').trim() || 'report',
+            detectedColumns: Array.isArray(payload.DetectedColumns) ? payload.DetectedColumns.map(String) : [],
+            missingColumns: Array.isArray(payload.MissingColumns) ? payload.MissingColumns.map(String) : [],
+            totalRows: payload.ParsedRows.length,
+            validRows: payload.ParsedRows.filter((r: any) => r?.isValid !== false).length,
+            invalidRows: payload.ParsedRows.filter((r: any) => r?.isValid === false).length,
+            rows: (payload.ParsedRows as Array<Record<string, any>>).map((r, idx) => ({
+              rowNumber: Number(r?.rowNumber || idx + 2),
+              fineNumber: String(r?.fineNumber || '').trim(),
+              authorityStatus: String(r?.authorityStatus || '').trim(),
+              blackPoints: Math.max(0, Math.round(Number(r?.blackPoints || 0))),
+              blackPointsExpiryDate: String(r?.blackPointsExpiryDate || '').trim(),
+              source: String(r?.source || '').trim(),
+              plateNumber: String(r?.plateNumber || '').trim(),
+              plateNormalized: String(r?.plateNormalized || r?.plateNumber || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''),
+              plateSource: String(r?.plateSource || '').trim(),
+              plateColor: String(r?.plateColor || '').trim(),
+              plateKind: String(r?.plateKind || '').trim(),
+              ticketType: String(r?.ticketType || '').trim(),
+              originalFineDate: String(r?.originalFineDate || '').trim(),
+              ticketTime: String(r?.ticketTime || '').trim(),
+              discountRate: String(r?.discountRate || '').trim(),
+              discountExpiryDate: String(r?.discountExpiryDate || '').trim(),
+              amount: Number(r?.amount || 0),
+              lateCharges: Number(r?.lateCharges || 0),
+              totalAmount: Number(r?.totalAmount ?? (Number(r?.amount || 0) + Number(r?.lateCharges || 0))),
+              totalAmountAfterDiscount: Number(r?.totalAmountAfterDiscount ?? r?.totalAmount ?? r?.amount ?? 0),
+              fineLocation: String(r?.fineLocation || '').trim(),
+              fineDescription: String(r?.fineDescription || '').trim(),
+              driverTrafficFileNumber: String(r?.driverTrafficFileNumber || '').trim(),
+              vehicleOwnerTrafficFileNumber: String(r?.vehicleOwnerTrafficFileNumber || '').trim(),
+              rawFields: (r?.rawFields && typeof r.rawFields === 'object' ? r.rawFields : {}) as Record<string, string>,
+              validationErrors: Array.isArray(r?.validationErrors) ? r.validationErrors.map(String) : [],
+              isValid: r?.isValid !== false && Boolean(String(r?.fineNumber || '').trim() && String(r?.plateNumber || '').trim() && String(r?.originalFineDate || '').trim()),
+            })),
+          }
+        : await parseAbuDhabiFineFile({
+            fileBuffer: decodeBase64Upload(base64Data),
+            fileName,
+          });
 
       const existingFines = (db.Fine_Records || []) as Array<Record<string, any>>;
       const seenInFile = new Set<string>();
@@ -339,14 +378,53 @@ export async function handleFineAction(
         const { admin } = ctx.requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
         const fileName = String(payload.FileName || 'fines.xlsx').trim();
         const base64Data = String(payload.Base64Data || '').trim();
-        const duplicateMode = String(payload.DuplicateMode || 'SKIP').toUpperCase(); // 'SKIP' | 'UPDATE_EXISTING'
-        if (!base64Data) return ctx.err('Upload file content is missing.');
+        const hasParsedRows = Array.isArray(payload.ParsedRows) && payload.ParsedRows.length > 0;
+        const duplicateMode = String(payload.DuplicateMode || 'SKIP').toUpperCase(); // 'SKIP' | 'UPDATE_EXISTING' | 'REPLACE_EXISTING'
+        if (!base64Data && !hasParsedRows) return ctx.err('Upload file content is missing.');
 
         const period = buildReportingPeriod(String(payload.ReportingMonth || ''), payload.ReportingYear);
-        const parsed = await parseAbuDhabiFineFile({
-          fileBuffer: decodeBase64Upload(base64Data),
-          fileName,
-        });
+        const parsed: Awaited<ReturnType<typeof parseAbuDhabiFineFile>> = hasParsedRows
+          ? {
+              worksheetName: String(payload.WorksheetName || 'report').trim() || 'report',
+              detectedColumns: Array.isArray(payload.DetectedColumns) ? payload.DetectedColumns.map(String) : [],
+              missingColumns: Array.isArray(payload.MissingColumns) ? payload.MissingColumns.map(String) : [],
+              totalRows: payload.ParsedRows.length,
+              validRows: payload.ParsedRows.filter((r: any) => r?.isValid !== false).length,
+              invalidRows: payload.ParsedRows.filter((r: any) => r?.isValid === false).length,
+              rows: (payload.ParsedRows as Array<Record<string, any>>).map((r, idx) => ({
+                rowNumber: Number(r?.rowNumber || idx + 2),
+                fineNumber: String(r?.fineNumber || '').trim(),
+                authorityStatus: String(r?.authorityStatus || '').trim(),
+                blackPoints: Math.max(0, Math.round(Number(r?.blackPoints || 0))),
+                blackPointsExpiryDate: String(r?.blackPointsExpiryDate || '').trim(),
+                source: String(r?.source || '').trim(),
+                plateNumber: String(r?.plateNumber || '').trim(),
+                plateNormalized: String(r?.plateNormalized || r?.plateNumber || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''),
+                plateSource: String(r?.plateSource || '').trim(),
+                plateColor: String(r?.plateColor || '').trim(),
+                plateKind: String(r?.plateKind || '').trim(),
+                ticketType: String(r?.ticketType || '').trim(),
+                originalFineDate: String(r?.originalFineDate || '').trim(),
+                ticketTime: String(r?.ticketTime || '').trim(),
+                discountRate: String(r?.discountRate || '').trim(),
+                discountExpiryDate: String(r?.discountExpiryDate || '').trim(),
+                amount: Number(r?.amount || 0),
+                lateCharges: Number(r?.lateCharges || 0),
+                totalAmount: Number(r?.totalAmount ?? (Number(r?.amount || 0) + Number(r?.lateCharges || 0))),
+                totalAmountAfterDiscount: Number(r?.totalAmountAfterDiscount ?? r?.totalAmount ?? r?.amount ?? 0),
+                fineLocation: String(r?.fineLocation || '').trim(),
+                fineDescription: String(r?.fineDescription || '').trim(),
+                driverTrafficFileNumber: String(r?.driverTrafficFileNumber || '').trim(),
+                vehicleOwnerTrafficFileNumber: String(r?.vehicleOwnerTrafficFileNumber || '').trim(),
+                rawFields: (r?.rawFields && typeof r.rawFields === 'object' ? r.rawFields : {}) as Record<string, string>,
+                validationErrors: Array.isArray(r?.validationErrors) ? r.validationErrors.map(String) : [],
+                isValid: r?.isValid !== false && Boolean(String(r?.fineNumber || '').trim() && String(r?.plateNumber || '').trim() && String(r?.originalFineDate || '').trim()),
+              })),
+            }
+          : await parseAbuDhabiFineFile({
+              fileBuffer: decodeBase64Upload(base64Data),
+              fileName,
+            });
 
         if (parsed.rows.length === 0) {
           return ctx.err(

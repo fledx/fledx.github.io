@@ -501,7 +501,18 @@ export async function parseAbuDhabiFineFile(params: {
   let headerRow: string[] = [];
   const rawObjects: Array<{ rowNumber: number; data: Record<string, unknown> }> = [];
 
-  if (lowerName.endsWith('.csv') || lowerName.endsWith('.txt')) {
+  const isZip = buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b;
+  const isOle2Xls =
+    buf.length >= 4 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+  const isCsvOrTxt = lowerName.endsWith('.csv') || lowerName.endsWith('.txt');
+
+  if (isOle2Xls || (!isZip && !isCsvOrTxt && lowerName.endsWith('.xls'))) {
+    throw new Error(
+      'Legacy binary Excel (.xls) format is not supported. Please open the file in Excel or Google Sheets, Save As .xlsx or .csv, and upload again.'
+    );
+  }
+
+  if (isCsvOrTxt) {
     worksheetName = 'csv';
     const text = new TextDecoder('utf-8').decode(buf);
     let matrix = parseCsvLines(text, ',');

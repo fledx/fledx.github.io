@@ -4,7 +4,7 @@ export const SHARED_CLOUD_RUN_ORIGIN =
   'https://ais-pre-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app';
 
 export const PUBLIC_APPS_SCRIPT_ENDPOINT =
-  'https://script.google.com/macros/s/AKfycbzz0LPYvQdbQiljD5BrZaGu68UydUmkoWS6HyOT7UkUinGu4g-H9C3WFU8HgbdCt6-J/exec';
+  'https://script.google.com/macros/s/AKfycby3zndwLmyC93G4JMQO7lzWswkdf2Dhh3AKTAcGgIGogcM06nt7K6BFEXdBPgsRJp3A/exec';
 
 export function resolveStandaloneApp(
   pathname: string,
@@ -86,6 +86,7 @@ export function resolveServerApiUrl(
 
 const RETIRED_APPS_SCRIPT_URLS = new Set([
   'https://script.google.com/macros/s/AKfycbzYUM4aQKuKVTOWkDH6oXhRMyr3PoJPwTeY7W2y0BjaIicD8-AuwDq3e_bQa-8rRKalDw/exec',
+  'https://script.google.com/macros/s/AKfycbzz0LPYvQdbQiljD5BrZaGu68UydUmkoWS6HyOT7UkUinGu4g-H9C3WFU8HgbdCt6-J/exec',
 ]);
 
 export function resolveDefaultApiEndpoint(
