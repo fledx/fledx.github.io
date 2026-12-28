@@ -537,11 +537,28 @@ export function getSecureFileUrl(
   return getBackendApiUrl(`/api/files/${encodeURIComponent(fileId)}?token=${encodeURIComponent(token)}${dlParam}`);
 }
 
+function inferClientMimeType(rawMimeType: string, fileName?: string): string {
+  let mime = String(rawMimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (!mime || mime === 'application/octet-stream') {
+    const name = String(fileName || '').trim().toLowerCase();
+    if (/\.pdf$/.test(name)) return 'application/pdf';
+    if (/\.png$/.test(name)) return 'image/png';
+    if (/\.webp$/.test(name)) return 'image/webp';
+    if (/\.jpe?g$/.test(name)) return 'image/jpeg';
+  }
+  return mime || 'application/octet-stream';
+}
+
 export async function fetchSecureFileBlobWithMeta(
   fileId: string,
   scope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic',
   options?: { download?: boolean }
 ): Promise<{ blobUrl: string; mimeType: string; fileName?: string; driveFileId?: string; uploadDate?: string }> {
+  const cleanId = String(fileId || '').trim();
+  if (!cleanId) {
+    throw new Error('Document file ID is missing. Please refresh or re-upload the document.');
+  }
   if (isUsingAppsScriptBackend()) {
     const res = await callFledxApi<{
       DocumentID?: string;
@@ -551,7 +568,7 @@ export async function fetchSecureFileBlobWithMeta(
       MimeType?: string;
       UploadDate?: string;
       Base64Data?: string;
-    }>('getDocumentSecurely', { DocumentID: fileId, FileID: fileId }, scope);
+    }>('getDocumentSecurely', { DocumentID: cleanId, FileID: cleanId }, scope);
 
     if (!res.success || !res.data?.Base64Data) {
       throw new Error(
@@ -560,18 +577,19 @@ export async function fetchSecureFileBlobWithMeta(
     }
 
     const rawBase64 = String(res.data.Base64Data || '').trim();
-    const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64;
+    const cleanBase64 = (rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64).replace(/\s+/g, '');
     const binary = atob(cleanBase64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    const mimeType = String(res.data.MimeType || 'application/octet-stream').split(';')[0].trim();
+    const fileName = res.data.FileName ? String(res.data.FileName) : undefined;
+    const mimeType = inferClientMimeType(String(res.data.MimeType || ''), fileName);
     const blob = new Blob([bytes], { type: mimeType });
     return {
       blobUrl: URL.createObjectURL(blob),
       mimeType,
-      fileName: res.data.FileName ? String(res.data.FileName) : undefined,
+      fileName,
       driveFileId: res.data.DriveFileID ? String(res.data.DriveFileID) : undefined,
       uploadDate: res.data.UploadDate ? String(res.data.UploadDate) : undefined,
     };
@@ -611,6 +629,21 @@ export async function fetchSecureFileBlobUrl(
 ): Promise<string> {
   const { blobUrl } = await fetchSecureFileBlobWithMeta(fileId, scope);
   return blobUrl;
+}
+
+export async function downloadSecureFile(
+  fileId: string,
+  scope: 'rider' | 'admin' | 'forms' | 'mechanic' | 'oil-mechanic',
+  fallbackFileName?: string
+): Promise<void> {
+  const dl = await fetchSecureFileBlobWithMeta(fileId, scope, { download: true });
+  const a = document.createElement('a');
+  a.href = dl.blobUrl;
+  a.download = dl.fileName || fallbackFileName || `${fileId}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(dl.blobUrl), 2500);
 }
 
 export interface FileServerMeta {
@@ -669,7 +702,11 @@ export function fileToBase64(file: File): Promise<{ base64: string; mimeType: st
     reader.onload = () => {
       const result = String(reader.result || '');
       const base64 = result.includes(',') ? result.split(',')[1] : result;
-      resolve({ base64, mimeType: file.type || 'application/octet-stream', fileName: file.name });
+      resolve({
+        base64,
+        mimeType: inferClientMimeType(file.type, file.name),
+        fileName: file.name,
+      });
     };
     reader.onerror = () => reject(new Error('Failed to read file.'));
     reader.readAsDataURL(file);

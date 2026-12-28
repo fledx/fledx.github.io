@@ -14,10 +14,6 @@ var ACTIVE_OIL_STATUSES_ = {
   RETURNED_FOR_CORRECTION: true
 };
 
-function normalizePlate_(val) {
-  return String(val || '').replace(/\s+/g, '').toUpperCase();
-}
-
 function mapLegacyOilStatus_(raw) {
   var s = String(raw || '').trim().toUpperCase();
   if (s === 'PENDING') return 'PENDING_ADMIN_APPROVAL';

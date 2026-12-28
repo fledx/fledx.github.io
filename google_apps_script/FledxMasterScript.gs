@@ -76,14 +76,14 @@ var FLEDX_HEADERS = {
   Dashboard: ['Metric_Group', 'Metric_Name', 'Live_Value', 'Status_Indicator', 'Updated_At'],
   Riders: [
     'RiderID', 'FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner',
-    'WorkLocation',
+    'WorkLocation', 'BikeNumber',
     'SIM_Type', 'SIM_Type_Other', 'Company_Number', 'Personal_Number',
     'Box_Brand', 'Box_Brand_Other', 'Helmet_Brand', 'Helmet_Brand_Other',
     'Helmet_Branding', 'Helmet_Branding_Other', 'Box_Branding',
     'Box_Branding_Other', 'SIM_Company', 'SIM_Company_Other',
-    'ProfilePhotoFileID', 'PINHash', 'Status', 'RegistrationDate', 'ApprovedBy',
-    'ApprovalDate', 'RejectionReason', 'LastLogin', 'CreatedAt', 'UpdatedAt',
-    'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Delete_Reason',
+    'ProfilePhotoFileID', 'PINHash', 'Status', 'Account_Status', 'Account_Status_Reason',
+    'RegistrationDate', 'ApprovedBy', 'ApprovalDate', 'RejectionReason', 'LastLogin',
+    'CreatedAt', 'UpdatedAt', 'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Delete_Reason',
     'ProfileLocked', 'ProfileUpdatedOnceAt'
   ],
   Bikes: [
@@ -487,6 +487,44 @@ function generateId_(prefix) {
   var stamp = Utilities.formatDate(new Date(), 'Asia/Dubai', 'yyyyMMddHHmmss');
   var rand = Math.floor(1000 + Math.random() * 9000);
   return prefix + '-' + stamp + '-' + rand;
+}
+
+function parseChatTimestampMs_(raw) {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  if (typeof raw === 'number') return isFinite(raw) ? raw : 0;
+  if (raw instanceof Date) {
+    var dt = raw.getTime();
+    return isFinite(dt) ? dt : 0;
+  }
+  var s = String(raw).trim();
+  if (!s || /^sending/i.test(s)) return 0;
+  var m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,3}))?$/);
+  if (m) {
+    var ms = Number(String(m[7] || '0').concat('000').slice(0, 3));
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0), ms) - (4 * 60 * 60 * 1000);
+  }
+  var parsed = Date.parse(s);
+  return isFinite(parsed) ? parsed : 0;
+}
+
+function formatChatTimestampDubai_(raw) {
+  var ms = parseChatTimestampMs_(raw);
+  if (!ms) return String(raw || '').trim();
+  return Utilities.formatDate(new Date(ms), 'Asia/Dubai', 'yyyy-MM-dd HH:mm:ss');
+}
+
+function normalizeChatMessageGas_(row) {
+  var copy = {};
+  for (var k in row) {
+    if (Object.prototype.hasOwnProperty.call(row, k)) copy[k] = row[k];
+  }
+  copy.MessageID = String(row.MessageID || '').trim();
+  copy.RiderID = String(row.RiderID || '').trim().toUpperCase();
+  copy.SenderType = String(row.SenderType || '').trim().toUpperCase();
+  copy.IsRead = String(row.IsRead || 'FALSE').trim().toUpperCase();
+  copy.SentAt = formatChatTimestampDubai_(row.SentAt);
+  copy.MessageType = String(row.MessageType || 'TEXT').trim().toUpperCase();
+  return copy;
 }
 
 /**
@@ -1023,8 +1061,10 @@ function getAllRows_(sheetName) {
     var row = values[r];
     if (row.join('') === '') continue;
     var obj = { _rowIndex: r + 1 };
-    for (var c = 0; c < rawHeaders.length; c++) {
-      obj[rawHeaders[c]] = row[c];
+    for (var c = 0; c < headers.length; c++) {
+      if (headers[c]) {
+        obj[headers[c]] = row[c];
+      }
     }
     result.push(obj);
   }
@@ -1190,6 +1230,11 @@ function createNotification_(riderId, title, message, type) {
   });
 }
 
+function formatDubaiStrGas_(raw) {
+  if (raw === null || raw === undefined || raw === '') return '';
+  return formatChatTimestampDubai_(raw);
+}
+
 function sanitizeRider_(r) {
   if (!r) return null;
   var copy = {};
@@ -1200,8 +1245,30 @@ function sanitizeRider_(r) {
       copy[k] = r[k];
     }
   }
+  copy.RiderID = String(copy.RiderID || '').trim().toUpperCase();
+  copy.FullName = String(copy.FullName || '').trim();
+  copy.Mobile = String(copy.Mobile || '').trim();
+  copy.Email = String(copy.Email || '').trim();
+  copy.BikeNumber = String(copy.BikeNumber || '').trim().toUpperCase();
+  var normStatus = String(copy.Status || 'PENDING').trim().toUpperCase();
+  copy.Status = normStatus || 'PENDING';
+  if (!String(copy.Account_Status || '').trim()) {
+    copy.Account_Status =
+      normStatus === 'PENDING' ? 'Pending' :
+      normStatus === 'SUSPENDED' ? 'Suspended' :
+      normStatus === 'REMOVED' ? 'Removed' :
+      (normStatus === 'REJECTED' || normStatus === 'INACTIVE') ? 'Inactive' : 'Active';
+  }
+  copy.RegistrationDate = formatDubaiStrGas_(copy.RegistrationDate);
+  copy.ApprovalDate = formatDubaiStrGas_(copy.ApprovalDate);
+  copy.LastLogin = formatDubaiStrGas_(copy.LastLogin);
+  copy.CreatedAt = formatDubaiStrGas_(copy.CreatedAt);
+  copy.UpdatedAt = formatDubaiStrGas_(copy.UpdatedAt);
+  copy.ProfileUpdatedOnceAt = formatDubaiStrGas_(copy.ProfileUpdatedOnceAt);
+  copy.ApprovedBy = String(copy.ApprovedBy || '').trim();
+  copy.RejectionReason = String(copy.RejectionReason || '').trim();
+  copy.Is_Deleted = String(copy.Is_Deleted || 'FALSE').trim().toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE';
   copy.ProfileLocked = String(copy.ProfileLocked || '').trim().toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE';
-  copy.ProfileUpdatedOnceAt = String(copy.ProfileUpdatedOnceAt || '');
   return copy;
 }
 
@@ -1267,7 +1334,21 @@ function upsertOilMechanicAssignment_(params) {
   return rec;
 }
 
+function inferMimeType_(rawMimeType, fileName) {
+  var mime = String(rawMimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (!mime || mime === 'application/octet-stream') {
+    var name = String(fileName || '').trim().toLowerCase();
+    if (/\.pdf$/.test(name)) return 'application/pdf';
+    if (/\.png$/.test(name)) return 'image/png';
+    if (/\.webp$/.test(name)) return 'image/webp';
+    if (/\.jpe?g$/.test(name)) return 'image/jpeg';
+  }
+  return mime || 'application/octet-stream';
+}
+
 function savePrivateDriveFile_(rootPropKey, subfolderName, fileName, mimeType, base64Data) {
+  mimeType = inferMimeType_(mimeType, fileName);
   if (ALLOWED_MIME_TYPES.indexOf(mimeType) === -1) {
     throw new Error('Invalid file type. Allowed: JPEG, PNG, WEBP, PDF.');
   }
@@ -2424,24 +2505,34 @@ function normalizePlate_(val) {
 
 function handleGetAdminDashboard_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+  var tombMap = typeof getActiveTombstoneMapGas_ === 'function' ? getActiveTombstoneMapGas_() : {};
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).filter(function (r) {
+    return String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.RIDERS, r.RiderID, tombMap, 'HARD_DELETE'));
+  });
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
+    return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE'));
+  });
   var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER);
   var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING);
   var penalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS);
   var inspections = getAllRows_(FLEDX_SHEETS.BIKE_INSPECTIONS);
   var maintenance = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY);
   var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-    return a.AssignmentStatus === 'ACTIVE';
+    return String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
   });
 
   var activeRiderMap = {};
   for (var x = 0; x < assignments.length; x++) {
-    activeRiderMap[assignments[x].RiderID] = true;
+    activeRiderMap[String(assignments[x].RiderID || '').trim().toUpperCase()] = true;
   }
 
   var countBy = function (arr, field, val) {
-    return arr.filter(function (x) { return x[field] === val; }).length;
+    var target = String(val || '').trim().toUpperCase();
+    return arr.filter(function (x) {
+      return String(x[field] || '').trim().toUpperCase() === target;
+    }).length;
   };
   var groupBy = function (arr, field) {
     var map = {};
@@ -2496,10 +2587,14 @@ function handleGetAdminDashboard_(payload) {
 function handleSearchRiders_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
   var q = String(payload.query || '').trim().toLowerCase();
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var tombMap = typeof getActiveTombstoneMapGas_ === 'function' ? getActiveTombstoneMapGas_() : {};
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).filter(function (r) {
+    return String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.RIDERS, r.RiderID, tombMap, 'HARD_DELETE'));
+  });
   var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
   var activeList = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
-    return a.AssignmentStatus === 'ACTIVE';
+    return String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
   });
 
   var out = [];
@@ -2618,62 +2713,91 @@ function handleGetAllRiders_(payload) {
       return String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
         !isRecordTombstonedGas_(FLEDX_SHEETS.RIDERS, r.RiderID, tombMap, 'HARD_DELETE');
     })
-    .map(sanitizeRider_);
+    .map(sanitizeRider_)
+    .sort(function (a, b) {
+      var aPend = a.Status === 'PENDING' ? 0 : 1;
+      var bPend = b.Status === 'PENDING' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return parseChatTimestampMs_(b.RegistrationDate || b.CreatedAt) - parseChatTimestampMs_(a.RegistrationDate || a.CreatedAt);
+    });
   return jsonOk_('Riders loaded.', riders);
 }
 
 function handleApproveRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var riderId = String(payload.RiderID || '').trim();
+  var riderId = String(payload.RiderID || '').trim().toUpperCase();
   var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
   if (!rider) return jsonErr_('Rider not found.');
   var now = nowDubai_();
   updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
     Status: 'APPROVED',
+    Account_Status: 'Active',
+    Account_Status_Reason: '',
     ApprovedBy: ctx.admin.AdminEmail,
     ApprovalDate: now,
     RejectionReason: '',
     UpdatedAt: now
   });
+  var updated = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
   createNotification_(riderId, 'Registration Approved', 'Welcome to FLEDX! Your rider account is now approved.', 'REGISTRATION_APPROVED');
   logActivity_('ADMIN', ctx.admin.AdminID, 'APPROVE_RIDER', 'Approved rider ' + riderId);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('riders', 'approveRider', riderId, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Riders', 'approveRider', riderId, ctx.admin.AdminEmail);
   }
-  return jsonOk_('Rider approved.', null);
+  return jsonOk_('Rider approved.', sanitizeRider_(updated));
 }
 
 function handleRejectRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var riderId = String(payload.RiderID || '').trim();
+  var riderId = String(payload.RiderID || '').trim().toUpperCase();
   var reason = String(payload.RejectionReason || 'Does not meet requirements').trim();
   var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
   if (!rider) return jsonErr_('Rider not found.');
+  var now = nowDubai_();
   updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
     Status: 'REJECTED',
+    Account_Status: 'Inactive',
+    Account_Status_Reason: reason,
+    ApprovedBy: ctx.admin.AdminEmail,
+    ApprovalDate: now,
     RejectionReason: reason,
-    UpdatedAt: nowDubai_()
+    UpdatedAt: now
   });
+  var updated = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+  createNotification_(riderId, 'Registration Rejected', 'Reason: ' + reason, 'REGISTRATION_REJECTED');
   logActivity_('ADMIN', ctx.admin.AdminID, 'REJECT_RIDER', 'Rejected rider ' + riderId + ': ' + reason);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('riders', 'rejectRider', riderId, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Riders', 'rejectRider', riderId, ctx.admin.AdminEmail);
   }
-  return jsonOk_('Rider rejected.', null);
+  return jsonOk_('Rider rejected.', sanitizeRider_(updated));
 }
 
 function handleSuspendRider_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  var riderId = String(payload.RiderID || '').trim();
-  var nextStatus = String(payload.Status || 'SUSPENDED').trim();
+  var riderId = String(payload.RiderID || '').trim().toUpperCase();
+  var nextStatus = String(payload.Status || 'SUSPENDED').trim().toUpperCase();
   if (['SUSPENDED', 'APPROVED'].indexOf(nextStatus) === -1) return jsonErr_('Invalid status.');
   var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
   if (!rider) return jsonErr_('Rider not found.');
-  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, { Status: nextStatus, UpdatedAt: nowDubai_() });
+  var now = nowDubai_();
+  var upd = {
+    Status: nextStatus,
+    Account_Status: nextStatus === 'SUSPENDED' ? 'Suspended' : 'Active',
+    UpdatedAt: now
+  };
+  if (nextStatus === 'APPROVED') {
+    upd.ApprovedBy = ctx.admin.AdminEmail;
+    upd.ApprovalDate = now;
+    upd.RejectionReason = '';
+    upd.Account_Status_Reason = '';
+  }
+  updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, upd);
+  var updated = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
   logActivity_('ADMIN', ctx.admin.AdminID, nextStatus === 'SUSPENDED' ? 'SUSPEND_RIDER' : 'REACTIVATE_RIDER', 'Set ' + riderId + ' to ' + nextStatus);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('riders', 'suspendRider', riderId, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Riders', 'suspendRider', riderId, ctx.admin.AdminEmail);
   }
-  return jsonOk_('Rider status updated to ' + nextStatus + '.', null);
+  return jsonOk_('Rider status updated to ' + nextStatus + '.', sanitizeRider_(updated));
 }
 
 function handleAdminAddRider_(payload) {
@@ -2716,6 +2840,7 @@ function handleAdminAddRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      BikeNumber: String(payload.BikeNumber || '').trim().toUpperCase(),
       SIM_Type: equip.fields.SIM_Type,
       SIM_Type_Other: equip.fields.SIM_Type_Other,
       Company_Number: equip.fields.Company_Number,
@@ -2733,6 +2858,8 @@ function handleAdminAddRider_(payload) {
       ProfilePhotoFileID: '',
       PINHash: hashSecret_(pin),
       Status: status,
+      Account_Status: status === 'APPROVED' ? 'Active' : 'Pending',
+      Account_Status_Reason: '',
       RegistrationDate: now,
       ApprovedBy: status === 'APPROVED' ? String(ctx.admin.AdminEmail || ctx.admin.AdminID) : '',
       ApprovalDate: status === 'APPROVED' ? now : '',
@@ -2740,12 +2867,13 @@ function handleAdminAddRider_(payload) {
       LastLogin: '',
       CreatedAt: now,
       UpdatedAt: now,
+      Is_Deleted: 'FALSE',
       ProfileLocked: 'FALSE',
       ProfileUpdatedOnceAt: ''
     });
     logActivity_('ADMIN', ctx.admin.AdminID, 'ADD_RIDER', 'Added rider ' + riderId + ' (' + fullName + ').');
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('riders', 'adminAddRider', riderId, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_('Riders', 'adminAddRider', riderId, ctx.admin.AdminEmail);
     }
     return jsonOk_(
       'Rider "' + fullName + '" (' + riderId + ') added successfully.',
@@ -2782,10 +2910,12 @@ function handleAdminUpdateRider_(payload) {
     SIM_Company: equip.fields.SIM_Company,
     SIM_Company_Other: equip.fields.SIM_Company_Other
   };
-  var cols = ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation'];
+  var cols = ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation', 'BikeNumber'];
   for (var i = 0; i < cols.length; i++) {
     var k = cols[i];
-    if (payload[k] !== undefined) updates[k] = String(payload[k]).trim();
+    if (payload[k] !== undefined) {
+      updates[k] = k === 'BikeNumber' ? String(payload[k]).trim().toUpperCase() : String(payload[k]).trim();
+    }
   }
   var lockNote = '';
   if (payload.ProfileLocked !== undefined) {
@@ -2802,7 +2932,7 @@ function handleAdminUpdateRider_(payload) {
   updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, updates);
   logActivity_('ADMIN', ctx.admin.AdminID, 'UPDATE_RIDER', 'Updated rider ' + rider.RiderID + lockNote);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('riders', 'adminUpdateRider', rider.RiderID, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Riders', 'adminUpdateRider', rider.RiderID, ctx.admin.AdminEmail);
   }
   var msg = payload.ProfileLocked !== undefined
     ? (updates.ProfileLocked === 'FALSE' ? 'Rider profile editing unlocked.' : 'Rider profile editing locked.')
@@ -4140,17 +4270,56 @@ function handleGetAllConversations_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
   var msgs = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES);
   var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var bikes = getAllRows_(FLEDX_SHEETS.BIKES);
+
+  var bikeById = {};
+  for (var bi = 0; bi < bikes.length; bi++) {
+    var bk = bikes[bi];
+    var bkId = String(bk.BikeID || '').trim().toUpperCase();
+    if (bkId) bikeById[bkId] = bk;
+  }
+  var activeAssignByRider = {};
+  for (var ai = 0; ai < assignments.length; ai++) {
+    var asn = assignments[ai];
+    if (String(asn.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE') {
+      var aRid = String(asn.RiderID || '').trim().toUpperCase();
+      if (aRid) activeAssignByRider[aRid] = asn;
+    }
+  }
+  var buildMeta = function (r, rid) {
+    var asn = activeAssignByRider[rid];
+    var bk = asn ? bikeById[String(asn.BikeID || '').trim().toUpperCase()] : null;
+    return {
+      RiderMobile: String((r && r.Mobile) || ''),
+      Project: String((r && r.Project) || ''),
+      WorkLocation: String((r && r.WorkLocation) || ''),
+      RiderStatus: String((r && r.Status) || ''),
+      BikeNumber: String((bk && bk.RegistrationNumber) || (asn && asn.RegistrationNumber) || ''),
+      BikeStatus: String((bk && bk.BikeStatus) || ''),
+      BikeBrand: String((bk && bk.BikeBrand) || (asn && asn.BikeBrand) || '')
+    };
+  };
+
   var convs = {};
-  var riderMap = {};
+  var riderObjById = {};
   for (var i = 0; i < riders.length; i++) {
     var r = riders[i];
     var rId = String(r.RiderID || '').trim().toUpperCase();
     if (!rId) continue;
-    riderMap[rId] = r.FullName || rId;
+    riderObjById[rId] = r;
     if (String(r.Is_Deleted || '').toUpperCase() !== 'TRUE') {
+      var meta = buildMeta(r, rId);
       convs[rId] = {
         RiderID: rId,
-        RiderName: r.FullName || rId,
+        RiderName: String(r.FullName || rId),
+        RiderMobile: meta.RiderMobile,
+        Project: meta.Project,
+        WorkLocation: meta.WorkLocation,
+        RiderStatus: meta.RiderStatus,
+        BikeNumber: meta.BikeNumber,
+        BikeStatus: meta.BikeStatus,
+        BikeBrand: meta.BikeBrand,
         unreadCount: 0,
         lastMessageText: '',
         lastSentAt: '',
@@ -4161,13 +4330,22 @@ function handleGetAllConversations_(payload) {
   }
 
   for (var j = 0; j < msgs.length; j++) {
-    var m = msgs[j];
-    var mRid = String(m.RiderID || '').trim().toUpperCase();
+    var m = normalizeChatMessageGas_(msgs[j]);
+    var mRid = m.RiderID;
     if (!mRid) continue;
     if (!convs[mRid]) {
+      var mRider = riderObjById[mRid] || null;
+      var mMeta = buildMeta(mRider, mRid);
       convs[mRid] = {
         RiderID: mRid,
-        RiderName: riderMap[mRid] || mRid,
+        RiderName: String((mRider && mRider.FullName) || mRid),
+        RiderMobile: mMeta.RiderMobile,
+        Project: mMeta.Project,
+        WorkLocation: mMeta.WorkLocation,
+        RiderStatus: mMeta.RiderStatus,
+        BikeNumber: mMeta.BikeNumber,
+        BikeStatus: mMeta.BikeStatus,
+        BikeBrand: mMeta.BikeBrand,
         unreadCount: 0,
         lastMessageText: '',
         lastSentAt: '',
@@ -4176,7 +4354,7 @@ function handleGetAllConversations_(payload) {
       };
     }
     convs[mRid].messages.push(m);
-    if (String(m.SenderType || '').toUpperCase() === 'RIDER' && String(m.IsRead).toUpperCase() !== 'TRUE') {
+    if (m.SenderType === 'RIDER' && m.IsRead !== 'TRUE') {
       convs[mRid].unreadCount++;
     }
   }
@@ -4184,7 +4362,9 @@ function handleGetAllConversations_(payload) {
   var list = Object.keys(convs).map(function (k) {
     var c = convs[k];
     c.messages.sort(function (a, b) {
-      return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
+      var diff = parseChatTimestampMs_(a.SentAt) - parseChatTimestampMs_(b.SentAt);
+      if (diff !== 0) return diff;
+      return String(a.MessageID || '').localeCompare(String(b.MessageID || ''));
     });
     if (c.messages.length > 0) {
       var last = c.messages[c.messages.length - 1];
@@ -4199,11 +4379,9 @@ function handleGetAllConversations_(payload) {
     var au = a.unreadCount > 0 ? 1 : 0;
     var bu = b.unreadCount > 0 ? 1 : 0;
     if (au !== bu) return bu - au;
-    if (a.lastSentAt !== b.lastSentAt) {
-      if (!a.lastSentAt) return 1;
-      if (!b.lastSentAt) return -1;
-      return String(b.lastSentAt).localeCompare(String(a.lastSentAt));
-    }
+    var aMs = parseChatTimestampMs_(a.lastSentAt);
+    var bMs = parseChatTimestampMs_(b.lastSentAt);
+    if (aMs !== bMs) return bMs - aMs;
     return String(a.RiderName || a.RiderID).localeCompare(String(b.RiderName || b.RiderID));
   });
 
@@ -4227,20 +4405,24 @@ function handleMarkAdminConversationRead_(payload) {
   }
   if (unreadIndices.length > 0) {
     var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
-    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
-    var isReadCol = headers.indexOf('IsRead') + 1;
-    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
-      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
-      var colVals = range.getValues();
-      var touched = false;
-      for (var k = 0; k < unreadIndices.length; k++) {
-        var rIdx = unreadIndices[k] - 2;
-        if (rIdx >= 0 && rIdx < colVals.length) {
-          colVals[rIdx][0] = 'TRUE';
-          touched = true;
+    if (sheet && sheet.getLastRow() >= 2 && sheet.getLastColumn() >= 1) {
+      var sheetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+        return String(h || '').trim();
+      });
+      var isReadCol = sheetHeaders.indexOf('IsRead') + 1;
+      if (isReadCol > 0) {
+        var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+        var colVals = range.getValues();
+        var touched = false;
+        for (var k = 0; k < unreadIndices.length; k++) {
+          var rIdx = unreadIndices[k] - 2;
+          if (rIdx >= 0 && rIdx < colVals.length) {
+            colVals[rIdx][0] = 'TRUE';
+            touched = true;
+          }
         }
+        if (touched) range.setValues(colVals);
       }
-      if (touched) range.setValues(colVals);
     }
   }
   return jsonOk_('Marked read.', null);
@@ -4254,17 +4436,19 @@ function handleSendAdminMessage_(payload) {
   var fileId = '';
   var attachType = '';
 
-  if (payload.Base64Data && payload.MimeType) {
-    var cleanB64 = String(payload.Base64Data);
+  if (payload.Base64Data) {
+    var attachName = String(payload.FileName || 'photo.jpg').trim();
+    var attachMime = inferMimeType_(payload.MimeType, attachName);
+    var cleanB64 = String(payload.Base64Data || '');
     if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
     fileId = savePrivateDriveFile_(
       PROP_KEYS.CHAT_FOLDER_ID,
       riderId,
-      riderId + '_ADMIN_' + (payload.FileName || 'photo.jpg'),
-      payload.MimeType,
+      riderId + '_ADMIN_' + attachName,
+      attachMime,
       cleanB64
     );
-    attachType = payload.MimeType;
+    attachType = attachMime;
   }
   if (!text && !fileId) return jsonErr_('Message text or attachment required.');
 
@@ -5068,26 +5252,30 @@ function handleAdminGetRiderAccounts_(payload) {
   requireAdminSession_(payload);
   var q = String((payload && payload.search) || '').trim().toLowerCase();
   var statusFilter = String((payload && payload.status) || 'ALL').trim();
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  var tombMap = typeof getActiveTombstoneMapGas_ === 'function' ? getActiveTombstoneMapGas_() : {};
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).filter(function (r) {
+    return String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+      (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.RIDERS, r.RiderID, tombMap, 'HARD_DELETE'));
+  });
   var live = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
   var sessions = getAllRows_(FLEDX_SHEETS.RIDER_SESSIONS);
 
   var liveMap = {};
   for (var i = 0; i < live.length; i++) {
-    if (String(live[i].AssignmentStatus || '').toUpperCase() === 'ACTIVE') {
+    if (String(live[i].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE') {
       liveMap[String(live[i].RiderID || '').trim().toUpperCase()] = live[i];
     }
   }
 
   var accounts = [];
   for (var r = 0; r < riders.length; r++) {
-    var row = riders[r];
-    var rid = String(row.RiderID || '').trim().toUpperCase();
+    var row = sanitizeRider_(riders[r]);
+    var rid = row.RiderID;
     var assign = liveMap[rid];
     var acctStatus = String(row.Account_Status || '').trim();
     if (!acctStatus) {
-      var st = String(row.Status || '').toUpperCase();
-      acctStatus = st === 'SUSPENDED' ? 'Suspended' : (st === 'REMOVED' ? 'Removed' : (st === 'REJECTED' ? 'Inactive' : 'Active'));
+      var st = String(row.Status || '').trim().toUpperCase();
+      acctStatus = st === 'PENDING' ? 'Pending' : (st === 'SUSPENDED' ? 'Suspended' : (st === 'REMOVED' ? 'Removed' : ((st === 'REJECTED' || st === 'INACTIVE') ? 'Inactive' : 'Active')));
     }
     var activeCount = 0;
     for (var s = 0; s < sessions.length; s++) {
@@ -5103,8 +5291,11 @@ function handleAdminGetRiderAccounts_(payload) {
       Project: row.Project || '',
       Status: row.Status || '',
       Account_Status: acctStatus,
-      BikeNumber: assign ? (assign.RegistrationNumber || '') : '',
+      BikeNumber: assign ? (assign.RegistrationNumber || '') : (row.BikeNumber || ''),
       BikeID: assign ? (assign.BikeID || '') : '',
+      RegistrationDate: row.RegistrationDate || row.CreatedAt || '',
+      ApprovedBy: row.ApprovedBy || '',
+      ApprovalDate: row.ApprovalDate || '',
       Force_Password_Reset: String(row.Force_Password_Reset || 'FALSE').toUpperCase() === 'TRUE',
       LastLogin: row.LastLogin || '',
       Password_Updated_At: row.Password_Updated_At || '',
@@ -5118,6 +5309,12 @@ function handleAdminGetRiderAccounts_(payload) {
     }
     accounts.push(item);
   }
+  accounts.sort(function (a, b) {
+    var aPend = a.Account_Status === 'Pending' || a.Status === 'PENDING' ? 0 : 1;
+    var bPend = b.Account_Status === 'Pending' || b.Status === 'PENDING' ? 0 : 1;
+    if (aPend !== bPend) return aPend - bPend;
+    return parseChatTimestampMs_(b.RegistrationDate) - parseChatTimestampMs_(a.RegistrationDate);
+  });
 
   return jsonOk_('Rider accounts loaded.', {
     accounts: accounts,
@@ -5132,20 +5329,31 @@ function handleAdminSetRiderAccountStatus_(payload) {
     var riderId = String((payload && payload.RiderID) || '').trim().toUpperCase();
     var nextStatus = String((payload && payload.Account_Status) || '').trim();
     var reason = String((payload && payload.Reason) || '').trim();
-    if (['Active', 'Inactive', 'Suspended', 'Removed'].indexOf(nextStatus) === -1) {
-      return jsonErr_('Account_Status must be Active, Inactive, Suspended, or Removed.');
+    if (['Active', 'Pending', 'Inactive', 'Suspended', 'Removed'].indexOf(nextStatus) === -1) {
+      return jsonErr_('Account_Status must be Active, Pending, Inactive, Suspended, or Removed.');
     }
     var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
     if (!rider) return jsonErr_('Rider not found.');
 
     var now = nowDubai_();
-    var mappedStatus = nextStatus === 'Suspended' ? 'SUSPENDED' : (nextStatus === 'Active' ? 'APPROVED' : rider.Status);
-    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+    var mappedStatus =
+      nextStatus === 'Suspended' ? 'SUSPENDED' :
+      nextStatus === 'Active' ? 'APPROVED' :
+      nextStatus === 'Pending' ? 'PENDING' :
+      nextStatus === 'Removed' ? 'REMOVED' : 'INACTIVE';
+    var updates = {
       Account_Status: nextStatus,
       Account_Status_Reason: reason,
       Status: mappedStatus,
       UpdatedAt: now
-    });
+    };
+    if (nextStatus === 'Active') {
+      updates.ApprovedBy = String(ctx.admin.AdminEmail || ctx.admin.AdminID);
+      updates.ApprovalDate = now;
+      updates.RejectionReason = '';
+      updates.Is_Deleted = 'FALSE';
+    }
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, updates);
     if (nextStatus !== 'Active') {
       purgeSubjectSessions_(riderId, String(ctx.admin.AdminEmail), 'Account status changed to ' + nextStatus);
     }
@@ -5157,7 +5365,9 @@ function handleAdminSetRiderAccountStatus_(payload) {
       Details: reason || ('Changed status to ' + nextStatus),
       Created_At: now
     });
-    bumpSyncVersionSafe_('riders', 'adminSetRiderAccountStatus');
+    if (typeof getOrBumpSyncVersion_ === 'function') {
+      getOrBumpSyncVersion_('Riders', 'adminSetRiderAccountStatus', riderId, ctx.admin.AdminEmail);
+    }
     return jsonOk_('Rider account status updated to ' + nextStatus + '.', { RiderID: riderId, Account_Status: nextStatus });
   });
 }
@@ -5420,9 +5630,10 @@ function handleRegisterRider_(payload) {
       return jsonErr_('Rider ID "' + riderId + '" is already registered.');
     }
 
+    var bikeNumber = String(payload.BikeNumber || '').trim().toUpperCase();
     var profilePhotoFileId = '';
-    if (payload.PhotoBase64 && payload.PhotoMimeType) {
-      var mime = String(payload.PhotoMimeType);
+    if (payload.PhotoBase64) {
+      var mime = inferMimeType_(payload.PhotoMimeType, payload.PhotoFileName || 'photo.jpg');
       if (mime.indexOf('image/') !== 0) {
         return jsonErr_('Profile photo must be an image file.');
       }
@@ -5452,6 +5663,7 @@ function handleRegisterRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      BikeNumber: bikeNumber,
       SIM_Type: equip.fields.SIM_Type,
       SIM_Type_Other: equip.fields.SIM_Type_Other,
       Company_Number: equip.fields.Company_Number,
@@ -5469,6 +5681,8 @@ function handleRegisterRider_(payload) {
       ProfilePhotoFileID: profilePhotoFileId,
       PINHash: hashSecret_(pin),
       Status: 'PENDING',
+      Account_Status: 'Pending',
+      Account_Status_Reason: '',
       RegistrationDate: now,
       ApprovedBy: '',
       ApprovalDate: '',
@@ -5476,16 +5690,19 @@ function handleRegisterRider_(payload) {
       LastLogin: '',
       CreatedAt: now,
       UpdatedAt: now,
+      Is_Deleted: 'FALSE',
       ProfileLocked: 'FALSE',
       ProfileUpdatedOnceAt: ''
     });
-    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval).');
+    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval): ' + fullName + (bikeNumber ? ' · Bike: ' + bikeNumber : ''));
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('riders', 'REGISTER_RIDER', riderId, riderId);
+      getOrBumpSyncVersion_('Riders', 'registerRider', riderId, riderId);
     }
     return jsonOk_('Registration submitted! Please wait for Admin approval before logging in.', {
       RiderID: riderId,
       Status: 'PENDING',
+      BikeNumber: bikeNumber,
+      RegistrationDate: now,
       ProfilePhotoFileID: profilePhotoFileId
     });
   });
@@ -5878,7 +6095,8 @@ function getActiveBikeForRider_(riderId) {
   if (!active) return null;
   var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', active.BikeID);
   if (!bike) return null;
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
+  var mulkiyaFileId = String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim();
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
   return {
     AssignmentID: active.AssignmentID,
     AssignedDate: active.AssignedDate,
@@ -5891,7 +6109,9 @@ function getActiveBikeForRider_(riderId) {
     WorkLocation: bike.WorkLocation,
     CurrentKM: Number(bike.CurrentKM || 0),
     BikeStatus: bike.BikeStatus,
-    HasMulkiya: Boolean(bike.MulkiyaFileID),
+    HasMulkiya: Boolean(mulkiyaFileId),
+    MulkiyaFileID: mulkiyaFileId,
+    Mulkiya_Drive_File_ID: mulkiyaFileId,
     MulkiyaExpiry: bike.MulkiyaExpiry || '',
     Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
     Mulkiya_Status: info.Mulkiya_Status,
@@ -5913,24 +6133,36 @@ function handleGetBikeMulkiya_(payload) {
     return jsonErr_('No active bike assigned. Mulkiya access is restricted.');
   }
   var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
-  if (!bike || !bike.MulkiyaFileID) {
+  var mulkiyaFileId = bike ? String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim() : '';
+  if (!bike || !mulkiyaFileId) {
     return jsonErr_('Mulkiya has not been uploaded for this bike yet.');
   }
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
-  var file = DriveApp.getFileById(bike.MulkiyaFileID);
-  var blob = file.getBlob();
-  return jsonOk_('Mulkiya loaded securely.', {
-    BikeID: bike.BikeID,
-    RegistrationNumber: bike.RegistrationNumber,
-    MulkiyaExpiry: bike.MulkiyaExpiry,
-    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
-    Mulkiya_Status: info.Mulkiya_Status,
-    Days_To_Expiry: info.Days_To_Expiry,
-    Indicator_Color: info.Indicator_Color,
-    FileName: file.getName(),
-    MimeType: blob.getContentType(),
-    Base64Data: Utilities.base64Encode(blob.getBytes())
-  });
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
+  try {
+    var file = DriveApp.getFileById(mulkiyaFileId);
+    if (!file || file.isTrashed()) {
+      return jsonErr_('Mulkiya file is missing or deleted in Google Drive.');
+    }
+    var blob = file.getBlob();
+    var fileName = file.getName();
+    return jsonOk_('Mulkiya loaded securely.', {
+      BikeID: bike.BikeID,
+      RegistrationNumber: bike.RegistrationNumber,
+      HasMulkiya: true,
+      MulkiyaFileID: mulkiyaFileId,
+      Mulkiya_Drive_File_ID: mulkiyaFileId,
+      MulkiyaExpiry: bike.MulkiyaExpiry || '',
+      Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
+      Mulkiya_Status: info.Mulkiya_Status,
+      Days_To_Expiry: info.Days_To_Expiry,
+      Indicator_Color: info.Indicator_Color,
+      FileName: fileName,
+      MimeType: inferMimeType_(blob.getContentType() || file.getMimeType(), fileName),
+      Base64Data: Utilities.base64Encode(blob.getBytes())
+    });
+  } catch (err) {
+    return jsonErr_('Unable to read Mulkiya file from Google Drive: ' + (err && err.message ? err.message : 'File not found or access denied.'));
+  }
 }
 
 function handleGetBikeHistory_(payload) {
@@ -6248,11 +6480,13 @@ function handleGetMyConversation_(payload) {
   var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
   var rows = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
     return String(m.RiderID || '').trim().toUpperCase() === riderId;
-  }).sort(function (a, b) {
-    return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
+  }).map(normalizeChatMessageGas_).sort(function (a, b) {
+    var diff = parseChatTimestampMs_(a.SentAt) - parseChatTimestampMs_(b.SentAt);
+    if (diff !== 0) return diff;
+    return String(a.MessageID || '').localeCompare(String(b.MessageID || ''));
   });
 
-  // Mark admin messages as read in one batched column write
+  // Mark admin messages as read in one batched column write using the real Sheet header order
   var unreadIndices = [];
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i].SenderType || '').toUpperCase() === 'ADMIN' && String(rows[i].IsRead).toUpperCase() !== 'TRUE') {
@@ -6262,20 +6496,24 @@ function handleGetMyConversation_(payload) {
   }
   if (unreadIndices.length > 0) {
     var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
-    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
-    var isReadCol = headers.indexOf('IsRead') + 1;
-    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
-      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
-      var colVals = range.getValues();
-      var touched = false;
-      for (var k = 0; k < unreadIndices.length; k++) {
-        var rIdx = unreadIndices[k] - 2;
-        if (rIdx >= 0 && rIdx < colVals.length) {
-          colVals[rIdx][0] = 'TRUE';
-          touched = true;
+    if (sheet && sheet.getLastRow() >= 2 && sheet.getLastColumn() >= 1) {
+      var sheetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+        return String(h || '').trim();
+      });
+      var isReadCol = sheetHeaders.indexOf('IsRead') + 1;
+      if (isReadCol > 0) {
+        var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+        var colVals = range.getValues();
+        var touched = false;
+        for (var k = 0; k < unreadIndices.length; k++) {
+          var rIdx = unreadIndices[k] - 2;
+          if (rIdx >= 0 && rIdx < colVals.length) {
+            colVals[rIdx][0] = 'TRUE';
+            touched = true;
+          }
         }
+        if (touched) range.setValues(colVals);
       }
-      if (touched) range.setValues(colVals);
     }
   }
   return jsonOk_('Conversation loaded.', rows);
@@ -6288,15 +6526,19 @@ function handleSendChatMessage_(payload) {
   var fileId = '';
   var attachType = '';
 
-  if (payload.Base64Data && payload.MimeType) {
+  if (payload.Base64Data) {
+    var attachName = String(payload.FileName || 'photo.jpg').trim();
+    var attachMime = inferMimeType_(payload.MimeType, attachName);
+    var cleanB64 = String(payload.Base64Data || '');
+    if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
     fileId = savePrivateDriveFile_(
       PROP_KEYS.CHAT_FOLDER_ID,
       riderId,
-      riderId + '_CHAT_' + (payload.FileName || 'photo.jpg'),
-      payload.MimeType,
-      payload.Base64Data
+      riderId + '_CHAT_' + attachName,
+      attachMime,
+      cleanB64
     );
-    attachType = payload.MimeType;
+    attachType = attachMime;
   }
 
   var isLoc = payload.MessageType === 'LOCATION' || Boolean(payload.Latitude && payload.Longitude);
@@ -6388,15 +6630,15 @@ function handleUploadDocument_(payload) {
   var ctx = requireRiderSession_(payload);
   var docType = String(payload.DocumentType || '').trim().toUpperCase();
   var fileName = String(payload.FileName || 'document.jpg').trim();
-  var mimeType = String(payload.MimeType || '').trim();
+  var mimeType = inferMimeType_(payload.MimeType, fileName);
   var base64Data = String(payload.Base64Data || '').trim();
   var expiryDate = String(payload.ExpiryDate || '').trim();
 
   if (['EMIRATES_ID', 'DRIVING_LICENCE'].indexOf(docType) === -1) {
     return jsonErr_('Riders may only upload EMIRATES_ID or DRIVING_LICENCE.');
   }
-  if (!base64Data || !mimeType) {
-    return jsonErr_('File payload and MIME type are required.');
+  if (!base64Data) {
+    return jsonErr_('File payload is required.');
   }
 
   var now = nowDubai_();
@@ -6441,8 +6683,10 @@ function handleUploadDocument_(payload) {
   });
 
   logActivity_('RIDER', ctx.rider.RiderID, 'DOCUMENT_UPLOAD', 'Uploaded ' + docType + ' (' + docId + ').');
+  bumpSyncVersionSafe_('Documents', 'uploadDocument');
   return jsonOk_('Document uploaded securely and queued for Admin review.', {
     DocumentID: docId,
+    DriveFileID: uploaded.fileId,
     File_ID: uploaded.fileId,
     Drive_View_Link: uploaded.driveViewLink,
     ReviewStatus: 'PENDING'
@@ -6451,8 +6695,26 @@ function handleUploadDocument_(payload) {
 
 function handleGetMyDocuments_(payload) {
   var ctx = requireRiderSession_(payload);
+  var rid = String(ctx.rider.RiderID || '').trim().toUpperCase();
   var docs = getAllRows_(FLEDX_SHEETS.DOCUMENTS).filter(function (d) {
-    return d.RiderID === ctx.rider.RiderID && d.DocumentType !== 'MULKIYA' && String(d.IsReplaced || '').toUpperCase() !== 'TRUE';
+    var rowRid = String(d.RiderID || '').trim().toUpperCase();
+    var rowType = String(d.DocumentType || '').trim().toUpperCase();
+    var isDeleted = String(d.Is_Deleted || '').trim().toUpperCase() === 'TRUE';
+    var isReplaced = String(d.IsReplaced || '').trim().toUpperCase() === 'TRUE';
+    return rowRid === rid && rowType !== 'MULKIYA' && !isDeleted && !isReplaced;
+  }).map(function (d) {
+    var copy = {};
+    for (var k in d) {
+      if (Object.prototype.hasOwnProperty.call(d, k)) copy[k] = d[k];
+    }
+    var fid = String(d.DriveFileID || d.File_ID || '').trim();
+    copy.RiderID = String(d.RiderID || '').trim().toUpperCase();
+    copy.DocumentType = String(d.DocumentType || '').trim().toUpperCase();
+    copy.DriveFileID = fid;
+    copy.File_ID = fid;
+    copy.ReviewStatus = String(d.ReviewStatus || d.Document_Status || d.Status || 'PENDING').trim().toUpperCase();
+    copy.UploadDate = String(d.UploadDate || d.UploadedAt || '').trim();
+    return copy;
   }).reverse();
   return jsonOk_('Documents loaded.', docs);
 }
@@ -6521,18 +6783,19 @@ function handleGetDocumentSecurely_(payload) {
   } else if (sess.type === 'RIDER') {
     var rid = String(sess.subjectId || '').trim().toUpperCase();
     var activeBike = getActiveBikeForRider_(rid);
+    var activeBikeId = activeBike ? String(activeBike.BikeID || '').trim().toUpperCase() : '';
     if (relatedRiderId && relatedRiderId === rid) {
-      allowed = docType !== 'MULKIYA' || (activeBike && String(activeBike.BikeID || '').toUpperCase() === relatedBikeId);
-    } else if (docType === 'MULKIYA' && activeBike && String(activeBike.BikeID || '').toUpperCase() === relatedBikeId) {
+      allowed = docType !== 'MULKIYA' || Boolean(activeBikeId && activeBikeId === relatedBikeId);
+    } else if (docType === 'MULKIYA' && activeBikeId && activeBikeId === relatedBikeId) {
       allowed = true;
     } else {
-      // Check rider profile photo, active bike mulkiya, oil change receipts, and fine payment receipts
+      // Check rider profile photo, active bike mulkiya, oil change receipts, fine receipts/disputes, part/repair photos, and chat attachments
       var riderRow = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', rid);
       if (riderRow && String(riderRow.ProfilePhotoFileID || '').trim() === driveFileId) {
         allowed = true;
       }
-      if (!allowed && activeBike) {
-        var bRow = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
+      if (!allowed && activeBikeId) {
+        var bRow = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBikeId);
         if (bRow && (String(bRow.MulkiyaFileID || '').trim() === driveFileId || String(bRow.Mulkiya_Drive_File_ID || '').trim() === driveFileId)) {
           allowed = true;
         }
@@ -6559,6 +6822,54 @@ function handleGetDocumentSecurely_(payload) {
             break;
           }
         }
+      }
+      if (!allowed) {
+        try {
+          var fds = getAllRows_(FLEDX_SHEETS.FINE_DISPUTES);
+          for (var fd = 0; fd < fds.length; fd++) {
+            if (String(fds[fd].Rider_ID || '').trim().toUpperCase() === rid &&
+                String(fds[fd].Supporting_Photo_FileIDs || '').indexOf(driveFileId) !== -1) {
+              allowed = true;
+              break;
+            }
+          }
+        } catch (e) {}
+      }
+      if (!allowed) {
+        try {
+          var prs = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS);
+          for (var pr = 0; pr < prs.length; pr++) {
+            if (String(prs[pr].Rider_ID || '').trim().toUpperCase() === rid &&
+                String(prs[pr].Photo_File_ID || '').trim() === driveFileId) {
+              allowed = true;
+              break;
+            }
+          }
+        } catch (e) {}
+      }
+      if (!allowed) {
+        try {
+          var rrs = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS);
+          for (var rr = 0; rr < rrs.length; rr++) {
+            if (String(rrs[rr].Rider_ID || '').trim().toUpperCase() === rid &&
+                String(rrs[rr].Photo_File_ID || '').trim() === driveFileId) {
+              allowed = true;
+              break;
+            }
+          }
+        } catch (e) {}
+      }
+      if (!allowed) {
+        try {
+          var cms = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES);
+          for (var cm = 0; cm < cms.length; cm++) {
+            if (String(cms[cm].RiderID || '').trim().toUpperCase() === rid &&
+                String(cms[cm].AttachmentFileID || '').trim() === driveFileId) {
+              allowed = true;
+              break;
+            }
+          }
+        } catch (e) {}
       }
     }
     if (!allowed) {
@@ -6619,12 +6930,13 @@ function handleGetDocumentSecurely_(payload) {
       return jsonErr_('Document file is missing or deleted in Google Drive.');
     }
     var blob = file.getBlob();
+    var resolvedFileName = fileName || file.getName();
     return jsonOk_('Document retrieved securely.', {
       DocumentID: resolvedDocId,
       FileID: driveFileId,
       DriveFileID: driveFileId,
-      FileName: fileName || file.getName(),
-      MimeType: blob.getContentType() || file.getMimeType() || 'application/octet-stream',
+      FileName: resolvedFileName,
+      MimeType: inferMimeType_(blob.getContentType() || file.getMimeType(), resolvedFileName),
       UploadDate: uploadDate,
       Base64Data: Utilities.base64Encode(blob.getBytes())
     });
@@ -6677,28 +6989,98 @@ function handleBulkUploadDocuments_(payload) {
         }
       }
 
-      var docType = String(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER')).toUpperCase();
-      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.RIDER_DOCS_FOLDER_ID;
-      var ownerId = matchedRider ? String(matchedRider.RiderID) : (matchedBike ? String(matchedBike.BikeID) : 'UNMATCHED');
-      var fileId = savePrivateDriveFile_(folderKey, ownerId, fileName, mimeType, b64);
+      var docType = String(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER')).trim().toUpperCase();
+      var expiryDate = String(f.ExpiryDate || f.expiryDate || '').trim();
+      var resolvedMime = inferMimeType_(mimeType, fileName);
+      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
+      var matchedRiderId = matchedRider ? String(matchedRider.RiderID).trim().toUpperCase() : '';
+      var matchedBikeId = matchedBike ? String(matchedBike.BikeID).trim().toUpperCase() : '';
+      var ownerId = matchedRiderId || matchedBikeId || 'UNMATCHED';
+      var newDocId = generateId_('DOC');
+      var uploaded = savePrivateDriveFileWithMeta_(
+        folderKey,
+        ownerId,
+        ownerId + '_' + docType + '_' + fileName,
+        resolvedMime,
+        b64,
+        {
+          fileType: docType,
+          relatedRecordId: newDocId,
+          relatedRiderId: matchedRiderId,
+          relatedBikeId: matchedBikeId,
+          uploadedBy: String(ctx.admin.AdminEmail),
+          documentStatus: 'ACTIVE'
+        }
+      );
+
+      var prevDocId = '';
+      if (docType === 'MULKIYA' && matchedBikeId) {
+        var existingDocs = getAllRows_(FLEDX_SHEETS.DOCUMENTS);
+        for (var ed = 0; ed < existingDocs.length; ed++) {
+          var eRow = existingDocs[ed];
+          if (
+            String(eRow.BikeID || '').trim().toUpperCase() === matchedBikeId &&
+            String(eRow.DocumentType || '').trim().toUpperCase() === 'MULKIYA' &&
+            String(eRow.IsReplaced || '').trim().toUpperCase() !== 'TRUE'
+          ) {
+            if (!prevDocId) prevDocId = String(eRow.DocumentID || '');
+            updateRowObj_(FLEDX_SHEETS.DOCUMENTS, eRow._rowIndex, {
+              IsReplaced: 'TRUE',
+              Document_Status: 'REPLACED',
+              ReplacedAt: now,
+              ReplacedBy: String(ctx.admin.AdminEmail),
+              ReplacedByDocID: newDocId
+            });
+          }
+        }
+      }
 
       appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
-        DocumentID: generateId_('DOC'),
-        RiderID: matchedRider ? String(matchedRider.RiderID) : '',
-        BikeID: matchedBike ? String(matchedBike.BikeID) : '',
+        DocumentID: newDocId,
+        RiderID: matchedRiderId,
+        BikeID: matchedBikeId,
         DocumentType: docType,
+        DriveFileID: uploaded.fileId,
+        File_ID: uploaded.fileId,
+        Drive_View_Link: uploaded.driveViewLink,
+        Drive_Download_Link: uploaded.driveDownloadLink,
         FileName: fileName,
-        DriveFileID: fileId,
-        UploadedAt: now,
-        UploadedBy: String(ctx.admin.AdminEmail),
-        Status: 'APPROVED'
+        UploadDate: now,
+        ExpiryDate: expiryDate,
+        ReviewStatus: 'APPROVED',
+        Document_Status: 'ACTIVE',
+        IsReplaced: 'FALSE',
+        PreviousDocumentID: prevDocId,
+        ReplacedByDocID: '',
+        ReplacedBy: '',
+        ReplacedAt: '',
+        AdminRemarks: 'Bulk uploaded by Admin',
+        ReviewedBy: String(ctx.admin.AdminEmail),
+        ReviewedAt: now
       });
+
+      if (docType === 'MULKIYA' && matchedBike) {
+        var nextExpiry = expiryDate || String(matchedBike.MulkiyaExpiry || '');
+        var mInfo = computeMulkiyaInfo_(nextExpiry, uploaded.fileId);
+        updateRowObj_(FLEDX_SHEETS.BIKES, matchedBike._rowIndex, {
+          MulkiyaFileID: uploaded.fileId,
+          MulkiyaExpiry: nextExpiry,
+          Mulkiya_Expiry_Date: mInfo.Mulkiya_Expiry_Date,
+          Mulkiya_Status: mInfo.Mulkiya_Status,
+          Days_To_Expiry: mInfo.Days_To_Expiry === null ? '' : mInfo.Days_To_Expiry,
+          Mulkiya_Drive_File_ID: uploaded.fileId,
+          Mulkiya_View_Link: uploaded.driveViewLink,
+          UpdatedAt: now,
+          Last_Updated_At: now
+        });
+      }
+
       uploadedCount++;
-      results.push({ FileName: fileName, matchedTo: ownerId, status: 'UPLOADED' });
+      results.push({ FileName: fileName, DocumentID: newDocId, DriveFileID: uploaded.fileId, matchedTo: ownerId, status: 'UPLOADED' });
     }
 
     logActivity_('ADMIN', ctx.admin.AdminEmail, 'BULK_UPLOAD_DOCS', 'Uploaded ' + uploadedCount + ' document(s) to private Google Drive.');
-    bumpSyncVersionSafe_('documents', 'bulkUploadDocuments');
+    bumpSyncVersionSafe_('Documents', 'bulkUploadDocuments');
     return jsonOk_('Uploaded ' + uploadedCount + ' document(s) to private Google Drive.', {
       uploadedCount: uploadedCount,
       results: results

@@ -66,6 +66,7 @@ export function usePWAInstall(appId = 'rider') {
   const [isAndroid, setIsAndroid] = useState(false);
   const [isInIframe, setIsInIframe] = useState<boolean>(() => detectActualIframe());
   const [isInAppBrowser, setIsInAppBrowser] = useState<boolean>(() => detectInAppBrowser());
+  const [installing, setInstalling] = useState<boolean>(false);
   const [installFeedback, setInstallFeedback] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null);
   const [diagnostics, setDiagnostics] = useState<PwaDiagnostics>({
     checked: false,
@@ -268,6 +269,7 @@ export function usePWAInstall(appId = 'rider') {
     if (!promptObj) {
       return { status: 'unavailable' };
     }
+    setInstalling(true);
     try {
       await promptObj.prompt();
       const choice = await promptObj.userChoice;
@@ -289,12 +291,15 @@ export function usePWAInstall(appId = 'rider') {
       const msg = err instanceof Error ? err.message : 'Browser install prompt could not open.';
       setInstallFeedback({ type: 'error', text: msg });
       return { status: 'error', message: msg };
+    } finally {
+      setInstalling(false);
     }
   };
 
   return {
     isInstallable: !!(deferredPrompt || (typeof window !== 'undefined' && window.__fledxInstallPrompt)),
     isInstalled,
+    installing,
     isIOS,
     isAndroid,
     isInIframe,

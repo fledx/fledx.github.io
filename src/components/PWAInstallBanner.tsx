@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Info,
+  Loader2,
   Monitor,
   RefreshCw,
   Share,
@@ -37,15 +38,11 @@ const APP_DISPLAY_META: Record<FledxInstallAppId, { fullName: string; shortName:
   admin: { fullName: 'FLEDX Admin Panel', shortName: 'FLEDX Admin', urlPath: '/admin/' },
 };
 
-function resolveDirectAppUrl(urlPath: string, baseUrl: string, _appId: FledxInstallAppId, isInIframe: boolean): string {
+function resolveDirectAppUrl(urlPath: string, baseUrl: string, _appId: FledxInstallAppId, _isInIframe: boolean): string {
   if (typeof window === 'undefined') return `${DEPLOYED_ORIGIN_FALLBACK}${urlPath}`;
   const origin = window.location.origin || '';
-  const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(origin);
-  const isPreviewEmbedOrigin = /scf\.usercontent\.goog|aistudio\.google\.com/i.test(origin);
-  if ((isInIframe || isPreviewEmbedOrigin) && !isLocal) {
-    return `${DEPLOYED_ORIGIN_FALLBACK}${urlPath}`;
-  }
-  if (!isPreviewEmbedOrigin && (origin.startsWith('http://') || origin.startsWith('https://'))) {
+  const isPreviewEmbedOrigin = /ais-pre-|scf\.usercontent\.goog|aistudio\.google\.com/i.test(origin);
+  if (!isPreviewEmbedOrigin && /^https?:\/\//i.test(origin)) {
     return `${origin.replace(/\/+$/, '')}${withBasePath(urlPath, baseUrl)}`;
   }
   return `${DEPLOYED_ORIGIN_FALLBACK}${urlPath}`;
@@ -62,6 +59,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   const {
     isInstallable,
     isInstalled,
+    installing,
     isIOS,
     isAndroid,
     isInIframe,
@@ -282,16 +280,17 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           <div className={compact ? 'inline-flex items-center gap-1.5' : 'flex flex-wrap gap-2'}>
             <button
               type="button"
+              disabled={installing}
               onClick={() => install()}
               className={
                 compact
-                  ? 'inline-flex items-center gap-1.5 rounded-lg bg-[#16C5AC] px-3 py-2 text-xs font-bold text-[#102139] hover:bg-[#13b099] transition-colors shadow-xs whitespace-nowrap'
-                  : 'flex-1 min-w-[175px] h-11 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-xs flex items-center justify-center gap-2 hover:bg-[#13b099] transition-colors shadow-sm px-3 whitespace-nowrap'
+                  ? 'inline-flex items-center gap-1.5 rounded-lg bg-[#16C5AC] px-3 py-2 text-xs font-bold text-[#102139] hover:bg-[#13b099] transition-colors shadow-xs whitespace-nowrap disabled:opacity-60'
+                  : 'flex-1 min-w-[175px] h-11 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-xs flex items-center justify-center gap-2 hover:bg-[#13b099] transition-colors shadow-sm px-3 whitespace-nowrap disabled:opacity-60'
               }
             >
               <img src={iconSrc} alt={resolvedAppName} className="w-4 h-4 rounded-sm shrink-0" />
-              <Download className="w-4 h-4 shrink-0" />
-              <span className="truncate">{label || `Install ${meta.shortName}`}</span>
+              {installing ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Download className="w-4 h-4 shrink-0" />}
+              <span className="truncate">{installing ? 'Opening Install...' : (label || `Install ${meta.shortName}`)}</span>
             </button>
             {!compact && (
               <button
@@ -322,7 +321,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         {showShortcutModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4" onClick={() => setShowShortcutModal(false)}>
             <div
-              className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139]"
+              className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139] text-left"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-2">
@@ -449,7 +448,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       {showShortcutModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4" onClick={() => setShowShortcutModal(false)}>
           <div
-            className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139]"
+            className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139] text-left"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
@@ -527,7 +526,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       {showGuide && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4" onClick={() => setShowGuide(false)}>
           <div
-            className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139]"
+            className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-white p-4 sm:p-5 shadow-2xl border border-slate-200 space-y-4 text-[#102139] text-left"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">

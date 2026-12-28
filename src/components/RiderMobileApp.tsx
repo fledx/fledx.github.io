@@ -1,3 +1,4 @@
+import { Loader2 } from "lucide-react";
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -5,6 +6,8 @@ import {
   Bell,
   Bike,
   Camera,
+  Check,
+  CheckCheck,
   CheckCircle2,
   ClipboardList,
   Droplets,
@@ -44,6 +47,12 @@ import { getCurrentGpsLocation, type LocationData } from '../utils/location.ts';
 import { doesPartMatchBikeBrand, getPartBikeBrand } from '../utils/bikeBrandParts.ts';
 import { isRiderProfileLocked } from '../utils/profileLock.ts';
 import {
+  formatChatDateKey,
+  formatChatDateLabel,
+  formatChatTime,
+  sortChatMessages,
+} from '../utils/chatFormat.ts';
+import {
   BOX_BRAND_OPTIONS,
   HELMET_BRAND_OPTIONS,
   SIM_TYPE_OPTIONS,
@@ -54,11 +63,12 @@ import {
 } from '../utils/riderBranding.ts';
 import {
   callFledxApi,
+  downloadSecureFile,
   fileToBase64,
   getRiderToken,
-  getSecureFileUrl,
   setRiderToken,
 } from '../services/fledxClient.ts';
+import SecureFileImage from './SecureFileImage.tsx';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallBanner.tsx';
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
@@ -264,6 +274,7 @@ export default function RiderMobileApp() {
   const [docFile, setDocFile] = useState<File | null>(null);
   const [docPreviewUrl, setDocPreviewUrl] = useState<string>('');
   const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const [viewerDoc, setViewerDoc] = useState<{
     fileId: string;
     title: string;
@@ -282,6 +293,7 @@ export default function RiderMobileApp() {
     MulkiyaExpiry?: string;
     Mulkiya_Expiry_Date?: string;
     MulkiyaFileID?: string;
+    Mulkiya_Drive_File_ID?: string;
     HasMulkiya?: boolean;
     Mulkiya_Status?: string;
     Days_To_Expiry?: number | null;
@@ -410,6 +422,8 @@ export default function RiderMobileApp() {
   } | null>(null);
   const [chatText, setChatText] = useState('');
   const [chatSending, setChatSending] = useState(false);
+  const [chatUploadingFile, setChatUploadingFile] = useState(false);
+  const [chatRefreshing, setChatRefreshing] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const lastLoadedChatLenRef = useRef(0);
   const chatLoadingRef = useRef(false);
@@ -483,32 +497,38 @@ export default function RiderMobileApp() {
     };
     setChatLocationModalOpen(false);
     setChatPendingLocation(null);
-    setChatMessages((prev) => [...prev, optimisticMsg]);
-    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+    setChatSending(true);
+    setChatMessages((prev) => sortChatMessages([...prev, optimisticMsg]));
+    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 30);
 
-    const res = await callFledxApi<Record<string, unknown>>(
-      'sendChatMessage',
-      {
-        MessageType: 'LOCATION',
-        MessageText: msgText,
-        Latitude: loc.latitude,
-        Longitude: loc.longitude,
-        Address: loc.address,
-        GoogleMapsUrl: loc.googleMapsUrl,
-      },
-      'rider'
-    );
-    if (res.success && res.data && res.data.MessageID) {
-      setChatMessages((prev) =>
-        prev.map((m) => (String(m.MessageID) === tempId ? res.data : m))
+    try {
+      const res = await callFledxApi<Record<string, unknown>>(
+        'sendChatMessage',
+        {
+          MessageType: 'LOCATION',
+          MessageText: msgText,
+          Latitude: loc.latitude,
+          Longitude: loc.longitude,
+          Address: loc.address,
+          GoogleMapsUrl: loc.googleMapsUrl,
+        },
+        'rider'
       );
-      showToast(true, 'Location sent to FLEDX support.');
-    } else if (res.success) {
-      loadChat();
-      showToast(true, 'Location sent to FLEDX support.');
-    } else {
-      setChatMessages((prev) => prev.filter((m) => String(m.MessageID) !== tempId));
-      showToast(false, res.message || 'Failed to send location.');
+      if (res.success && res.data && res.data.MessageID) {
+        setChatMessages((prev) =>
+          sortChatMessages(prev.map((m) => (String(m.MessageID) === tempId ? res.data : m)))
+        );
+        setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 40);
+        showToast(true, 'Location sent to FLEDX support.');
+      } else if (res.success) {
+        await loadChat();
+        showToast(true, 'Location sent to FLEDX support.');
+      } else {
+        setChatMessages((prev) => prev.filter((m) => String(m.MessageID) !== tempId));
+        showToast(false, res.message || 'Failed to send location.');
+      }
+    } finally {
+      setChatSending(false);
     }
   };
 
@@ -701,6 +721,7 @@ export default function RiderMobileApp() {
       return;
     }
     refreshDashboard();
+    loadDocuments();
   }, [authScreen]);
 
   const isGasMode =
@@ -761,6 +782,12 @@ export default function RiderMobileApp() {
     if (overlay === 'parts' && (!evtModule || evtModule === 'general' || evtModule === 'Rider_Part_Requests' || evtModule === 'Repair_Requests' || evtModule === 'Oil_Change_Parts')) {
       tasks.push(loadPartsAndRepairs());
     }
+    if (!evtModule || evtModule === 'general' || evtModule === 'Documents') {
+      tasks.push(loadDocuments());
+    }
+    if (overlay === 'mulkiya' && (!evtModule || evtModule === 'general' || evtModule === 'Documents' || evtModule === 'Bikes')) {
+      tasks.push(loadMulkiya());
+    }
     await Promise.allSettled(tasks);
   }, authScreen === 'main');
 
@@ -787,8 +814,24 @@ export default function RiderMobileApp() {
   }, [authScreen, tab, overlay]);
 
   const loadDocuments = async () => {
-    const res = await callFledxApi<Array<Record<string, unknown>>>('getMyDocuments', {}, 'rider');
+    const res = await callFledxApi<Array<Record<string, unknown>>>('getMyDocuments', {}, 'rider', { bypassCache: true });
     if (res.success && Array.isArray(res.data)) setMyDocs(res.data);
+  };
+
+  const handleDownloadSecureFile = async (fileId: string, fallbackFileName?: string) => {
+    const cleanId = String(fileId || '').trim();
+    if (!cleanId) {
+      showToast(false, 'Document file ID is missing.');
+      return;
+    }
+    setDownloadingFileId(cleanId);
+    try {
+      await downloadSecureFile(cleanId, 'rider', fallbackFileName);
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Unable to download document.');
+    } finally {
+      setDownloadingFileId(null);
+    }
   };
 
   const loadMulkiya = async () => {
@@ -856,9 +899,10 @@ export default function RiderMobileApp() {
     if (res.success && Array.isArray(res.data)) setNotifications(res.data);
   };
 
-  const loadChat = async () => {
+  const loadChat = async (manual = false) => {
     if (chatLoadingRef.current) return;
     chatLoadingRef.current = true;
+    if (manual) setChatRefreshing(true);
     try {
       const needsCounterparty = !chatCounterpartyLoadedRef.current;
       const [res, cpRes] = await Promise.all([
@@ -876,22 +920,26 @@ export default function RiderMobileApp() {
         setChatCounterparty(cpRes.data);
       }
       if (res.success && Array.isArray(res.data)) {
+        const sortedServer = sortChatMessages(res.data);
         setChatMessages((prev) => {
           const pendingOptimistic = prev.filter((m) => Boolean(m._optimistic));
-          if (pendingOptimistic.length === 0) return res.data;
-          const serverIds = new Set(res.data.map((m) => String(m.MessageID || '')));
+          if (pendingOptimistic.length === 0) return sortedServer;
+          const serverIds = new Set(sortedServer.map((m) => String(m.MessageID || '')));
           const stillPending = pendingOptimistic.filter((m) => !serverIds.has(String(m.MessageID || '')));
-          return [...res.data, ...stillPending];
+          return sortChatMessages([...sortedServer, ...stillPending]);
         });
         setUnreadChat(0);
         prevChatCountRef.current = 0;
-        if (res.data.length !== lastLoadedChatLenRef.current) {
-          lastLoadedChatLenRef.current = res.data.length;
-          setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        const lastMsg = sortedServer[sortedServer.length - 1];
+        const nextSig = sortedServer.length + ':' + String(lastMsg?.MessageID || '');
+        if (nextSig !== String(lastLoadedChatLenRef.current)) {
+          lastLoadedChatLenRef.current = nextSig as unknown as number;
+          setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 60);
         }
       }
     } finally {
       chatLoadingRef.current = false;
+      if (manual) setChatRefreshing(false);
     }
   };
 
@@ -1051,6 +1099,10 @@ export default function RiderMobileApp() {
 
   const handleSelectDocFile = (file: File | undefined) => {
     if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      showToast(false, 'File size exceeds 5 MB limit. Please select a smaller photo or PDF.');
+      return;
+    }
     setDocFile(file);
     if (file.type.startsWith('image/')) {
       setDocPreviewUrl(URL.createObjectURL(file));
@@ -1081,7 +1133,7 @@ export default function RiderMobileApp() {
         setDocFile(null);
         setDocPreviewUrl('');
         setDocExpiry('');
-        loadDocuments();
+        await loadDocuments();
       }
     } catch (err) {
       showToast(false, err instanceof Error ? err.message : 'Upload failed');
@@ -1540,9 +1592,9 @@ export default function RiderMobileApp() {
   };
 
   const handleSendChat = async (attachmentFile?: File) => {
+    if (chatSending) return;
     const trimmed = chatText.trim();
     if (!trimmed && !attachmentFile) return;
-    if (attachmentFile && chatSending) return;
 
     const isFileSend = Boolean(attachmentFile);
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1555,13 +1607,14 @@ export default function RiderMobileApp() {
       _optimistic: true,
     };
 
-    if (!isFileSend) {
-      setChatText('');
+    setChatSending(true);
+    if (isFileSend) {
+      setChatUploadingFile(true);
     } else {
-      setChatSending(true);
+      setChatText('');
     }
-    setChatMessages((prev) => [...prev, optimisticMsg]);
-    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+    setChatMessages((prev) => sortChatMessages([...prev, optimisticMsg]));
+    setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 30);
 
     try {
       const payload: Record<string, unknown> = { MessageText: trimmed };
@@ -1574,10 +1627,13 @@ export default function RiderMobileApp() {
       const res = await callFledxApi<Record<string, unknown>>('sendChatMessage', payload, 'rider');
       if (res.success && res.data && res.data.MessageID) {
         setChatMessages((prev) =>
-          prev.map((m) => (String(m.MessageID) === tempId ? res.data : m))
+          sortChatMessages(
+            prev.map((m) => (String(m.MessageID) === tempId ? res.data : m))
+          )
         );
         if (isFileSend) setChatText('');
-        lastLoadedChatLenRef.current += 1;
+        lastLoadedChatLenRef.current = 0;
+        setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 40);
       } else if (res.success) {
         if (isFileSend) setChatText('');
         await loadChat();
@@ -1591,13 +1647,17 @@ export default function RiderMobileApp() {
       if (!isFileSend && trimmed) setChatText(trimmed);
       showToast(false, err instanceof Error ? err.message : 'Failed to send message.');
     } finally {
-      if (isFileSend) setChatSending(false);
+      setChatSending(false);
+      if (isFileSend) setChatUploadingFile(false);
     }
   };
 
   // Responsive full-screen on mobile/installed PWA, phone frame on desktop preview
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-[100dvh] bg-[#F5F7FA] p-0 lg:py-4 lg:px-4 flex items-center justify-center">
+    <div
+      dir={isRtl ? 'rtl' : 'ltr'}
+      className={`${authScreen === 'main' ? 'h-[100dvh] overflow-hidden' : 'min-h-[100dvh]'} bg-[#F5F7FA] p-0 lg:py-4 lg:px-4 flex items-center justify-center`}
+    >
       <OfflineIndicator />
       {authScreen === 'main' && (
         <div className="hidden lg:block fixed bottom-4 right-4 z-40 pointer-events-auto">
@@ -2163,15 +2223,12 @@ export default function RiderMobileApp() {
                       className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-[#16C5AC] shrink-0"
                       aria-label="Profile"
                     >
-                      <img
-                        src={
-                          rider.ProfilePhotoFileID
-                            ? getSecureFileUrl(String(rider.ProfilePhotoFileID), 'rider')
-                            : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                        }
+                      <SecureFileImage
+                        fileId={rider.ProfilePhotoFileID}
+                        scope="rider"
+                        fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                         alt={String(rider.FullName)}
                         className="w-full h-full object-cover"
-                        referrerPolicy="no-referrer"
                       />
                     </button>
                   </div>
@@ -2219,7 +2276,13 @@ export default function RiderMobileApp() {
                 )}
 
                 {/* Scrollable Body — flex-1 min-h-0 guarantees bottom nav never overlaps content or form inputs */}
-                <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 pb-6">
+                <div
+                  className={
+                    overlay === 'chat'
+                      ? 'flex-1 min-h-0 flex flex-col overflow-hidden p-0'
+                      : 'flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-4 pb-6'
+                  }
+                >
                   {/* OVERLAY SCREENS */}
                   {overlay === 'documents' && (
                     <div className="space-y-4">
@@ -2283,26 +2346,36 @@ export default function RiderMobileApp() {
                             type="button"
                             disabled={!docFile || uploadingDoc}
                             onClick={handleConfirmDocUpload}
-                            className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-sm disabled:opacity-50"
+                            className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50"
                           >
-                            {uploadingDoc ? 'Uploading to Private Storage...' : 'Confirm Upload'}
+                            {uploadingDoc && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                            <span>{uploadingDoc ? 'Uploading to Private Storage...' : 'Confirm Upload'}</span>
                           </button>
                         </div>
                       ) : (
                         <>
                           {(['EMIRATES_ID', 'DRIVING_LICENCE'] as const).map((type) => {
-                            const match = myDocs.find((d) => d.DocumentType === type);
+                            const normalizeType = (raw: unknown) => {
+                              const u = String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+                              if (u === 'DRIVING_LICENSE' || u === 'LICENSE' || u === 'LICENCE') return 'DRIVING_LICENCE';
+                              if (u === 'EMIRATESID' || u === 'EID') return 'EMIRATES_ID';
+                              return u;
+                            };
+                            const match = myDocs.find((d) => normalizeType(d.DocumentType) === type);
+                            const matchFileId = match
+                              ? String(match.DriveFileID || match.File_ID || match.DRIVE_FILE_ID || match.DocumentID || '').trim()
+                              : '';
                             return (
                               <div key={type} className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
                                 <div className="flex items-center justify-between">
                                   <h3 className="font-display font-bold text-[#102139]">
                                     {type === 'EMIRATES_ID' ? 'Emirates ID' : 'Driving Licence'}
                                   </h3>
-                                  <StatusLabel status={String(match?.ReviewStatus || 'NOT UPLOADED')} />
+                                  <StatusLabel status={String(match?.ReviewStatus || match?.Document_Status || 'NOT UPLOADED')} />
                                 </div>
                                 {match ? (
                                   <div className="text-xs text-slate-600 space-y-1">
-                                    <div>Uploaded: <span className="font-mono-num">{String(match.UploadDate)}</span></div>
+                                    <div>Uploaded: <span className="font-mono-num">{String(match.UploadDate || match.UploadedAt || '-')}</span></div>
                                     <div>Expiry: <span className="font-mono-num">{String(match.ExpiryDate || 'Not set')}</span></div>
                                     {Boolean(match.AdminRemarks) && <div>Remarks: {String(match.AdminRemarks)}</div>}
                                   </div>
@@ -2310,14 +2383,14 @@ export default function RiderMobileApp() {
                                   <p className="text-xs text-slate-500">No file uploaded yet.</p>
                                 )}
                                 <div className="flex gap-2 pt-2">
-                                  {match && (
+                                  {match && matchFileId && (
                                     <button
                                       type="button"
                                       onClick={() =>
                                         setViewerDoc({
-                                          fileId: String(match.DriveFileID),
+                                          fileId: matchFileId,
                                           title: type === 'EMIRATES_ID' ? 'Emirates ID' : 'Driving Licence',
-                                          subtitle: `Uploaded ${String(match.UploadDate || '')}`,
+                                          subtitle: `Uploaded ${String(match.UploadDate || match.UploadedAt || '')}`,
                                           expiryDate: String(match.ExpiryDate || ''),
                                           expiryStatus: String(match.Expiry_Status || match.ReviewStatus || ''),
                                           daysRemaining:
@@ -2341,6 +2414,70 @@ export default function RiderMobileApp() {
                               </div>
                             );
                           })}
+                          {myDocs
+                            .filter((d) => {
+                              const dt = String(d.DocumentType || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+                              return dt && dt !== 'EMIRATES_ID' && dt !== 'EMIRATESID' && dt !== 'EID' && dt !== 'DRIVING_LICENCE' && dt !== 'DRIVING_LICENSE' && dt !== 'LICENSE' && dt !== 'LICENCE';
+                            })
+                            .map((doc, idx) => {
+                              const docType = String(doc.DocumentType || 'DOCUMENT').trim().toUpperCase();
+                              const fid = String(doc.DriveFileID || doc.File_ID || doc.DRIVE_FILE_ID || doc.DocumentID || '').trim();
+                              const docTitle = docType.replace(/_/g, ' ');
+                              return (
+                                <div
+                                  key={String(doc.DocumentID || fid || idx)}
+                                  className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <h3 className="font-display font-bold text-[#102139]">{docTitle}</h3>
+                                    <StatusLabel status={String(doc.ReviewStatus || doc.Document_Status || 'APPROVED')} />
+                                  </div>
+                                  <div className="text-xs text-slate-600 space-y-1">
+                                    {Boolean(doc.FileName) && <div className="truncate">File: {String(doc.FileName)}</div>}
+                                    <div>Uploaded: <span className="font-mono-num">{String(doc.UploadDate || doc.UploadedAt || '-')}</span></div>
+                                    {Boolean(doc.ExpiryDate) && (
+                                      <div>Expiry: <span className="font-mono-num">{String(doc.ExpiryDate)}</span></div>
+                                    )}
+                                    {Boolean(doc.AdminRemarks) && <div>Remarks: {String(doc.AdminRemarks)}</div>}
+                                  </div>
+                                  {fid && (
+                                    <div className="flex gap-2 pt-2">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setViewerDoc({
+                                            fileId: fid,
+                                            title: docTitle,
+                                            subtitle: `${String(doc.FileName || fid)} · Uploaded ${String(doc.UploadDate || '')}`,
+                                            expiryDate: String(doc.ExpiryDate || ''),
+                                            expiryStatus: String(doc.Expiry_Status || doc.ReviewStatus || ''),
+                                            daysRemaining:
+                                              typeof doc.Days_To_Expiry === 'number' ? doc.Days_To_Expiry : null,
+                                          })
+                                        }
+                                        className="flex-1 h-9 rounded-xl border border-slate-200 text-xs font-semibold text-[#102139] inline-flex items-center justify-center gap-1"
+                                      >
+                                        <Eye className="w-3.5 h-3.5" />
+                                        <span>View Document</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={downloadingFileId === fid}
+                                        onClick={() => handleDownloadSecureFile(fid, String(doc.FileName || docTitle))}
+                                        className="flex-1 h-9 rounded-xl bg-slate-100 text-[#102139] text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                                      >
+                                        {downloadingFileId === fid ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Download className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>{downloadingFileId === fid ? 'Downloading...' : 'Download'}</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                         </>
                       )}
                     </div>
@@ -2384,40 +2521,51 @@ export default function RiderMobileApp() {
                             </div>
                           </div>
 
-                          {mulkiyaData.MulkiyaFileID ? (
-                            <div className="space-y-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setViewerDoc({
-                                    fileId: String(mulkiyaData.MulkiyaFileID),
-                                    title: `Mulkiya · ${String(mulkiyaData.RegistrationNumber || mulkiyaData.BikeID)}`,
-                                    subtitle: `Bike ${String(mulkiyaData.BikeID || '')}`,
-                                    expiryDate: String(mulkiyaData.Mulkiya_Expiry_Date || mulkiyaData.MulkiyaExpiry || ''),
-                                    expiryStatus: String(mulkiyaData.Mulkiya_Status || 'NOT_UPLOADED'),
-                                    daysRemaining:
-                                      typeof mulkiyaData.Days_To_Expiry === 'number' ? mulkiyaData.Days_To_Expiry : null,
-                                  })
-                                }
-                                className="w-full h-11 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm flex items-center justify-center gap-2"
-                              >
-                                <Eye className="w-4 h-4" />
-                                <span>Open Full-Screen Mulkiya Viewer</span>
-                              </button>
-                              <a
-                                href={getSecureFileUrl(String(mulkiyaData.MulkiyaFileID), 'rider', { download: true })}
-                                download={`Mulkiya_${String(mulkiyaData.RegistrationNumber || mulkiyaData.BikeID)}`}
-                                className="w-full h-10 rounded-xl border border-slate-200 text-[#102139] font-semibold text-xs flex items-center justify-center gap-2 hover:bg-slate-50"
-                              >
-                                <Download className="w-4 h-4" />
-                                <span>Download Mulkiya File</span>
-                              </a>
-                            </div>
-                          ) : (
-                            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-center">
-                              Mulkiya file has not been uploaded for this motorcycle yet. Please notify Admin.
-                            </div>
-                          )}
+                          {(() => {
+                            const mFileId = String(
+                              mulkiyaData.MulkiyaFileID || mulkiyaData.Mulkiya_Drive_File_ID || ''
+                            ).trim();
+                            return mFileId ? (
+                              <div className="space-y-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setViewerDoc({
+                                      fileId: mFileId,
+                                      title: `Mulkiya · ${String(mulkiyaData.RegistrationNumber || mulkiyaData.BikeID)}`,
+                                      subtitle: `Bike ${String(mulkiyaData.BikeID || '')}`,
+                                      expiryDate: String(mulkiyaData.Mulkiya_Expiry_Date || mulkiyaData.MulkiyaExpiry || ''),
+                                      expiryStatus: String(mulkiyaData.Mulkiya_Status || 'NOT_UPLOADED'),
+                                      daysRemaining:
+                                        typeof mulkiyaData.Days_To_Expiry === 'number' ? mulkiyaData.Days_To_Expiry : null,
+                                    })
+                                  }
+                                  className="w-full h-11 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm flex items-center justify-center gap-2"
+                                >
+                                  <Eye className="w-4 h-4" />
+                                  <span>Open Full-Screen Mulkiya Viewer</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={downloadingFileId === mFileId}
+                                  onClick={() =>
+                                    handleDownloadSecureFile(
+                                      mFileId,
+                                      `Mulkiya_${String(mulkiyaData.RegistrationNumber || mulkiyaData.BikeID)}`
+                                    )
+                                  }
+                                  className="w-full h-10 rounded-xl border border-slate-200 text-[#102139] font-semibold text-xs flex items-center justify-center gap-2 hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                  <Download className="w-4 h-4" />
+                                  <span>{downloadingFileId === mFileId ? 'Downloading...' : 'Download Mulkiya File'}</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-center">
+                                Mulkiya file has not been uploaded for this motorcycle yet. Please notify Admin.
+                              </div>
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -3531,9 +3679,9 @@ export default function RiderMobileApp() {
                   )}
 
                   {overlay === 'chat' && (
-                    <div className="flex flex-col h-[calc(100dvh-10.5rem)] lg:h-[580px] min-h-[280px] max-h-[600px] bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                      <div className="px-3.5 py-2.5 bg-[#102139] text-white flex items-center justify-between gap-2 shrink-0">
-                        <div className="min-w-0">
+                    <div className="flex-1 min-h-0 flex flex-col bg-white overflow-hidden">
+                      <div className="px-3.5 py-2.5 bg-[#102139] text-white flex items-center justify-between gap-2 shrink-0 border-t border-white/10">
+                        <div className="min-w-0 flex-1">
                           <div className="text-xs font-bold truncate">
                             {chatCounterparty?.name || 'FLEDX Fleet Operations'}
                           </div>
@@ -3545,77 +3693,145 @@ export default function RiderMobileApp() {
                             <div className="text-[10px] text-slate-300 truncate">{chatCounterparty.profileInfo}</div>
                           )}
                         </div>
-                        <PushAlertButton appScope="/rider/" authRole="rider" compact />
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={chatRefreshing}
+                            onClick={() => loadChat(true)}
+                            aria-label="Refresh messages"
+                            title="Refresh messages"
+                            className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${chatRefreshing ? 'animate-spin' : ''}`} />
+                          </button>
+                          <PushAlertButton appScope="/rider/" authRole="rider" compact />
+                        </div>
                       </div>
-                      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 bg-[#F5F7FA]">
+                      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 bg-[#EEF2F6]">
                         {chatMessages.length === 0 ? (
-                          <div className="h-full flex items-center justify-center text-center text-xs text-slate-400 p-4">
+                          <div className="h-full flex items-center justify-center text-center text-xs text-slate-500 p-4">
                             No messages yet. Send a message or share your location with FLEDX Support below.
                           </div>
                         ) : (
-                          chatMessages.map((m) => {
+                          sortChatMessages(chatMessages).map((m, idx, arr) => {
                             const isRider = String(m.SenderType || '').toUpperCase() === 'RIDER';
                             const isLocation = m.MessageType === 'LOCATION' || Boolean(m.Latitude && m.Longitude);
+                            const isRead = String(m.IsRead || '').toUpperCase() === 'TRUE';
+                            const dateKey = m._optimistic ? formatChatDateKey(Date.now()) : formatChatDateKey(m.SentAt);
+                            const prevDateKey =
+                              idx > 0
+                                ? arr[idx - 1]._optimistic
+                                  ? formatChatDateKey(Date.now())
+                                  : formatChatDateKey(arr[idx - 1].SentAt)
+                                : '';
+                            const showDateDivider = Boolean(dateKey && dateKey !== prevDateKey);
+                            const timeLabel = m._optimistic
+                              ? 'Sending...'
+                              : formatChatTime(m.SentAt);
                             return (
-                              <div key={String(m.MessageID)} className={`flex ${isRider ? 'justify-end' : 'justify-start'}`}>
-                                <div
-                                  className={`max-w-[85%] break-words rounded-2xl px-3.5 py-2.5 text-xs space-y-1.5 ${
-                                    isRider ? 'bg-[#102139] text-white' : 'bg-white border border-slate-200 text-[#102139]'
-                                  }`}
-                                >
-                                  {isLocation ? (
-                                    <div className="space-y-2">
-                                      <div className="flex items-center gap-1.5 font-bold text-xs text-[#16C5AC]">
-                                        <MapPin className="w-4 h-4 text-red-400 shrink-0 animate-bounce" />
-                                        <span>Shared GPS Location</span>
+                              <React.Fragment key={String(m.MessageID || idx)}>
+                                {showDateDivider && (
+                                  <div className="flex justify-center py-1.5">
+                                    <span className="px-2.5 py-0.5 rounded-full bg-white/90 border border-slate-200 text-[10px] font-semibold text-slate-600 shadow-2xs">
+                                      {formatChatDateLabel(m._optimistic ? Date.now() : m.SentAt)}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className={`flex ${isRider ? 'justify-end' : 'justify-start'}`}>
+                                  <div
+                                    className={`max-w-[85%] break-words rounded-2xl px-3.5 py-2 text-[13px] leading-snug space-y-1 shadow-2xs ${
+                                      isRider
+                                        ? 'bg-[#102139] text-white rounded-br-sm'
+                                        : 'bg-white border border-slate-200 text-[#102139] rounded-bl-sm'
+                                    }`}
+                                  >
+                                    {isLocation ? (
+                                      <div className="space-y-2">
+                                        <div className="flex items-center gap-1.5 font-bold text-xs text-[#16C5AC]">
+                                          <MapPin className="w-4 h-4 text-red-400 shrink-0 animate-bounce" />
+                                          <span>Shared GPS Location</span>
+                                        </div>
+                                        {Boolean(m.Address) && (
+                                          <p className="text-xs font-medium leading-snug">{String(m.Address)}</p>
+                                        )}
+                                        <div className="font-mono-num text-[10px] opacity-75">
+                                          {Number(m.Latitude).toFixed(5)}, {Number(m.Longitude).toFixed(5)}
+                                        </div>
+                                        <a
+                                          href={String(m.GoogleMapsUrl || `https://www.google.com/maps?q=${m.Latitude},${m.Longitude}`)}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] shadow-sm transition-colors"
+                                        >
+                                          <Navigation className="w-3.5 h-3.5" />
+                                          <span>Open in Google Maps</span>
+                                          <ExternalLink className="w-3 h-3 opacity-80" />
+                                        </a>
                                       </div>
-                                      {Boolean(m.Address) && (
-                                        <p className="text-xs font-medium leading-snug">{String(m.Address)}</p>
+                                    ) : (
+                                      <>
+                                        {Boolean(m.AttachmentFileID) && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setViewerDoc({
+                                                fileId: String(m.AttachmentFileID),
+                                                title: 'Chat Attachment',
+                                                subtitle: `Sent ${formatChatDateLabel(m.SentAt)} ${formatChatTime(m.SentAt)}`,
+                                              })
+                                            }
+                                            className="block text-left mb-1 rounded-lg overflow-hidden border border-current/20"
+                                          >
+                                            <SecureFileImage
+                                              fileId={m.AttachmentFileID}
+                                              scope="rider"
+                                              alt="Attachment"
+                                              className="max-h-40 rounded-lg"
+                                              hideOnError
+                                            />
+                                            <span className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold underline">
+                                              <Eye className="w-3 h-3" />
+                                              <span>View Attachment</span>
+                                            </span>
+                                          </button>
+                                        )}
+                                        {Boolean(m.MessageText) && <p className="whitespace-pre-wrap">{String(m.MessageText)}</p>}
+                                      </>
+                                    )}
+                                    <div
+                                      className={`flex items-center gap-1 text-[10px] opacity-70 font-mono-num ${
+                                        isRider ? 'justify-end' : 'justify-start'
+                                      }`}
+                                    >
+                                      <span>{timeLabel}</span>
+                                      {isRider && !m._optimistic && (
+                                        isRead ? (
+                                          <CheckCheck className="w-3.5 h-3.5 text-[#16C5AC]" />
+                                        ) : (
+                                          <Check className="w-3 h-3 opacity-80" />
+                                        )
                                       )}
-                                      <div className="font-mono-num text-[10px] opacity-75">
-                                        {Number(m.Latitude).toFixed(5)}, {Number(m.Longitude).toFixed(5)}
-                                      </div>
-                                      <a
-                                        href={String(m.GoogleMapsUrl || `https://www.google.com/maps?q=${m.Latitude},${m.Longitude}`)}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] shadow-sm transition-colors"
-                                      >
-                                        <Navigation className="w-3.5 h-3.5" />
-                                        <span>Open in Google Maps</span>
-                                        <ExternalLink className="w-3 h-3 opacity-80" />
-                                      </a>
                                     </div>
-                                  ) : (
-                                    <>
-                                      {Boolean(m.AttachmentFileID) && (
-                                        <img
-                                          src={getSecureFileUrl(String(m.AttachmentFileID), 'rider')}
-                                          alt="Attachment"
-                                          className="max-h-40 rounded-lg mb-1"
-                                        />
-                                      )}
-                                      {Boolean(m.MessageText) && <p>{String(m.MessageText)}</p>}
-                                    </>
-                                  )}
-                                  <div className="text-[10px] opacity-65 font-mono-num">
-                                    {m._optimistic ? 'Sending...' : String(m.SentAt)}
                                   </div>
                                 </div>
-                              </div>
+                              </React.Fragment>
                             );
                           })
                         )}
                         <div ref={chatEndRef} />
                       </div>
-                      <div className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-1.5 shrink-0">
+                      <div className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-1.5 shrink-0 safe-bottom">
                         <label
-                          className={`w-9 h-9 rounded-xl border border-slate-200 flex items-center justify-center hover:bg-slate-50 shrink-0 ${
+                          className={`w-10 h-10 rounded-xl border border-slate-200 flex items-center justify-center hover:bg-slate-50 shrink-0 ${
                             chatSending ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                           }`}
                           title="Attach photo"
                         >
-                          <Paperclip className="w-4 h-4 text-slate-600" />
+                          {chatUploadingFile ? (
+                            <Loader2 className="w-4 h-4 text-[#16C5AC] animate-spin" />
+                          ) : (
+                            <Paperclip className="w-4 h-4 text-slate-600" />
+                          )}
                           <input
                             type="file"
                             accept="image/*"
@@ -3633,10 +3849,9 @@ export default function RiderMobileApp() {
                           disabled={gettingChatLocation || chatSending}
                           onClick={handleOpenChatLocation}
                           title="Share Current Location"
-                          className="h-9 px-2 sm:px-2.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 flex items-center gap-1 text-[11px] font-bold text-red-600 shrink-0 transition-colors"
+                          className="w-10 h-10 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 flex items-center justify-center text-red-600 shrink-0 transition-colors disabled:opacity-50"
                         >
-                          <MapPin className={`w-3.5 h-3.5 ${gettingChatLocation ? 'animate-spin' : ''}`} />
-                          <span className="hidden sm:inline">Share Location</span>
+                          {gettingChatLocation ? <Loader2 className="w-4 h-4 animate-spin" /> : <MapPin className="w-4 h-4" />}
                         </button>
                         <input
                           type="text"
@@ -3651,16 +3866,20 @@ export default function RiderMobileApp() {
                           }}
                           placeholder="Message FLEDX Support..."
                           aria-label="Message FLEDX Support"
-                          className="flex-1 min-w-0 h-9 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#16C5AC]"
+                          className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
                         />
                         <button
                           type="button"
                           disabled={chatSending || !chatText.trim()}
                           onClick={() => handleSendChat()}
                           aria-label="Send message"
-                          className="w-9 h-9 rounded-xl bg-[#16C5AC] text-[#102139] flex items-center justify-center shrink-0 shadow-xs disabled:opacity-50"
+                          className="w-10 h-10 rounded-xl bg-[#16C5AC] text-[#102139] flex items-center justify-center shrink-0 shadow-xs disabled:opacity-50"
                         >
-                          <Send className="w-4 h-4" />
+                          {chatSending && !chatUploadingFile ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Send className="w-4 h-4" />
+                          )}
                         </button>
                       </div>
                     </div>
@@ -3812,6 +4031,13 @@ export default function RiderMobileApp() {
                           <span>{lang === 'ar' ? 'اختبار نغمة التنبيه' : 'Test Notification Ringtone'}</span>
                         </button>
                       </div>
+
+                      <div className="pt-3 border-t border-slate-100 space-y-2">
+                        <h4 className="text-xs font-bold text-[#102139]">
+                          {lang === 'ar' ? 'تثبيت التطبيق' : 'Install FLEDX Rider App'}
+                        </h4>
+                        <PWAInstallButton appId="rider" appName="FLEDX Rider App" label="Install FLEDX Rider App" />
+                      </div>
                     </div>
                   )}
 
@@ -3820,15 +4046,12 @@ export default function RiderMobileApp() {
                     <>
                       {/* Welcome Card with Prominent Profile Photo */}
                       <div className="bg-[#102139] text-white rounded-2xl p-5 flex items-center gap-4">
-                        <img
-                          src={
-                            rider.ProfilePhotoFileID
-                              ? getSecureFileUrl(String(rider.ProfilePhotoFileID), 'rider')
-                              : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                          }
+                        <SecureFileImage
+                          fileId={rider.ProfilePhotoFileID}
+                          scope="rider"
+                          fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                           alt={String(rider.FullName)}
                           className="w-16 h-16 rounded-2xl object-cover border-2 border-[#16C5AC] shrink-0 bg-white"
-                          referrerPolicy="no-referrer"
                         />
                         <div className="min-w-0 flex-1">
                           <p className="text-xs text-[#16C5AC] font-semibold">
@@ -3846,15 +4069,12 @@ export default function RiderMobileApp() {
                       {/* Assigned Bike Card */}
                       {assignedBike ? (
                         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                          <img
-                            src={
-                              assignedBike.BikePhotoFileID
-                                ? getSecureFileUrl(String(assignedBike.BikePhotoFileID), 'rider')
-                                : '/assets/images/fledx_delivery_bike_1794775315282.jpg'
-                            }
+                          <SecureFileImage
+                            fileId={assignedBike.BikePhotoFileID}
+                            scope="rider"
+                            fallbackSrc="/assets/images/fledx_delivery_bike_1794775315282.jpg"
                             alt={String(assignedBike.BikeBrand)}
                             className="w-full h-36 object-cover bg-slate-100"
-                            referrerPolicy="no-referrer"
                           />
                           <div className="p-4 space-y-2">
                             <div className="flex items-center justify-between">
@@ -3888,8 +4108,16 @@ export default function RiderMobileApp() {
 
                       {/* Mulkiya & Document Expiry Summary Card */}
                       {(() => {
-                        const emDoc = myDocs.find((d) => String(d.DocumentType || '').toUpperCase() === 'EMIRATES_ID');
-                        const bikeHasFile = Boolean(assignedBike?.MulkiyaFileID);
+                        const emDoc = myDocs.find(
+                          (d) => String(d.DocumentType || '').trim().toUpperCase() === 'EMIRATES_ID'
+                        );
+                        const emFileId = emDoc
+                          ? String(emDoc.DriveFileID || emDoc.File_ID || emDoc.DRIVE_FILE_ID || emDoc.DocumentID || '').trim()
+                          : '';
+                        const bikeMulkiyaId = String(
+                          assignedBike?.MulkiyaFileID || assignedBike?.Mulkiya_Drive_File_ID || ''
+                        ).trim();
+                        const bikeHasFile = Boolean(bikeMulkiyaId);
                         const mulkiyaStatus = assignedBike
                           ? String(assignedBike.Mulkiya_Status || 'NOT_UPLOADED')
                           : 'NOT_UPLOADED';
@@ -3932,7 +4160,7 @@ export default function RiderMobileApp() {
                                       type="button"
                                       onClick={() =>
                                         setViewerDoc({
-                                          fileId: String(assignedBike.MulkiyaFileID),
+                                          fileId: bikeMulkiyaId,
                                           title: `Mulkiya · ${String(assignedBike.RegistrationNumber)}`,
                                           subtitle: `${String(assignedBike.BikeBrand)} ${String(assignedBike.BikeModel)} (${String(assignedBike.BikeID)})`,
                                           expiryDate: String(assignedBike.MulkiyaExpiry || ''),
@@ -3945,14 +4173,20 @@ export default function RiderMobileApp() {
                                       <Eye className="w-3 h-3" />
                                       <span>View Mulkiya</span>
                                     </button>
-                                    <a
-                                      href={getSecureFileUrl(String(assignedBike.MulkiyaFileID), 'rider', { download: true })}
-                                      download={`Mulkiya_${String(assignedBike.RegistrationNumber || assignedBike.BikeID)}`}
-                                      className="text-[11px] font-semibold text-slate-600 hover:underline inline-flex items-center gap-1"
+                                    <button
+                                      type="button"
+                                      disabled={downloadingFileId === bikeMulkiyaId}
+                                      onClick={() =>
+                                        handleDownloadSecureFile(
+                                          bikeMulkiyaId,
+                                          `Mulkiya_${String(assignedBike.RegistrationNumber || assignedBike.BikeID)}`
+                                        )
+                                      }
+                                      className="text-[11px] font-semibold text-slate-600 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
                                     >
                                       <Download className="w-3 h-3" />
-                                      <span>Download</span>
-                                    </a>
+                                      <span>{downloadingFileId === bikeMulkiyaId ? 'Downloading...' : 'Download'}</span>
+                                    </button>
                                   </div>
                                 ) : (
                                   <div className="text-[11px] text-slate-500 pt-0.5">
@@ -3978,13 +4212,33 @@ export default function RiderMobileApp() {
                                 <div className="text-xs text-[#102139] font-mono-num font-semibold">
                                   {emDoc ? `Exp: ${String(emDoc.ExpiryDate || 'Not Set')}` : 'Not Uploaded'}
                                 </div>
-                                <div className="pt-1 flex gap-2">
+                                <div className="pt-1 flex flex-wrap gap-2">
+                                  {emDoc && emFileId && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setViewerDoc({
+                                          fileId: emFileId,
+                                          title: 'Emirates ID',
+                                          subtitle: `Uploaded ${String(emDoc.UploadDate || emDoc.UploadedAt || '')}`,
+                                          expiryDate: String(emDoc.ExpiryDate || ''),
+                                          expiryStatus: String(emDoc.Expiry_Status || emDoc.ReviewStatus || ''),
+                                          daysRemaining:
+                                            typeof emDoc.Days_To_Expiry === 'number' ? emDoc.Days_To_Expiry : null,
+                                        })
+                                      }
+                                      className="text-[11px] font-bold text-[#0F766E] hover:underline inline-flex items-center gap-1"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      <span>View ID</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => setOverlay('documents')}
-                                    className="text-[11px] font-semibold text-[#0F766E] hover:underline"
+                                    className="text-[11px] font-semibold text-slate-600 hover:underline"
                                   >
-                                    {emDoc ? 'View / Replace' : 'Upload Emirates ID'}
+                                    {emDoc ? 'Manage / Replace' : 'Upload Emirates ID'}
                                   </button>
                                 </div>
                               </div>
@@ -4163,15 +4417,12 @@ export default function RiderMobileApp() {
                         </div>
                       ) : (
                         <>
-                          <img
-                            src={
-                              assignedBike.BikePhotoFileID
-                                ? getSecureFileUrl(String(assignedBike.BikePhotoFileID), 'rider')
-                                : '/assets/images/fledx_delivery_bike_1794775315282.jpg'
-                            }
+                          <SecureFileImage
+                            fileId={assignedBike.BikePhotoFileID}
+                            scope="rider"
+                            fallbackSrc="/assets/images/fledx_delivery_bike_1794775315282.jpg"
                             alt={String(assignedBike.BikeBrand)}
                             className="w-full h-44 object-cover bg-slate-100"
-                            referrerPolicy="no-referrer"
                           />
                           <div className="p-5 space-y-3">
                             <div className="flex items-center justify-between">
@@ -4200,30 +4451,35 @@ export default function RiderMobileApp() {
                                 <StatusBadge status={String(assignedBike.Mulkiya_Status || 'NOT_UPLOADED')} size="xs" />
                               </div>
                             </div>
-                            {assignedBike.MulkiyaFileID ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setViewerDoc({
-                                    fileId: String(assignedBike.MulkiyaFileID),
-                                    title: `Mulkiya · ${String(assignedBike.RegistrationNumber)}`,
-                                    subtitle: `${String(assignedBike.BikeBrand)} ${String(assignedBike.BikeModel)} (${String(assignedBike.BikeID)})`,
-                                    expiryDate: String(assignedBike.MulkiyaExpiry || ''),
-                                    expiryStatus: String(assignedBike.Mulkiya_Status || 'NOT_UPLOADED'),
-                                    daysRemaining:
-                                      typeof assignedBike.Days_To_Expiry === 'number' ? assignedBike.Days_To_Expiry : null,
-                                  })
-                                }
-                                className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-sm flex items-center justify-center gap-2"
-                              >
-                                <FileText className="w-4 h-4 text-[#16C5AC]" />
-                                View Bike Mulkiya
-                              </button>
-                            ) : (
-                              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500 text-center">
-                                Mulkiya file not uploaded yet for this bike.
-                              </div>
-                            )}
+                            {(() => {
+                              const bikeMulkiyaId = String(
+                                assignedBike.MulkiyaFileID || assignedBike.Mulkiya_Drive_File_ID || ''
+                              ).trim();
+                              return bikeMulkiyaId ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setViewerDoc({
+                                      fileId: bikeMulkiyaId,
+                                      title: `Mulkiya · ${String(assignedBike.RegistrationNumber)}`,
+                                      subtitle: `${String(assignedBike.BikeBrand)} ${String(assignedBike.BikeModel)} (${String(assignedBike.BikeID)})`,
+                                      expiryDate: String(assignedBike.MulkiyaExpiry || ''),
+                                      expiryStatus: String(assignedBike.Mulkiya_Status || 'NOT_UPLOADED'),
+                                      daysRemaining:
+                                        typeof assignedBike.Days_To_Expiry === 'number' ? assignedBike.Days_To_Expiry : null,
+                                    })
+                                  }
+                                  className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-sm flex items-center justify-center gap-2"
+                                >
+                                  <FileText className="w-4 h-4 text-[#16C5AC]" />
+                                  View Bike Mulkiya
+                                </button>
+                              ) : (
+                                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500 text-center">
+                                  Mulkiya file not uploaded yet for this bike.
+                                </div>
+                              );
+                            })()}
                             <button
                               type="button"
                               onClick={() => setOverlay('fines')}
@@ -4251,15 +4507,12 @@ export default function RiderMobileApp() {
                     <div className="space-y-4">
                       {/* Rider Information Card */}
                       <div className="bg-[#102139] text-white rounded-2xl p-4 flex items-center gap-3.5">
-                        <img
-                          src={
-                            rider.ProfilePhotoFileID
-                              ? getSecureFileUrl(String(rider.ProfilePhotoFileID), 'rider')
-                              : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                          }
+                        <SecureFileImage
+                          fileId={rider.ProfilePhotoFileID}
+                          scope="rider"
+                          fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                           alt={String(rider.FullName)}
                           className="w-16 h-16 rounded-2xl object-cover border-2 border-[#16C5AC] shrink-0 bg-white"
-                          referrerPolicy="no-referrer"
                         />
                         <div className="min-w-0 flex-1 space-y-0.5 text-xs">
                           <div className="text-[10px] font-bold tracking-wider text-[#16C5AC] uppercase">Rider Information</div>
@@ -4503,15 +4756,12 @@ export default function RiderMobileApp() {
                           </div>
                         )}
                         <div className="flex items-center gap-3.5 pb-3 border-b border-slate-100">
-                          <img
-                            src={
-                              rider.ProfilePhotoFileID
-                                ? getSecureFileUrl(String(rider.ProfilePhotoFileID), 'rider')
-                                : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                            }
+                          <SecureFileImage
+                            fileId={rider.ProfilePhotoFileID}
+                            scope="rider"
+                            fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                             alt={String(rider.FullName)}
                             className="w-16 h-16 rounded-2xl object-cover border border-[#16C5AC] shrink-0"
-                            referrerPolicy="no-referrer"
                           />
                           <div className="flex-1">
                             <div className="font-mono-num text-xs text-slate-500">Rider ID (Read-Only)</div>
@@ -4761,8 +5011,9 @@ export default function RiderMobileApp() {
                   })()}
                 </div>
 
-                {/* Flex-Locked Bottom Navigation (Never covers content or keyboard) */}
-                <nav className="shrink-0 w-full min-h-16 bg-[#102139] border-t border-slate-700 grid grid-cols-4 z-30 shadow-2xl safe-bottom">
+                {/* Flex-Locked Bottom Navigation (hidden in full-screen chat so mobile keyboard fits cleanly) */}
+                {overlay !== 'chat' && (
+                  <nav className="shrink-0 w-full min-h-16 bg-[#102139] border-t border-slate-700 grid grid-cols-4 z-30 shadow-2xl safe-bottom">
                   {(
                     [
                       { id: 'home', label: t.home, icon: Home },
@@ -4790,6 +5041,7 @@ export default function RiderMobileApp() {
                     );
                   })}
                 </nav>
+                )}
 
                 {/* Hamburger Drawer (All 10 Items) */}
                 {drawerOpen && (

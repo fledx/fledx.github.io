@@ -75,14 +75,14 @@ var FLEDX_HEADERS = {
   Dashboard: ['Metric_Group', 'Metric_Name', 'Live_Value', 'Status_Indicator', 'Updated_At'],
   Riders: [
     'RiderID', 'FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner',
-    'WorkLocation',
+    'WorkLocation', 'BikeNumber',
     'SIM_Type', 'SIM_Type_Other', 'Company_Number', 'Personal_Number',
     'Box_Brand', 'Box_Brand_Other', 'Helmet_Brand', 'Helmet_Brand_Other',
     'Helmet_Branding', 'Helmet_Branding_Other', 'Box_Branding',
     'Box_Branding_Other', 'SIM_Company', 'SIM_Company_Other',
-    'ProfilePhotoFileID', 'PINHash', 'Status', 'RegistrationDate', 'ApprovedBy',
-    'ApprovalDate', 'RejectionReason', 'LastLogin', 'CreatedAt', 'UpdatedAt',
-    'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Delete_Reason',
+    'ProfilePhotoFileID', 'PINHash', 'Status', 'Account_Status', 'Account_Status_Reason',
+    'RegistrationDate', 'ApprovedBy', 'ApprovalDate', 'RejectionReason', 'LastLogin',
+    'CreatedAt', 'UpdatedAt', 'Is_Deleted', 'Deleted_At', 'Deleted_By', 'Delete_Reason',
     'ProfileLocked', 'ProfileUpdatedOnceAt'
   ],
   Bikes: [

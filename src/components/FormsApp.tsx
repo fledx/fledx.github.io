@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Image as ImageIcon,
+  Loader2,
   LogOut,
   PlusCircle,
   RefreshCw,
@@ -20,10 +21,10 @@ import {
   callFledxApi,
   fileToBase64,
   getFormsToken,
-  getSecureFileUrl,
   refreshFormsSessionClient,
   setFormsToken,
 } from '../services/fledxClient.ts';
+import SecureFileImage from './SecureFileImage.tsx';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallBanner.tsx';
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 import { StartupShell } from './StartupShell.tsx';
@@ -208,6 +209,7 @@ export default function FormsApp() {
   const [activeTab, setActiveTab] = useState<FormTab>('handover');
   const [loadingData, setLoadingData] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [makingBikeReadyId, setMakingBikeReadyId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Shared live records from central DB
@@ -343,7 +345,7 @@ export default function FormsApp() {
     return () => clearInterval(timer);
   }, [operator]);
 
-  const loadFormsData = async () => {
+  const loadFormsData = async (bypassCache = false) => {
     if (!operator) return;
     if (!getFormsToken()) {
       setOperator(null);
@@ -351,10 +353,12 @@ export default function FormsApp() {
     }
     setLoadingData(true);
     try {
-      const [ridersRes, bikesRes, ddRes] = await Promise.all([
-        callFledxApi<Array<Record<string, unknown>>>('searchRiders', { query: '' }, 'forms'),
-        callFledxApi<Array<Record<string, unknown>>>('searchBikes', { query: '' }, 'forms'),
-        callFledxApi<typeof dropdowns>('getDropdownData'),
+      const apiOpts = bypassCache ? { bypassCache: true } : undefined;
+      const [ridersRes, bikesRes, availRes, ddRes] = await Promise.all([
+        callFledxApi<Array<Record<string, unknown>>>('searchRiders', { query: '' }, 'forms', apiOpts),
+        callFledxApi<Array<Record<string, unknown>>>('searchBikes', { query: '' }, 'forms', apiOpts),
+        callFledxApi<Array<Record<string, unknown>>>('getAvailableBikes', {}, 'forms', apiOpts),
+        callFledxApi<typeof dropdowns>('getDropdownData', {}, 'none', apiOpts),
       ]);
       const loadErrors: string[] = [];
       if (ridersRes.success && Array.isArray(ridersRes.data)) {
@@ -362,13 +366,28 @@ export default function FormsApp() {
       } else if (!ridersRes.success && ridersRes.message) {
         loadErrors.push(`Riders: ${ridersRes.message}`);
       }
-      if (bikesRes.success && Array.isArray(bikesRes.data)) {
-        setAllBikes(bikesRes.data);
+      const combinedBikes =
+        bikesRes.success && Array.isArray(bikesRes.data) && bikesRes.data.length > 0
+          ? bikesRes.data
+          : availRes.success && Array.isArray(availRes.data)
+          ? availRes.data
+          : [];
+      if (bikesRes.success || availRes.success) {
+        const normalizedBikes = combinedBikes.map((b) => ({
+          ...b,
+          BikeStatus: String(b.BikeStatus || '').trim().toUpperCase() || 'AVAILABLE',
+        }));
+        setAllBikes(normalizedBikes);
+        const availFromAll = normalizedBikes.filter((b) => b.BikeStatus === 'AVAILABLE');
         setAvailableBikes(
-          bikesRes.data.filter((b) => String(b.BikeStatus || '').trim().toUpperCase() === 'AVAILABLE')
+          availFromAll.length > 0
+            ? availFromAll
+            : availRes.success && Array.isArray(availRes.data)
+            ? availRes.data
+            : []
         );
-      } else if (!bikesRes.success && bikesRes.message) {
-        loadErrors.push(`Bikes: ${bikesRes.message}`);
+      } else if (bikesRes.message || availRes.message) {
+        loadErrors.push(`Bikes: ${bikesRes.message || availRes.message}`);
       }
       if (ddRes.success && ddRes.data) setDropdowns(ddRes.data);
       if (loadErrors.length > 0) {
@@ -380,11 +399,11 @@ export default function FormsApp() {
   };
 
   useEffect(() => {
-    if (operator) loadFormsData();
+    if (operator) loadFormsData(false);
   }, [operator]);
 
-  const formsPolling = useActivePolling(loadFormsData, Boolean(operator));
-  useRealtimeSync(loadFormsData, Boolean(operator));
+  const formsPolling = useActivePolling(() => loadFormsData(true), Boolean(operator));
+  useRealtimeSync(() => loadFormsData(true), Boolean(operator));
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -894,9 +913,10 @@ export default function FormsApp() {
             <button
               type="submit"
               disabled={loggingIn}
-              className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] disabled:opacity-50"
+              className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {loggingIn ? 'Verifying Session...' : t.signInBtn}
+              {loggingIn && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+              <span>{loggingIn ? 'Verifying Session...' : t.signInBtn}</span>
             </button>
           </form>
 
@@ -967,7 +987,7 @@ export default function FormsApp() {
         <div className="max-w-7xl mx-auto px-3 sm:px-4 pb-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
           {(
             [
-              { id: 'allBikes', label: 'All Bikes', icon: Bike },
+              { id: 'allBikes', label: `All Bikes (${allBikes.length})`, icon: Bike },
               { id: 'handover', label: t.tabHandover, icon: UserCheck },
               { id: 'receiving', label: t.tabReceiving, icon: ClipboardCheck },
               { id: 'addBike', label: t.tabAddBike, icon: PlusCircle },
@@ -1031,8 +1051,9 @@ export default function FormsApp() {
         {activeTab === 'allBikes' && (
           <FormsAllBikesTab
             parkingLocations={PARKING_LOCATIONS}
+            fallbackBikes={allBikes}
             onInventoryChanged={() => {
-              void formsPolling.refreshNow();
+              void loadFormsData(true);
             }}
           />
         )}
@@ -1069,19 +1090,12 @@ export default function FormsApp() {
                         className="w-full px-4 py-3 text-left hover:bg-slate-50 flex items-center justify-between gap-3"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <img
-                            src={
-                              r.ProfilePhotoFileID
-                                ? getSecureFileUrl(String(r.ProfilePhotoFileID), 'forms')
-                                : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                            }
+                          <SecureFileImage
+                            fileId={r.ProfilePhotoFileID}
+                            scope="forms"
+                            fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                             alt={String(r.FullName)}
                             className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0"
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
-                            }}
                           />
                           <div className="min-w-0">
                             <div className="font-semibold text-sm text-[#102139] truncate">{String(r.FullName)}</div>
@@ -1110,19 +1124,12 @@ export default function FormsApp() {
                 <div className="rounded-xl bg-[#102139] text-white p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3">
-                      <img
-                        src={
-                          hSelectedRider.ProfilePhotoFileID
-                            ? getSecureFileUrl(String(hSelectedRider.ProfilePhotoFileID), 'forms')
-                            : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                        }
+                      <SecureFileImage
+                        fileId={hSelectedRider.ProfilePhotoFileID}
+                        scope="forms"
+                        fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                         alt={String(hSelectedRider.FullName)}
                         className="w-14 h-14 rounded-xl object-cover border-2 border-[#16C5AC] bg-white shrink-0"
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          e.currentTarget.onerror = null;
-                          e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
-                        }}
                       />
                       <div>
                         <div className="font-display font-bold text-base">{String(hSelectedRider.FullName)}</div>
@@ -1245,18 +1252,74 @@ export default function FormsApp() {
                     ))}
                   </select>
                   {availableBikes.length === 0 && allBikes.length > 0 && (
-                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        No bikes are currently marked <strong>AVAILABLE</strong>. {allBikes.length} total bike
-                        {allBikes.length === 1 ? '' : 's'} exist in other statuses (ASSIGNED / PARKING / MAINTENANCE).
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('allBikes')}
-                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0"
-                      >
-                        View All Bikes ({allBikes.length})
-                      </button>
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          No bikes are currently marked <strong>AVAILABLE</strong>. {allBikes.length} total bike
+                          {allBikes.length === 1 ? '' : 's'} exist in PARKING / ASSIGNED / MAINTENANCE.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('allBikes')}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0"
+                        >
+                          View All Bikes ({allBikes.length})
+                        </button>
+                      </div>
+                      {allBikes.filter((b) => String(b.BikeStatus || '').toUpperCase() === 'PARKING').length > 0 && (
+                        <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
+                          <div className="font-bold text-[11px]">
+                            Bikes in PARKING (click Make Available to hand over):
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {allBikes
+                              .filter((b) => String(b.BikeStatus || '').toUpperCase() === 'PARKING')
+                              .slice(0, 8)
+                              .map((b) => {
+                                const bid = String(b.BikeID || '');
+                                return (
+                                  <button
+                                    key={bid}
+                                    type="button"
+                                    disabled={makingBikeReadyId === bid}
+                                    onClick={async () => {
+                                      setMakingBikeReadyId(bid);
+                                      try {
+                                        const res = await callFledxApi(
+                                          'updateBike',
+                                          { BikeID: bid, BikeStatus: 'AVAILABLE' },
+                                          'forms'
+                                        );
+                                        if (res.success) {
+                                          await loadFormsData(true);
+                                          setHForm((prev) => ({
+                                            ...prev,
+                                            BikeID: bid,
+                                            BikeBrand: String(b.BikeBrand || prev.BikeBrand || ''),
+                                            BikeOwner: String(b.BikeOwner || prev.BikeOwner || ''),
+                                          }));
+                                          showBanner(true, `${String(b.RegistrationNumber || bid)} marked AVAILABLE and selected.`);
+                                        } else {
+                                          showBanner(false, res.message || 'Unable to mark bike AVAILABLE.');
+                                        }
+                                      } finally {
+                                        setMakingBikeReadyId(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-[#102139] text-[11px] font-bold inline-flex items-center gap-1 hover:bg-amber-100 disabled:opacity-50"
+                                  >
+                                    {makingBikeReadyId === bid && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    <span>
+                                      {makingBikeReadyId === bid
+                                        ? 'Updating...'
+                                        : `${String(b.RegistrationNumber || bid)} → Make Available`}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                   {(() => {
@@ -1419,9 +1482,10 @@ export default function FormsApp() {
               <button
                 type="submit"
                 disabled={submitting || hSelectedRider?.AssignmentStatus === 'ASSIGNED'}
-                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
-                {submitting ? 'Submitting Handover...' : t.handoverSubmit}
+                {submitting && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                <span>{submitting ? 'Submitting Handover...' : t.handoverSubmit}</span>
               </button>
             </section>
           </form>
@@ -1461,19 +1525,12 @@ export default function FormsApp() {
                         className="w-full px-4 py-3 text-left hover:bg-slate-50 flex items-center justify-between gap-3"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <img
-                            src={
-                              r.ProfilePhotoFileID
-                                ? getSecureFileUrl(String(r.ProfilePhotoFileID), 'forms')
-                                : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                            }
+                          <SecureFileImage
+                            fileId={r.ProfilePhotoFileID}
+                            scope="forms"
+                            fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                             alt={String(r.FullName)}
                             className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0"
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
-                            }}
                           />
                           <div className="min-w-0">
                             <div className="font-semibold text-sm text-[#102139] truncate">{String(r.FullName)}</div>
@@ -1499,19 +1556,12 @@ export default function FormsApp() {
                 <div className="rounded-xl bg-[#102139] text-white p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3">
-                      <img
-                        src={
-                          rSelectedRider.ProfilePhotoFileID
-                            ? getSecureFileUrl(String(rSelectedRider.ProfilePhotoFileID), 'forms')
-                            : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                        }
+                      <SecureFileImage
+                        fileId={rSelectedRider.ProfilePhotoFileID}
+                        scope="forms"
+                        fallbackSrc="/assets/images/rider_avatar_default_1794775314769.jpg"
                         alt={String(rSelectedRider.FullName)}
                         className="w-14 h-14 rounded-xl object-cover border-2 border-[#16C5AC] bg-white shrink-0"
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          e.currentTarget.onerror = null;
-                          e.currentTarget.src = '/assets/images/rider_avatar_default_1794775314769.jpg';
-                        }}
                       />
                       <div>
                         <div className="font-display font-bold text-base">{String(rSelectedRider.FullName)}</div>
@@ -1848,9 +1898,10 @@ export default function FormsApp() {
               <button
                 type="submit"
                 disabled={submitting || (rSelectedRider !== null && !rSelectedRider.AssignedBike)}
-                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
-                {submitting ? 'Submitting Receiving...' : t.receivingSubmit}
+                {submitting && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                <span>{submitting ? 'Submitting Receiving...' : t.receivingSubmit}</span>
               </button>
             </section>
           </form>
@@ -2045,9 +2096,10 @@ export default function FormsApp() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50"
+              className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {submitting ? 'Saving Bike...' : t.addBikeSubmit}
+              {submitting && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+              <span>{submitting ? 'Saving Bike...' : t.addBikeSubmit}</span>
             </button>
           </form>
         )}
@@ -2097,6 +2149,11 @@ export default function FormsApp() {
                       <StatusBadge status={String(b.BikeStatus)} size="xs" />
                     </button>
                   ))}
+                  {filteredAllBikes.length === 0 && (
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      {loadingData ? 'Loading fleet bikes...' : 'No bikes match your search. Click Refresh Data or Add New Bike.'}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2277,9 +2334,10 @@ export default function FormsApp() {
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#102139] text-white font-display font-bold text-sm hover:bg-[#193256] disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
-                {submitting ? 'Saving Inspection...' : t.inspectionSubmit}
+                {submitting && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                <span>{submitting ? 'Saving Inspection...' : t.inspectionSubmit}</span>
               </button>
             </section>
           </form>

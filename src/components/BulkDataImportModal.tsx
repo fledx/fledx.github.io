@@ -313,6 +313,9 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
   // Bulk document upload states
   const [docType, setDocType] = useState('MULKIYA');
   const [docExpiry, setDocExpiry] = useState('');
+  const [docTargetRiderId, setDocTargetRiderId] = useState('');
+  const [docTargetBikeId, setDocTargetBikeId] = useState('');
+  const [docRemarks, setDocRemarks] = useState('');
   const [docFiles, setDocFiles] = useState<File[]>([]);
 
   const normalizeRowsWithAliases = (rawHeaders: string[], rawRows: Array<Record<string, string>>) => {
@@ -443,6 +446,9 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
             Base64Data: await readFileAsBase64(f),
             DocumentType: docType,
             ExpiryDate: docExpiry,
+            ...(docTargetRiderId.trim() ? { RiderID: docTargetRiderId.trim() } : {}),
+            ...(docTargetBikeId.trim() ? { BikeID: docTargetBikeId.trim() } : {}),
+            ...(docRemarks.trim() ? { AdminRemarks: docRemarks.trim() } : {}),
           }))
         );
         const res = await callFledxApi<{
@@ -595,9 +601,9 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs bg-white"
                 >
                   <option value="MULKIYA">Mulkiya (Auto-links to Bike)</option>
-                  <option value="EMIRATES_ID">Emirates ID</option>
-                  <option value="DRIVING_LICENSE">Driving License</option>
-                  <option value="PASSPORT">Passport</option>
+                  <option value="EMIRATES_ID">Emirates ID (Rider App)</option>
+                  <option value="DRIVING_LICENCE">Driving Licence (Rider App)</option>
+                  <option value="PASSPORT">Passport (Rider App)</option>
                   <option value="OTHER">Other Document</option>
                 </select>
               </div>
@@ -607,6 +613,40 @@ export const BulkDataImportModal: React.FC<BulkDataImportModalProps> = ({
                   type="date"
                   value={docExpiry}
                   onChange={(e) => setDocExpiry(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Link to Rider ID (Optional — overrides filename match)
+                </label>
+                <input
+                  type="text"
+                  value={docTargetRiderId}
+                  onChange={(e) => setDocTargetRiderId(e.target.value)}
+                  placeholder="e.g. FLD-1001"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Link to Bike ID or Plate (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={docTargetBikeId}
+                  onChange={(e) => setDocTargetBikeId(e.target.value)}
+                  placeholder="e.g. BIKE-101 or AD12345"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs font-mono-num"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-bold text-slate-700 mb-1">Admin Remarks (Optional)</label>
+                <input
+                  type="text"
+                  value={docRemarks}
+                  onChange={(e) => setDocRemarks(e.target.value)}
+                  placeholder="e.g. Uploaded by FLEDX Admin"
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs"
                 />
               </div>

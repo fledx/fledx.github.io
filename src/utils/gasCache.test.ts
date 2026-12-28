@@ -29,6 +29,15 @@ test('getTargetedInvalidationActions resolves action and module maps without wip
   assert.ok(riderTargets?.includes('getAdminDashboard'));
   assert.equal(riderTargets?.includes('getAllBikes'), false);
 
+  const gasRegisterTargets = getTargetedInvalidationActions('REGISTER_RIDER', 'riders');
+  assert.ok(gasRegisterTargets?.includes('getAllRiders'));
+  assert.ok(gasRegisterTargets?.includes('getAdminDashboard'));
+  assert.ok(gasRegisterTargets?.includes('adminGetRiderAccounts'));
+
+  const gasModuleOnlyTargets = getTargetedInvalidationActions('MUTATION', 'riders');
+  assert.ok(gasModuleOnlyTargets?.includes('getAllRiders'));
+  assert.ok(gasModuleOnlyTargets?.includes('adminGetRiderAccounts'));
+
   const oilTargets = getTargetedInvalidationActions(undefined, 'Oil_Change');
   assert.ok(oilTargets?.includes('getOilChangeRequests'));
   assert.ok(oilTargets?.includes('getMechanicOilRequests'));

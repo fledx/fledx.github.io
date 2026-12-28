@@ -86,7 +86,7 @@ test('getKnownProjectDomains deduplicates real project domains and skips localho
   assert.equal(FIREBASE_AUTH_DOMAIN, 'gen-lang-client-0199480503.firebaseapp.com');
   assert.deepEqual(list, [
     'ais-dev-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app',
-    'ais-pre-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app',
+    'ais-dev-ujix2lx3n3dkskc3ltnd7u-1008582889432.europe-west2.run.app',
     'fledx.github.io',
   ]);
   const withCustom = getKnownProjectDomains('admin.example.com');

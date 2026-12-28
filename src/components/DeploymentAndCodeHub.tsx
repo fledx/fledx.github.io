@@ -150,7 +150,7 @@ export default function DeploymentAndCodeHub() {
                 className="inline-flex items-center gap-2 px-3.5 py-2.5 min-h-10 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold hover:opacity-90"
               >
                 <Download className="w-4 h-4 shrink-0" />
-                <span>Download Backend &amp; Admin ZIP (13 Apps Script + React)</span>
+                <span>Download Backend &amp; Admin ZIP (21 Apps Script modules + React)</span>
               </a>
               <a
                 href={getBackendApiUrl('/api/download-flutter-zip')}

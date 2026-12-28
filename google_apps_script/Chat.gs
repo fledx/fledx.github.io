@@ -7,11 +7,13 @@ function handleGetMyConversation_(payload) {
   var riderId = String(ctx.rider.RiderID || '').trim().toUpperCase();
   var rows = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES).filter(function (m) {
     return String(m.RiderID || '').trim().toUpperCase() === riderId;
-  }).sort(function (a, b) {
-    return String(a.SentAt || '').localeCompare(String(b.SentAt || ''));
+  }).map(normalizeChatMessageGas_).sort(function (a, b) {
+    var diff = parseChatTimestampMs_(a.SentAt) - parseChatTimestampMs_(b.SentAt);
+    if (diff !== 0) return diff;
+    return String(a.MessageID || '').localeCompare(String(b.MessageID || ''));
   });
 
-  // Mark admin messages as read in one batched column write
+  // Mark admin messages as read in one batched column write using the real Sheet header order
   var unreadIndices = [];
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i].SenderType || '').toUpperCase() === 'ADMIN' && String(rows[i].IsRead).toUpperCase() !== 'TRUE') {
@@ -21,20 +23,24 @@ function handleGetMyConversation_(payload) {
   }
   if (unreadIndices.length > 0) {
     var sheet = getSheet_(FLEDX_SHEETS.CHAT_MESSAGES);
-    var headers = FLEDX_HEADERS[FLEDX_SHEETS.CHAT_MESSAGES] || [];
-    var isReadCol = headers.indexOf('IsRead') + 1;
-    if (sheet && isReadCol > 0 && sheet.getLastRow() >= 2) {
-      var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
-      var colVals = range.getValues();
-      var touched = false;
-      for (var k = 0; k < unreadIndices.length; k++) {
-        var rIdx = unreadIndices[k] - 2;
-        if (rIdx >= 0 && rIdx < colVals.length) {
-          colVals[rIdx][0] = 'TRUE';
-          touched = true;
+    if (sheet && sheet.getLastRow() >= 2 && sheet.getLastColumn() >= 1) {
+      var sheetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+        return String(h || '').trim();
+      });
+      var isReadCol = sheetHeaders.indexOf('IsRead') + 1;
+      if (isReadCol > 0) {
+        var range = sheet.getRange(2, isReadCol, sheet.getLastRow() - 1, 1);
+        var colVals = range.getValues();
+        var touched = false;
+        for (var k = 0; k < unreadIndices.length; k++) {
+          var rIdx = unreadIndices[k] - 2;
+          if (rIdx >= 0 && rIdx < colVals.length) {
+            colVals[rIdx][0] = 'TRUE';
+            touched = true;
+          }
         }
+        if (touched) range.setValues(colVals);
       }
-      if (touched) range.setValues(colVals);
     }
   }
   return jsonOk_('Conversation loaded.', rows);
@@ -47,15 +53,19 @@ function handleSendChatMessage_(payload) {
   var fileId = '';
   var attachType = '';
 
-  if (payload.Base64Data && payload.MimeType) {
+  if (payload.Base64Data) {
+    var attachName = String(payload.FileName || 'photo.jpg').trim();
+    var attachMime = inferMimeType_(payload.MimeType, attachName);
+    var cleanB64 = String(payload.Base64Data || '');
+    if (cleanB64.indexOf(',') !== -1) cleanB64 = cleanB64.split(',')[1];
     fileId = savePrivateDriveFile_(
       PROP_KEYS.CHAT_FOLDER_ID,
       riderId,
-      riderId + '_CHAT_' + (payload.FileName || 'photo.jpg'),
-      payload.MimeType,
-      payload.Base64Data
+      riderId + '_CHAT_' + attachName,
+      attachMime,
+      cleanB64
     );
-    attachType = payload.MimeType;
+    attachType = attachMime;
   }
 
   var isLoc = payload.MessageType === 'LOCATION' || Boolean(payload.Latitude && payload.Longitude);
@@ -91,7 +101,7 @@ function handleSendChatMessage_(payload) {
     getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
   }
 
-  return jsonOk_('Message sent.', msgRecord);
+  return jsonOk_('Message sent.', normalizeChatMessageGas_(msgRecord));
 }
 
 function handleGetUnreadMessageCount_(payload) {

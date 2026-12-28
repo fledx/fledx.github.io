@@ -28,6 +28,7 @@ import {
   Search,
   Trash2,
   Globe,
+  Loader2,
 } from 'lucide-react';
 import {
   callFledxApi,
@@ -257,6 +258,9 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     Reason: 'Urgent breakdown repair for food delivery peak shift',
   });
 
+  // Action busy state for shift, overtime, repair jobs, and alerts
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+
   const showToast = (ok: boolean, text: string) => {
     setToast({ ok, text });
     setTimeout(() => setToast(null), 3500);
@@ -276,10 +280,12 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
   }, [mechanic]);
 
   const loadAllMechanicData = async (
-    scope: 'all' | 'active' | 'duty' | 'attendance' | 'oil' | 'jobs' | 'overtime' | 'notifications' = 'all'
+    scope: 'all' | 'active' | 'duty' | 'attendance' | 'oil' | 'jobs' | 'overtime' | 'notifications' = 'all',
+    bypassCache = false
   ) => {
     if (!mechanic || !mechToken) return;
     const currentId = String(mechanic.MechanicID || '').trim().toUpperCase();
+    const apiOpts = bypassCache ? { bypassCache: true } : undefined;
     const skipped = Promise.resolve({ success: false, message: '', data: null });
     const wantAll = scope === 'all';
     const wantActive = scope === 'active';
@@ -292,24 +298,24 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     const wantDuty = wantAll || scope === 'duty' || (wantActive && (tab === 'dashboard' || tab === 'attendance'));
 
     const [dashRes, jobsRes, oilRes, attRes, otRes, ntfRes, partsRes, dutyStateRes] = await Promise.all([
-      callFledxApi<Record<string, unknown>>('getMechanicDashboard', { MechanicID: currentId }, 'mechanic'),
+      callFledxApi<Record<string, unknown>>('getMechanicDashboard', { MechanicID: currentId }, 'mechanic', apiOpts),
       wantJobs
-        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicJobs', { MechanicID: currentId }, 'mechanic')
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicJobs', { MechanicID: currentId }, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
       wantOil
-        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOilRequests', {}, 'mechanic')
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOilRequests', {}, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
       wantAtt
-        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicAttendance', { MechanicID: currentId }, 'mechanic')
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicAttendance', { MechanicID: currentId }, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
       wantOt
-        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOvertime', { MechanicID: currentId }, 'mechanic')
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicOvertime', { MechanicID: currentId }, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
       wantNtf
-        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicNotifications', { MechanicID: currentId }, 'mechanic')
+        ? callFledxApi<Array<Record<string, unknown>>>('getMechanicNotifications', { MechanicID: currentId }, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: Array<Record<string, unknown>> | null }>),
       wantParts
-        ? callFledxApi<{ parts?: Array<Record<string, unknown>> }>('getPartsCatalogue', {}, 'mechanic')
+        ? callFledxApi<{ parts?: Array<Record<string, unknown>> }>('getPartsCatalogue', {}, 'mechanic', apiOpts)
         : (skipped as Promise<{ success: boolean; message: string; data: { parts?: Array<Record<string, unknown>> } | null }>),
       wantDuty
         ? callFledxApi<{
@@ -317,7 +323,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             history?: MechanicDutyRecord[];
             summary?: MechanicDutySummaryRow | null;
             serverTimestampMs?: number;
-          }>('getMechanicDutyState', { MechanicID: currentId }, 'mechanic')
+          }>('getMechanicDutyState', { MechanicID: currentId }, 'mechanic', apiOpts)
         : (skipped as Promise<{
             success: boolean;
             message: string;
@@ -721,15 +727,20 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
         setDutyHistory(nextHistory);
         writeCachedDutyHistory(currentId, nextHistory);
         showToast(true, t.dutyStartSuccess);
-        await loadAllMechanicData('duty');
+        await loadAllMechanicData('duty', true);
       } else if (isDutyNetworkErrorMessage(res.message) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         queueOfflineStart();
       } else {
         showToast(false, res.message || 'Unable to start duty.');
-        await loadAllMechanicData('duty');
+        await loadAllMechanicData('duty', true);
       }
-    } catch {
-      queueOfflineStart();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isDutyNetworkErrorMessage(msg) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        queueOfflineStart();
+      } else {
+        showToast(false, msg || 'Unable to start duty.');
+      }
     } finally {
       setDutySubmitting(null);
     }
@@ -832,82 +843,115 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
           summarizeMechanicDutyRecords(nextHistory as unknown as Array<Record<string, unknown>>).byMechanic[0] || null
         );
         showToast(true, t.dutyEndSuccess);
-        await loadAllMechanicData();
+        await loadAllMechanicData('all', true);
       } else if (isDutyNetworkErrorMessage(res.message) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         queueOfflineEnd();
       } else {
         showToast(false, res.message || 'Unable to end duty.');
-        await loadAllMechanicData();
+        await loadAllMechanicData('all', true);
       }
-    } catch {
-      queueOfflineEnd();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isDutyNetworkErrorMessage(msg) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        queueOfflineEnd();
+      } else {
+        showToast(false, msg || 'Unable to end duty.');
+      }
     } finally {
       setDutySubmitting(null);
     }
   };
 
   const handleCheckIn = async () => {
-    if (!mechanic) return;
-    const res = await callFledxApi('mechanicCheckIn', {
-      MechanicID: mechanic.MechanicID,
-      MechanicName: mechanic.FullName,
-    }, 'mechanic');
-    if (res.success) {
-      showToast(true, t.clockInSuccess);
-      loadAllMechanicData('active');
-    } else {
-      showToast(false, res.message);
+    if (!mechanic || actionBusy) return;
+    setActionBusy('CHECK_IN');
+    try {
+      const res = await callFledxApi('mechanicCheckIn', {
+        MechanicID: mechanic.MechanicID,
+        MechanicName: mechanic.FullName,
+      }, 'mechanic');
+      if (res.success) {
+        showToast(true, t.clockInSuccess);
+        await loadAllMechanicData('all', true);
+      } else {
+        showToast(false, res.message || 'Clock in failed.');
+      }
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Clock in request failed.');
+    } finally {
+      setActionBusy(null);
     }
   };
 
   const handleCheckOut = async () => {
-    if (!mechanic) return;
-    const res = await callFledxApi('mechanicCheckOut', {
-      MechanicID: mechanic.MechanicID,
-    }, 'mechanic');
-    if (res.success) {
-      showToast(true, t.clockOutSuccess);
-      loadAllMechanicData('active');
-    } else {
-      showToast(false, res.message);
+    if (!mechanic || actionBusy) return;
+    setActionBusy('CHECK_OUT');
+    try {
+      const res = await callFledxApi('mechanicCheckOut', {
+        MechanicID: mechanic.MechanicID,
+      }, 'mechanic');
+      if (res.success) {
+        showToast(true, t.clockOutSuccess);
+        await loadAllMechanicData('all', true);
+      } else {
+        showToast(false, res.message || 'Clock out failed.');
+      }
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Clock out request failed.');
+    } finally {
+      setActionBusy(null);
     }
   };
 
   const handleBreakToggle = async () => {
-    if (!mechanic) return;
-    const res = await callFledxApi('mechanicBreakToggle', {
-      MechanicID: mechanic.MechanicID,
-    }, 'mechanic');
-    if (res.success) {
-      showToast(true, t.breakUpdated);
-      loadAllMechanicData('active');
-    } else {
-      showToast(false, res.message);
+    if (!mechanic || actionBusy) return;
+    setActionBusy('BREAK');
+    try {
+      const res = await callFledxApi('mechanicBreakToggle', {
+        MechanicID: mechanic.MechanicID,
+      }, 'mechanic');
+      if (res.success) {
+        showToast(true, t.breakUpdated);
+        await loadAllMechanicData('all', true);
+      } else {
+        showToast(false, res.message || 'Break update failed.');
+      }
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Break request failed.');
+    } finally {
+      setActionBusy(null);
     }
   };
 
   const handleOvertimeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mechanic) return;
-    const res = await callFledxApi('mechanicRequestOvertime', {
-      MechanicID: mechanic.MechanicID,
-      MechanicName: mechanic.FullName,
-      Date: otForm.Date,
-      StartTime: otForm.StartTime,
-      EndTime: otForm.EndTime,
-      TotalHours: Number(otForm.TotalHours || 0),
-      Reason: otForm.Reason,
-    }, 'mechanic');
-    if (res.success) {
-      showToast(true, t.overtimeSubmitted);
-      setShowOvertimeModal(false);
-      loadAllMechanicData('overtime');
-    } else {
-      showToast(false, res.message);
+    if (!mechanic || actionBusy) return;
+    setActionBusy('OVERTIME');
+    try {
+      const res = await callFledxApi('mechanicRequestOvertime', {
+        MechanicID: mechanic.MechanicID,
+        MechanicName: mechanic.FullName,
+        Date: otForm.Date,
+        StartTime: otForm.StartTime,
+        EndTime: otForm.EndTime,
+        TotalHours: Number(otForm.TotalHours || 0),
+        Reason: otForm.Reason,
+      }, 'mechanic');
+      if (res.success) {
+        showToast(true, t.overtimeSubmitted);
+        setShowOvertimeModal(false);
+        await loadAllMechanicData('overtime', true);
+      } else {
+        showToast(false, res.message || 'Overtime submission failed.');
+      }
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Overtime request failed.');
+    } finally {
+      setActionBusy(null);
     }
   };
 
-  const mechPolling = useActivePolling(() => loadAllMechanicData('active'), Boolean(mechanic));
+  const mechPolling = useActivePolling(() => loadAllMechanicData('active', true), Boolean(mechanic));
   useRealtimeSync((evt) => {
     const m = String(evt?.module || '');
     if (!m || m === 'general' || m === 'system') {
@@ -964,25 +1008,32 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
   };
 
   const handleSaveJob = async () => {
-    if (!selectedJob) return;
+    if (!selectedJob || actionBusy) return;
     const effectivePartsCost =
       selectedJobParts.length > 0 ? computedSelectedPartsCost : Number(invoiceForm.PartsCost || 0);
-    const res = await callFledxApi('mechanicUpdateJob', {
-      JobID: selectedJob.JobID,
-      Status: jobStatusInput,
-      RepairNotes: invoiceForm.Notes,
-      LaborCost: Number(invoiceForm.Labour || 0),
-      PartsCost: effectivePartsCost,
-      partsUsage: selectedJobParts,
-      OilCost: Number(invoiceForm.OilCost || 0),
-      PhotoFileIDs: repairPhoto ? repairPhoto.fileName : selectedJob.PhotoFileIDs || '',
-    }, 'mechanic');
-    if (res.success) {
-      showToast(true, t.jobUpdatedToast);
-      setSelectedJob(null);
-      loadAllMechanicData();
-    } else {
-      showToast(false, res.message);
+    setActionBusy('JOB');
+    try {
+      const res = await callFledxApi('mechanicUpdateJob', {
+        JobID: selectedJob.JobID,
+        Status: jobStatusInput,
+        RepairNotes: invoiceForm.Notes,
+        LaborCost: Number(invoiceForm.Labour || 0),
+        PartsCost: effectivePartsCost,
+        partsUsage: selectedJobParts,
+        OilCost: Number(invoiceForm.OilCost || 0),
+        PhotoFileIDs: repairPhoto ? repairPhoto.fileName : selectedJob.PhotoFileIDs || '',
+      }, 'mechanic');
+      if (res.success) {
+        showToast(true, t.jobUpdatedToast);
+        setSelectedJob(null);
+        await loadAllMechanicData('all', true);
+      } else {
+        showToast(false, res.message || 'Job update failed.');
+      }
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Job update failed.');
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -992,7 +1043,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     try {
       const res = await callFledxApi('mechanicAcceptOilJob', { Request_ID: reqId }, 'mechanic');
       showToast(res.success, res.message);
-      if (res.success) await loadAllMechanicData();
+      if (res.success) await loadAllMechanicData('all', true);
     } finally {
       setOilProcessingId(null);
     }
@@ -1004,7 +1055,7 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
     try {
       const res = await callFledxApi('mechanicStartOilService', { Request_ID: reqId }, 'mechanic');
       showToast(res.success, res.message);
-      if (res.success) await loadAllMechanicData();
+      if (res.success) await loadAllMechanicData('all', true);
     } finally {
       setOilProcessingId(null);
     }
@@ -1155,9 +1206,10 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                     <button
                       type="submit"
                       disabled={loading}
-                      className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] transition-colors disabled:opacity-50"
+                      className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-50"
                     >
-                      {loading ? t.authenticating : t.signInBtn}
+                      {loading && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                      <span>{loading ? t.authenticating : t.signInBtn}</span>
                     </button>
                     <div className="text-center pt-2">
                       <button
@@ -1218,9 +1270,10 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                     <button
                       type="submit"
                       disabled={loading}
-                      className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm hover:bg-[#14b29b] disabled:opacity-50"
+                      className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm hover:bg-[#14b29b] inline-flex items-center justify-center gap-2 disabled:opacity-50"
                     >
-                      {loading ? t.submitting : t.registerBtn}
+                      {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>{loading ? t.submitting : t.registerBtn}</span>
                     </button>
                     <div className="text-center pt-2">
                       <button
@@ -1267,8 +1320,16 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
       <div className="w-full lg:max-w-[440px] mx-auto flex justify-center">
         <div className="w-full lg:max-w-[440px] h-[100dvh] lg:h-[min(840px,92dvh)] bg-[#F5F7FA] lg:border lg:border-slate-300 lg:rounded-[28px] overflow-hidden flex flex-col lg:shadow-sm relative">
           {toast && (
-            <div className="absolute top-16 left-4 right-4 z-50 bg-[#102139] text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 text-xs font-bold">
-              <CheckCircle2 className="w-4 h-4 text-[#16C5AC] shrink-0" />
+            <div
+              className={`absolute top-16 left-4 right-4 z-50 px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 text-xs font-bold ${
+                toast.ok ? 'bg-[#102139] text-white' : 'bg-red-600 text-white'
+              }`}
+            >
+              {toast.ok ? (
+                <CheckCircle2 className="w-4 h-4 text-[#16C5AC] shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-white shrink-0" />
+              )}
               <span>{toast.text}</span>
             </div>
           )}
@@ -1465,35 +1526,37 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                 </p>
               </div>
               <div className="w-full sm:w-auto flex items-center gap-2 flex-wrap">
-                {!todayAtt ? (
+                {!todayAtt || todayAtt.CheckOutTime ? (
                   <button
                     type="button"
+                    disabled={actionBusy !== null}
                     onClick={handleCheckIn}
-                    className="px-4 sm:px-5 py-2.5 min-h-10 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-xs shadow hover:bg-[#14b29b]"
+                    className="px-4 sm:px-5 py-2.5 min-h-10 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-xs shadow hover:bg-[#14b29b] inline-flex items-center gap-1.5 disabled:opacity-60"
                   >
-                    {t.checkInStartDuty}
+                    {actionBusy === 'CHECK_IN' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{actionBusy === 'CHECK_IN' ? t.submitting : t.checkInStartDuty}</span>
                   </button>
-                ) : !todayAtt.CheckOutTime ? (
+                ) : (
                   <>
                     <button
                       type="button"
+                      disabled={actionBusy !== null}
                       onClick={handleBreakToggle}
-                      className="px-4 py-2.5 min-h-10 rounded-xl bg-amber-500 text-white font-bold text-xs shadow hover:bg-amber-600"
+                      className="px-4 py-2.5 min-h-10 rounded-xl bg-amber-500 text-white font-bold text-xs shadow hover:bg-amber-600 inline-flex items-center gap-1.5 disabled:opacity-60"
                     >
-                      {todayAtt.Status === 'ON_BREAK' ? t.endBreak : t.startBreak}
+                      {actionBusy === 'BREAK' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{todayAtt.Status === 'ON_BREAK' ? t.endBreak : t.startBreak}</span>
                     </button>
                     <button
                       type="button"
+                      disabled={actionBusy !== null}
                       onClick={handleCheckOut}
-                      className="px-4 py-2.5 min-h-10 rounded-xl bg-red-600 text-white font-bold text-xs shadow hover:bg-red-700"
+                      className="px-4 py-2.5 min-h-10 rounded-xl bg-red-600 text-white font-bold text-xs shadow hover:bg-red-700 inline-flex items-center gap-1.5 disabled:opacity-60"
                     >
-                      {t.checkOutEndDuty}
+                      {actionBusy === 'CHECK_OUT' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{t.checkOutEndDuty}</span>
                     </button>
                   </>
-                ) : (
-                  <span className="px-3 py-1.5 rounded-xl bg-emerald-600/30 text-emerald-300 text-xs font-bold">
-                    {t.dutyCompletedToday}
-                  </span>
                 )}
                 <button
                   type="button"
@@ -1774,9 +1837,10 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                             type="button"
                             disabled={isBusy}
                             onClick={() => handleAcceptOilJob(reqId)}
-                            className="flex-1 min-h-11 px-4 rounded-xl bg-[#102139] text-white text-xs font-bold hover:bg-[#193256] disabled:opacity-50"
+                            className="flex-1 min-h-11 px-4 rounded-xl bg-[#102139] text-white text-xs font-bold hover:bg-[#193256] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                           >
-                            {isBusy ? t.accepting : t.acceptJob}
+                            {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#16C5AC]" />}
+                            <span>{isBusy ? t.accepting : t.acceptJob}</span>
                           </button>
                         )}
                         {wf === 'MECHANIC_ACCEPTED' && (
@@ -1784,9 +1848,10 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                             type="button"
                             disabled={isBusy}
                             onClick={() => handleStartOilService(reqId)}
-                            className="flex-1 min-h-11 px-4 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold hover:bg-[#13b099] disabled:opacity-50"
+                            className="flex-1 min-h-11 px-4 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold hover:bg-[#13b099] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                           >
-                            {isBusy ? t.starting : t.startService}
+                            {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            <span>{isBusy ? t.starting : t.startService}</span>
                           </button>
                         )}
                         {(wf === 'SERVICE_IN_PROGRESS' || wf === 'RETURNED_FOR_CORRECTION') && (
@@ -2060,17 +2125,21 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                 <div className="flex flex-wrap gap-2 shrink-0">
                   <button
                     type="button"
+                    disabled={actionBusy !== null || Boolean(todayAtt && !todayAtt.CheckOutTime)}
                     onClick={handleCheckIn}
-                    className="px-4 py-2 bg-emerald-600 text-white font-bold text-xs rounded-xl"
+                    className="px-4 py-2 bg-emerald-600 text-white font-bold text-xs rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    {t.clockInBtn}
+                    {actionBusy === 'CHECK_IN' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{t.clockInBtn}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={actionBusy !== null || !todayAtt || Boolean(todayAtt.CheckOutTime)}
                     onClick={handleCheckOut}
-                    className="px-4 py-2 bg-[#102139] text-white font-bold text-xs rounded-xl"
+                    className="px-4 py-2 bg-[#102139] text-white font-bold text-xs rounded-xl inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    {t.clockOutBtn}
+                    {actionBusy === 'CHECK_OUT' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{t.clockOutBtn}</span>
                   </button>
                 </div>
               </div>
@@ -2178,16 +2247,23 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
               {unreadCount > 0 && (
                 <button
                   type="button"
+                  disabled={actionBusy === 'MARK_ALL'}
                   onClick={async () => {
-                    await callFledxApi('markMechanicNotificationRead', {
-                      MechanicID: mechanic.MechanicID,
-                      NotificationID: 'ALL',
-                    }, 'mechanic');
-                    loadAllMechanicData();
+                    setActionBusy('MARK_ALL');
+                    try {
+                      await callFledxApi('markMechanicNotificationRead', {
+                        MechanicID: mechanic.MechanicID,
+                        NotificationID: 'ALL',
+                      }, 'mechanic');
+                      await loadAllMechanicData('notifications', true);
+                    } finally {
+                      setActionBusy(null);
+                    }
                   }}
-                  className="px-3.5 py-2 rounded-xl bg-[#102139] text-white text-xs font-bold self-start sm:self-auto shrink-0"
+                  className="px-3.5 py-2 rounded-xl bg-[#102139] text-white text-xs font-bold self-start sm:self-auto shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  {t.markAllReadBtn}
+                  {actionBusy === 'MARK_ALL' && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#16C5AC]" />}
+                  <span>{t.markAllReadBtn}</span>
                 </button>
               )}
             </div>
@@ -2225,16 +2301,23 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
                         {!isRead && (
                           <button
                             type="button"
+                            disabled={actionBusy === `NTF-${n.NotificationID}`}
                             onClick={async () => {
-                              await callFledxApi('markMechanicNotificationRead', {
-                                MechanicID: mechanic.MechanicID,
-                                NotificationID: n.NotificationID,
-                              }, 'mechanic');
-                              loadAllMechanicData();
+                              setActionBusy(`NTF-${n.NotificationID}`);
+                              try {
+                                await callFledxApi('markMechanicNotificationRead', {
+                                  MechanicID: mechanic.MechanicID,
+                                  NotificationID: n.NotificationID,
+                                }, 'mechanic');
+                                await loadAllMechanicData('notifications', true);
+                              } finally {
+                                setActionBusy(null);
+                              }
                             }}
-                            className="text-xs font-semibold text-[#102139] underline"
+                            className="text-xs font-semibold text-[#102139] underline inline-flex items-center gap-1 disabled:opacity-50"
                           >
-                            {t.markReadBtn}
+                            {actionBusy === `NTF-${n.NotificationID}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>{t.markReadBtn}</span>
                           </button>
                         )}
                       </div>
@@ -2605,10 +2688,12 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
 
               <button
                 type="button"
+                disabled={actionBusy === 'JOB'}
                 onClick={handleSaveJob}
-                className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm shadow-md hover:bg-[#14b29b] transition-colors"
+                className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm shadow-md hover:bg-[#14b29b] transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {t.saveInvoiceBtn}
+                {actionBusy === 'JOB' && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>{actionBusy === 'JOB' ? t.submitting : t.saveInvoiceBtn}</span>
               </button>
             </div>
           </div>
@@ -2682,9 +2767,11 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
               </div>
               <button
                 type="submit"
-                className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm shadow hover:bg-[#14b29b]"
+                disabled={actionBusy === 'OVERTIME'}
+                className="w-full h-12 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-sm shadow hover:bg-[#14b29b] inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {t.submitOvertimeBtn}
+                {actionBusy === 'OVERTIME' && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>{actionBusy === 'OVERTIME' ? t.submitting : t.submitOvertimeBtn}</span>
               </button>
             </form>
           </div>
@@ -2859,9 +2946,10 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
               <button
                 type="submit"
                 disabled={Boolean(oilProcessingId)}
-                className="w-full h-12 rounded-xl bg-[#102139] text-white font-bold text-sm hover:bg-[#193256] disabled:opacity-50"
+                className="w-full h-12 rounded-xl bg-[#102139] text-white font-bold text-sm hover:bg-[#193256] inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {oilProcessingId ? t.submittingCompletion : t.submitCompletedServiceBtn}
+                {Boolean(oilProcessingId) && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
+                <span>{oilProcessingId ? t.submittingCompletion : t.submitCompletedServiceBtn}</span>
               </button>
             </form>
           </div>

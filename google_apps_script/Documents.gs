@@ -2,19 +2,28 @@
  * FLEDX DELIVERY SERVICE — Private Document Upload & Secure Retrieval
  */
 
+function normalizeDocTypeGas_(raw) {
+  var t = String(raw || '').trim().toUpperCase().replace(/\s+/g, '_');
+  if (t === 'DRIVING_LICENSE' || t === 'DRIVING_LICENCE' || t === 'LICENSE' || t === 'LICENCE') {
+    return 'DRIVING_LICENCE';
+  }
+  if (t === 'EMIRATESID') return 'EMIRATES_ID';
+  return t || 'OTHER';
+}
+
 function handleUploadDocument_(payload) {
   var ctx = requireRiderSession_(payload);
-  var docType = String(payload.DocumentType || '').trim().toUpperCase();
+  var docType = normalizeDocTypeGas_(payload.DocumentType);
   var fileName = String(payload.FileName || 'document.jpg').trim();
-  var mimeType = String(payload.MimeType || '').trim();
+  var mimeType = inferMimeType_(payload.MimeType, fileName);
   var base64Data = String(payload.Base64Data || '').trim();
   var expiryDate = String(payload.ExpiryDate || '').trim();
 
   if (['EMIRATES_ID', 'DRIVING_LICENCE'].indexOf(docType) === -1) {
     return jsonErr_('Riders may only upload EMIRATES_ID or DRIVING_LICENCE.');
   }
-  if (!base64Data || !mimeType) {
-    return jsonErr_('File payload and MIME type are required.');
+  if (!base64Data) {
+    return jsonErr_('File payload is required.');
   }
 
   var now = nowDubai_();
@@ -59,8 +68,11 @@ function handleUploadDocument_(payload) {
   });
 
   logActivity_('RIDER', ctx.rider.RiderID, 'DOCUMENT_UPLOAD', 'Uploaded ' + docType + ' (' + docId + ').');
+  bumpSyncVersionSafe_('Documents', 'uploadDocument');
   return jsonOk_('Document uploaded securely and queued for Admin review.', {
     DocumentID: docId,
+    DocumentType: docType,
+    DriveFileID: uploaded.fileId,
     File_ID: uploaded.fileId,
     Drive_View_Link: uploaded.driveViewLink,
     ReviewStatus: 'PENDING'
@@ -69,60 +81,101 @@ function handleUploadDocument_(payload) {
 
 function handleGetMyDocuments_(payload) {
   var ctx = requireRiderSession_(payload);
+  var rid = String(ctx.rider.RiderID || '').trim().toUpperCase();
   var docs = getAllRows_(FLEDX_SHEETS.DOCUMENTS).filter(function (d) {
-    return d.RiderID === ctx.rider.RiderID && d.DocumentType !== 'MULKIYA' && String(d.IsReplaced || '').toUpperCase() !== 'TRUE';
+    var rowRid = String(d.RiderID || '').trim().toUpperCase();
+    var rowType = normalizeDocTypeGas_(d.DocumentType);
+    var isDeleted = String(d.Is_Deleted || '').trim().toUpperCase() === 'TRUE';
+    var isReplaced = String(d.IsReplaced || '').trim().toUpperCase() === 'TRUE';
+    return rowRid === rid && rowType !== 'MULKIYA' && !isDeleted && !isReplaced;
+  }).map(function (d) {
+    var copy = {};
+    for (var k in d) {
+      if (Object.prototype.hasOwnProperty.call(d, k)) copy[k] = d[k];
+    }
+    var fid = String(d.DriveFileID || d.DRIVE_FILE_ID || d.File_ID || d.FileID || '').trim();
+    copy.RiderID = String(d.RiderID || '').trim().toUpperCase();
+    copy.DocumentType = normalizeDocTypeGas_(d.DocumentType);
+    copy.DriveFileID = fid;
+    copy.File_ID = fid;
+    copy.ReviewStatus = String(d.ReviewStatus || d.Document_Status || d.Status || 'PENDING').trim().toUpperCase();
+    copy.UploadDate = formatDubaiStrGas_(d.UploadDate || d.UploadedAt || '');
+    copy.ExpiryDate = d.ExpiryDate ? String(d.ExpiryDate).slice(0, 10) : '';
+    return copy;
   }).reverse();
   return jsonOk_('Documents loaded.', docs);
+}
+
+function extractDriveIdFromStringGas_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return '';
+  var m = s.match(/[?&]id=([a-zA-Z0-9_-]{15,})/) || s.match(/\/d\/([a-zA-Z0-9_-]{15,})/);
+  return m ? m[1] : s;
+}
+
+function idMatchesAnyGas_(candidate, a, b) {
+  var c = String(candidate || '').trim();
+  if (!c) return false;
+  return c === a || c === b;
 }
 
 function handleGetDocumentSecurely_(payload) {
   var sess = getSession_(payload && payload.token);
   if (!sess) return jsonErr_('UNAUTHORIZED: Please sign in again to view this document.');
-  var lookupId = String(
+  var lookupId = extractDriveIdFromStringGas_(
     (payload && (payload.DocumentID || payload.FileID || payload.fileId || payload.DriveFileID)) || ''
-  ).trim();
+  );
   if (!lookupId) return jsonErr_('Document ID or File ID is required.');
 
   var docs = getAllRows_(FLEDX_SHEETS.DOCUMENTS);
-  var doc = null;
+  var matchedDocs = [];
   for (var i = 0; i < docs.length; i++) {
     var d = docs[i];
-    if (
-      String(d.DocumentID || '').trim() === lookupId ||
-      String(d.DriveFileID || '').trim() === lookupId ||
-      String(d.File_ID || '').trim() === lookupId
-    ) {
-      doc = d;
+    if (String(d.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+    var docId = String(d.DocumentID || '').trim();
+    var dfid = extractDriveIdFromStringGas_(d.DriveFileID || d.DRIVE_FILE_ID || '');
+    var fid = extractDriveIdFromStringGas_(d.File_ID || d.FileID || '');
+    if (docId === lookupId || dfid === lookupId || fid === lookupId) {
+      matchedDocs.push(d);
+    }
+  }
+  // Prefer non-replaced latest row
+  var doc = null;
+  for (var mi = matchedDocs.length - 1; mi >= 0; mi--) {
+    if (String(matchedDocs[mi].IsReplaced || '').trim().toUpperCase() !== 'TRUE') {
+      doc = matchedDocs[mi];
       break;
     }
   }
+  if (!doc && matchedDocs.length > 0) doc = matchedDocs[matchedDocs.length - 1];
 
-  var driveFileId = doc ? String(doc.DriveFileID || doc.File_ID || '').trim() : '';
+  var driveFileId = doc ? extractDriveIdFromStringGas_(doc.DriveFileID || doc.DRIVE_FILE_ID || doc.File_ID || doc.FileID || '') : '';
   var fileName = doc ? String(doc.FileName || '').trim() : '';
-  var uploadDate = doc ? String(doc.UploadDate || '').trim() : '';
+  var uploadDate = doc ? formatDubaiStrGas_(doc.UploadDate || '') : '';
   var resolvedDocId = doc ? String(doc.DocumentID || lookupId) : lookupId;
   var relatedRiderId = doc ? String(doc.RiderID || '').trim().toUpperCase() : '';
   var relatedBikeId = doc ? String(doc.BikeID || '').trim().toUpperCase() : '';
-  var docType = doc ? String(doc.DocumentType || '').trim().toUpperCase() : '';
-  var allowed = false;
+  var docType = doc ? normalizeDocTypeGas_(doc.DocumentType) : '';
 
-  if (!driveFileId) {
-    // Resolve from Drive_Files registry if not a Documents tab row
+  // Also consult Drive_Files registry if driveFileId is missing or local FILE-* ID was used
+  if (!driveFileId || /^FILE-/i.test(driveFileId)) {
     try {
       var regRows = getAllRows_(FLEDX_SHEETS.DRIVE_FILES);
       for (var rg = 0; rg < regRows.length; rg++) {
         var rRow = regRows[rg];
-        if (
-          String(rRow.File_ID || '').trim() === lookupId ||
-          String(rRow.Drive_File_ID || '').trim() === lookupId ||
-          String(rRow.DRIVE_FILE_ID || '').trim() === lookupId
-        ) {
-          driveFileId = String(rRow.Drive_File_ID || rRow.DRIVE_FILE_ID || rRow.File_ID || '').trim();
+        var rFid = String(rRow.File_ID || '').trim();
+        var rDfid = extractDriveIdFromStringGas_(rRow.Drive_File_ID || rRow.DRIVE_FILE_ID || '');
+        if (idMatchesAnyGas_(rFid, lookupId, driveFileId) || idMatchesAnyGas_(rDfid, lookupId, driveFileId)) {
+          if (rDfid && !/^FILE-/i.test(rDfid)) {
+            driveFileId = rDfid;
+          } else if (!driveFileId && rFid) {
+            driveFileId = rFid;
+          }
           fileName = fileName || String(rRow.File_Name || rRow.FILE_NAME || '').trim();
-          uploadDate = uploadDate || String(rRow.Uploaded_At || rRow.UPLOAD_DATE || '').trim();
+          uploadDate = uploadDate || formatDubaiStrGas_(rRow.Uploaded_At || rRow.UPLOAD_DATE || '');
           relatedRiderId = relatedRiderId || String(rRow.Related_Rider_ID || rRow.RIDER_ID || '').trim().toUpperCase();
           relatedBikeId = relatedBikeId || String(rRow.Related_Bike_ID || rRow.BIKE_NUMBER || '').trim().toUpperCase();
-          docType = docType || String(rRow.File_Type || rRow.FILE_TYPE || '').trim().toUpperCase();
+          docType = docType || normalizeDocTypeGas_(rRow.File_Type || rRow.FILE_TYPE || '');
           break;
         }
       }
@@ -130,54 +183,115 @@ function handleGetDocumentSecurely_(payload) {
   }
 
   if (!driveFileId) {
-    // Fallback: direct Drive file ID referenced in Bikes/Riders/Oil_Change/Fine_Payments/Fine_Disputes
     driveFileId = lookupId;
   }
 
+  var allowed = false;
   if (sess.type === 'ADMIN') {
     allowed = true;
   } else if (sess.type === 'RIDER') {
     var rid = String(sess.subjectId || '').trim().toUpperCase();
     var activeBike = getActiveBikeForRider_(rid);
+    var activeBikeId = activeBike ? String(activeBike.BikeID || '').trim().toUpperCase() : '';
     if (relatedRiderId && relatedRiderId === rid) {
-      allowed = docType !== 'MULKIYA' || (activeBike && String(activeBike.BikeID || '').toUpperCase() === relatedBikeId);
-    } else if (docType === 'MULKIYA' && activeBike && String(activeBike.BikeID || '').toUpperCase() === relatedBikeId) {
+      allowed = docType !== 'MULKIYA' || Boolean(activeBikeId && activeBikeId === relatedBikeId);
+    }
+    if (!allowed && docType === 'MULKIYA' && activeBikeId && relatedBikeId === activeBikeId) {
       allowed = true;
-    } else {
-      // Check rider profile photo, active bike mulkiya, oil change receipts, and fine payment receipts
+    }
+    if (!allowed) {
       var riderRow = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', rid);
-      if (riderRow && String(riderRow.ProfilePhotoFileID || '').trim() === driveFileId) {
+      if (riderRow && idMatchesAnyGas_(riderRow.ProfilePhotoFileID, lookupId, driveFileId)) {
         allowed = true;
       }
-      if (!allowed && activeBike) {
-        var bRow = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
-        if (bRow && (String(bRow.MulkiyaFileID || '').trim() === driveFileId || String(bRow.Mulkiya_Drive_File_ID || '').trim() === driveFileId)) {
+    }
+    if (!allowed && activeBikeId) {
+      var bRow = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBikeId);
+      if (bRow && (idMatchesAnyGas_(bRow.MulkiyaFileID, lookupId, driveFileId) || idMatchesAnyGas_(bRow.Mulkiya_Drive_File_ID, lookupId, driveFileId))) {
+        allowed = true;
+      }
+    }
+    if (!allowed) {
+      // Check matching Documents & Drive_Files rows owned by rider
+      for (var md = 0; md < matchedDocs.length; md++) {
+        if (String(matchedDocs[md].RiderID || '').trim().toUpperCase() === rid && normalizeDocTypeGas_(matchedDocs[md].DocumentType) !== 'MULKIYA') {
           allowed = true;
+          break;
         }
       }
-      if (!allowed) {
-        var oils = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
-        for (var o = 0; o < oils.length; o++) {
-          if (String(oils[o].Rider_ID || '').trim().toUpperCase() === rid &&
-              (String(oils[o].Invoice_Drive_File_ID || '').trim() === driveFileId ||
-               String(oils[o].DRIVE_FILE_ID || '').trim() === driveFileId ||
-               String(oils[o].Attached_Files_JSON || '').indexOf(driveFileId) !== -1)) {
+    }
+    if (!allowed) {
+      var oils = getAllRows_(FLEDX_SHEETS.OIL_CHANGE);
+      for (var o = 0; o < oils.length; o++) {
+        if (String(oils[o].Rider_ID || oils[o].RiderID || '').trim().toUpperCase() === rid &&
+            (idMatchesAnyGas_(oils[o].Invoice_Drive_File_ID, lookupId, driveFileId) ||
+             idMatchesAnyGas_(oils[o].DRIVE_FILE_ID, lookupId, driveFileId) ||
+             String(oils[o].Attached_Files_JSON || '').indexOf(driveFileId) !== -1 ||
+             String(oils[o].Attached_Files_JSON || '').indexOf(lookupId) !== -1)) {
+          allowed = true;
+          break;
+        }
+      }
+    }
+    if (!allowed) {
+      var fps = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS);
+      for (var fp = 0; fp < fps.length; fp++) {
+        if (String(fps[fp].Rider_ID || '').trim().toUpperCase() === rid &&
+            (idMatchesAnyGas_(fps[fp].Receipt_File_ID, lookupId, driveFileId) ||
+             idMatchesAnyGas_(fps[fp].Receipt_Drive_File_ID, lookupId, driveFileId))) {
+          allowed = true;
+          break;
+        }
+      }
+    }
+    if (!allowed) {
+      try {
+        var fds = getAllRows_(FLEDX_SHEETS.FINE_DISPUTES);
+        for (var fd = 0; fd < fds.length; fd++) {
+          var fdSup = String(fds[fd].Supporting_Photo_FileIDs || '');
+          if (String(fds[fd].Rider_ID || '').trim().toUpperCase() === rid &&
+              (fdSup.indexOf(driveFileId) !== -1 || fdSup.indexOf(lookupId) !== -1)) {
             allowed = true;
             break;
           }
         }
-      }
-      if (!allowed) {
-        var fps = getAllRows_(FLEDX_SHEETS.FINE_PAYMENTS);
-        for (var fp = 0; fp < fps.length; fp++) {
-          if (String(fps[fp].Rider_ID || '').trim().toUpperCase() === rid &&
-              (String(fps[fp].Receipt_File_ID || '').trim() === driveFileId ||
-               String(fps[fp].Receipt_Drive_File_ID || '').trim() === driveFileId)) {
+      } catch (e) {}
+    }
+    if (!allowed) {
+      try {
+        var prs = getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS);
+        for (var pr = 0; pr < prs.length; pr++) {
+          if (String(prs[pr].Rider_ID || '').trim().toUpperCase() === rid &&
+              idMatchesAnyGas_(prs[pr].Photo_File_ID, lookupId, driveFileId)) {
             allowed = true;
             break;
           }
         }
-      }
+      } catch (e) {}
+    }
+    if (!allowed) {
+      try {
+        var rrs = getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS);
+        for (var rr = 0; rr < rrs.length; rr++) {
+          if (String(rrs[rr].Rider_ID || '').trim().toUpperCase() === rid &&
+              idMatchesAnyGas_(rrs[rr].Photo_File_ID, lookupId, driveFileId)) {
+            allowed = true;
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+    if (!allowed) {
+      try {
+        var cms = getAllRows_(FLEDX_SHEETS.CHAT_MESSAGES);
+        for (var cm = 0; cm < cms.length; cm++) {
+          if (String(cms[cm].RiderID || '').trim().toUpperCase() === rid &&
+              idMatchesAnyGas_(cms[cm].AttachmentFileID, lookupId, driveFileId)) {
+            allowed = true;
+            break;
+          }
+        }
+      } catch (e) {}
     }
     if (!allowed) {
       return jsonErr_('FORBIDDEN: You do not have permission to view this document.');
@@ -188,9 +302,10 @@ function handleGetDocumentSecurely_(payload) {
     for (var mo = 0; mo < mOils.length; mo++) {
       var oRow = mOils[mo];
       if (String(oRow.Mechanic_ID || '').trim().toUpperCase() === mid) {
-        if (String(oRow.Invoice_Drive_File_ID || '').trim() === driveFileId ||
-            String(oRow.DRIVE_FILE_ID || '').trim() === driveFileId ||
-            String(oRow.Attached_Files_JSON || '').indexOf(driveFileId) !== -1) {
+        if (idMatchesAnyGas_(oRow.Invoice_Drive_File_ID, lookupId, driveFileId) ||
+            idMatchesAnyGas_(oRow.DRIVE_FILE_ID, lookupId, driveFileId) ||
+            String(oRow.Attached_Files_JSON || '').indexOf(driveFileId) !== -1 ||
+            String(oRow.Attached_Files_JSON || '').indexOf(lookupId) !== -1) {
           allowed = true;
           break;
         }
@@ -201,7 +316,7 @@ function handleGetDocumentSecurely_(payload) {
         }
         if (oBikeId) {
           var mb = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', oBikeId);
-          if (mb && (String(mb.MulkiyaFileID || '').trim() === driveFileId || String(mb.Mulkiya_Drive_File_ID || '').trim() === driveFileId)) {
+          if (mb && (idMatchesAnyGas_(mb.MulkiyaFileID, lookupId, driveFileId) || idMatchesAnyGas_(mb.Mulkiya_Drive_File_ID, lookupId, driveFileId))) {
             allowed = true;
             break;
           }
@@ -212,7 +327,8 @@ function handleGetDocumentSecurely_(payload) {
       var mJobs = getAllRows_(FLEDX_SHEETS.MECHANIC_JOBS);
       for (var mj = 0; mj < mJobs.length; mj++) {
         if (String(mJobs[mj].MechanicID || '').trim().toUpperCase() === mid) {
-          if (String(mJobs[mj].PhotoFileIDs || '').indexOf(driveFileId) !== -1) {
+          if (String(mJobs[mj].PhotoFileIDs || '').indexOf(driveFileId) !== -1 ||
+              String(mJobs[mj].PhotoFileIDs || '').indexOf(lookupId) !== -1) {
             allowed = true;
             break;
           }
@@ -231,18 +347,23 @@ function handleGetDocumentSecurely_(payload) {
     return jsonErr_('UNAUTHORIZED: Invalid session type.');
   }
 
+  if (/^FILE-/i.test(driveFileId)) {
+    return jsonErr_('This file ("' + driveFileId + '") was uploaded offline/locally and has not synced to Google Drive yet. Please re-upload it.');
+  }
+
   try {
     var file = DriveApp.getFileById(driveFileId);
     if (!file || file.isTrashed()) {
       return jsonErr_('Document file is missing or deleted in Google Drive.');
     }
     var blob = file.getBlob();
+    var resolvedFileName = fileName || file.getName();
     return jsonOk_('Document retrieved securely.', {
       DocumentID: resolvedDocId,
       FileID: driveFileId,
       DriveFileID: driveFileId,
-      FileName: fileName || file.getName(),
-      MimeType: blob.getContentType() || file.getMimeType() || 'application/octet-stream',
+      FileName: resolvedFileName,
+      MimeType: inferMimeType_(blob.getContentType() || file.getMimeType(), resolvedFileName),
       UploadDate: uploadDate,
       Base64Data: Utilities.base64Encode(blob.getBytes())
     });
@@ -279,44 +400,121 @@ function handleBulkUploadDocuments_(payload) {
       var matchedBike = null;
       if (f.RiderID) {
         matchedRider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(f.RiderID).trim());
-      } else {
+      } else if (!f.BikeID) {
         for (var r = 0; r < riders.length; r++) {
           var rid = String(riders[r].RiderID || '').trim().toUpperCase();
           if (rid && upperName.indexOf(rid) !== -1) { matchedRider = riders[r]; break; }
         }
       }
-      if (!matchedRider) {
+      if (f.BikeID) {
+        matchedBike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', String(f.BikeID).trim());
+      } else if (!matchedRider) {
         for (var b = 0; b < bikes.length; b++) {
+          var bid = String(bikes[b].BikeID || '').trim().toUpperCase();
           var reg = String(bikes[b].RegistrationNumber || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-          if (reg && reg.length >= 3 && upperName.replace(/[^A-Z0-9]/gi, '').indexOf(reg) !== -1) {
+          if ((bid && upperName.indexOf(bid) !== -1) || (reg && reg.length >= 3 && upperName.replace(/[^A-Z0-9]/gi, '').indexOf(reg) !== -1)) {
             matchedBike = bikes[b];
             break;
           }
         }
       }
 
-      var docType = String(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER')).toUpperCase();
-      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.RIDER_DOCS_FOLDER_ID;
-      var ownerId = matchedRider ? String(matchedRider.RiderID) : (matchedBike ? String(matchedBike.BikeID) : 'UNMATCHED');
-      var fileId = savePrivateDriveFile_(folderKey, ownerId, fileName, mimeType, b64);
+      var docType = normalizeDocTypeGas_(f.DocumentType || (matchedBike ? 'MULKIYA' : 'OTHER'));
+      var expiryDate = String(f.ExpiryDate || f.expiryDate || '').trim();
+      var remarks = String(f.AdminRemarks || f.remarks || 'Uploaded by Admin').trim();
+      var resolvedMime = inferMimeType_(mimeType, fileName);
+      var folderKey = docType === 'MULKIYA' ? PROP_KEYS.MULKIYA_FOLDER_ID : PROP_KEYS.DOCS_FOLDER_ID;
+      var matchedRiderId = matchedRider ? String(matchedRider.RiderID).trim().toUpperCase() : '';
+      var matchedBikeId = matchedBike ? String(matchedBike.BikeID).trim().toUpperCase() : '';
+      var ownerId = matchedRiderId || matchedBikeId || 'UNMATCHED';
+      var newDocId = generateId_('DOC');
+      var uploaded = savePrivateDriveFileWithMeta_(
+        folderKey,
+        ownerId,
+        ownerId + '_' + docType + '_' + fileName,
+        resolvedMime,
+        b64,
+        {
+          fileType: docType,
+          relatedRecordId: newDocId,
+          relatedRiderId: matchedRiderId,
+          relatedBikeId: matchedBikeId,
+          uploadedBy: String(ctx.admin.AdminEmail),
+          documentStatus: 'ACTIVE'
+        }
+      );
+
+      var prevDocId = '';
+      if (docType === 'MULKIYA' && matchedBikeId) {
+        var existingDocs = getAllRows_(FLEDX_SHEETS.DOCUMENTS);
+        for (var ed = 0; ed < existingDocs.length; ed++) {
+          var eRow = existingDocs[ed];
+          if (
+            String(eRow.BikeID || '').trim().toUpperCase() === matchedBikeId &&
+            normalizeDocTypeGas_(eRow.DocumentType) === 'MULKIYA' &&
+            String(eRow.IsReplaced || '').trim().toUpperCase() !== 'TRUE'
+          ) {
+            if (!prevDocId) prevDocId = String(eRow.DocumentID || '');
+            updateRowObj_(FLEDX_SHEETS.DOCUMENTS, eRow._rowIndex, {
+              IsReplaced: 'TRUE',
+              Document_Status: 'REPLACED',
+              ReplacedAt: now,
+              ReplacedBy: String(ctx.admin.AdminEmail),
+              ReplacedByDocID: newDocId
+            });
+          }
+        }
+      }
 
       appendRowObj_(FLEDX_SHEETS.DOCUMENTS, {
-        DocumentID: generateId_('DOC'),
-        RiderID: matchedRider ? String(matchedRider.RiderID) : '',
-        BikeID: matchedBike ? String(matchedBike.BikeID) : '',
+        DocumentID: newDocId,
+        RiderID: matchedRiderId,
+        BikeID: matchedBikeId,
         DocumentType: docType,
+        DriveFileID: uploaded.fileId,
+        File_ID: uploaded.fileId,
+        Drive_View_Link: uploaded.driveViewLink,
+        Drive_Download_Link: uploaded.driveDownloadLink,
         FileName: fileName,
-        DriveFileID: fileId,
-        UploadedAt: now,
-        UploadedBy: String(ctx.admin.AdminEmail),
-        Status: 'APPROVED'
+        UploadDate: now,
+        ExpiryDate: expiryDate,
+        ReviewStatus: 'APPROVED',
+        Document_Status: 'ACTIVE',
+        IsReplaced: 'FALSE',
+        PreviousDocumentID: prevDocId,
+        ReplacedByDocID: '',
+        ReplacedBy: '',
+        ReplacedAt: '',
+        AdminRemarks: remarks,
+        ReviewedBy: String(ctx.admin.AdminEmail),
+        ReviewedAt: now
       });
+
+      if (docType === 'MULKIYA' && matchedBike) {
+        var nextExpiry = expiryDate || String(matchedBike.MulkiyaExpiry || '');
+        var mInfo = computeMulkiyaInfo_(nextExpiry, uploaded.fileId);
+        updateRowObj_(FLEDX_SHEETS.BIKES, matchedBike._rowIndex, {
+          MulkiyaFileID: uploaded.fileId,
+          MulkiyaExpiry: nextExpiry,
+          Mulkiya_Expiry_Date: mInfo.Mulkiya_Expiry_Date,
+          Mulkiya_Status: mInfo.Mulkiya_Status,
+          Days_To_Expiry: mInfo.Days_To_Expiry === null ? '' : mInfo.Days_To_Expiry,
+          Mulkiya_Drive_File_ID: uploaded.fileId,
+          Mulkiya_View_Link: uploaded.driveViewLink,
+          UpdatedAt: now,
+          Last_Updated_At: now
+        });
+      }
+      if (matchedRiderId) {
+        createNotification_(matchedRiderId, 'New Document Uploaded', 'Admin uploaded ' + docType + ' (' + fileName + ') to your profile.', 'DOCUMENT_APPROVED');
+      }
+
       uploadedCount++;
-      results.push({ FileName: fileName, matchedTo: ownerId, status: 'UPLOADED' });
+      results.push({ FileName: fileName, DocumentID: newDocId, DriveFileID: uploaded.fileId, matchedTo: ownerId, status: 'UPLOADED' });
     }
 
     logActivity_('ADMIN', ctx.admin.AdminEmail, 'BULK_UPLOAD_DOCS', 'Uploaded ' + uploadedCount + ' document(s) to private Google Drive.');
-    bumpSyncVersionSafe_('documents', 'bulkUploadDocuments');
+    bumpSyncVersionSafe_('Documents', 'bulkUploadDocuments');
     return jsonOk_('Uploaded ' + uploadedCount + ' document(s) to private Google Drive.', {
       uploadedCount: uploadedCount,
       results: results

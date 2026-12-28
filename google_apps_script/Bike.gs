@@ -18,7 +18,8 @@ function getActiveBikeForRider_(riderId) {
   if (!active) return null;
   var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', active.BikeID);
   if (!bike) return null;
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
+  var mulkiyaFileId = String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim();
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
   return {
     AssignmentID: active.AssignmentID,
     AssignedDate: active.AssignedDate,
@@ -31,7 +32,9 @@ function getActiveBikeForRider_(riderId) {
     WorkLocation: bike.WorkLocation,
     CurrentKM: Number(bike.CurrentKM || 0),
     BikeStatus: bike.BikeStatus,
-    HasMulkiya: Boolean(bike.MulkiyaFileID),
+    HasMulkiya: Boolean(mulkiyaFileId),
+    MulkiyaFileID: mulkiyaFileId,
+    Mulkiya_Drive_File_ID: mulkiyaFileId,
     MulkiyaExpiry: bike.MulkiyaExpiry || '',
     Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
     Mulkiya_Status: info.Mulkiya_Status,
@@ -53,24 +56,36 @@ function handleGetBikeMulkiya_(payload) {
     return jsonErr_('No active bike assigned. Mulkiya access is restricted.');
   }
   var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
-  if (!bike || !bike.MulkiyaFileID) {
+  var mulkiyaFileId = bike ? String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim() : '';
+  if (!bike || !mulkiyaFileId) {
     return jsonErr_('Mulkiya has not been uploaded for this bike yet.');
   }
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, bike.MulkiyaFileID);
-  var file = DriveApp.getFileById(bike.MulkiyaFileID);
-  var blob = file.getBlob();
-  return jsonOk_('Mulkiya loaded securely.', {
-    BikeID: bike.BikeID,
-    RegistrationNumber: bike.RegistrationNumber,
-    MulkiyaExpiry: bike.MulkiyaExpiry,
-    Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
-    Mulkiya_Status: info.Mulkiya_Status,
-    Days_To_Expiry: info.Days_To_Expiry,
-    Indicator_Color: info.Indicator_Color,
-    FileName: file.getName(),
-    MimeType: blob.getContentType(),
-    Base64Data: Utilities.base64Encode(blob.getBytes())
-  });
+  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
+  try {
+    var file = DriveApp.getFileById(mulkiyaFileId);
+    if (!file || file.isTrashed()) {
+      return jsonErr_('Mulkiya file is missing or deleted in Google Drive.');
+    }
+    var blob = file.getBlob();
+    var fileName = file.getName();
+    return jsonOk_('Mulkiya loaded securely.', {
+      BikeID: bike.BikeID,
+      RegistrationNumber: bike.RegistrationNumber,
+      HasMulkiya: true,
+      MulkiyaFileID: mulkiyaFileId,
+      Mulkiya_Drive_File_ID: mulkiyaFileId,
+      MulkiyaExpiry: bike.MulkiyaExpiry || '',
+      Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
+      Mulkiya_Status: info.Mulkiya_Status,
+      Days_To_Expiry: info.Days_To_Expiry,
+      Indicator_Color: info.Indicator_Color,
+      FileName: fileName,
+      MimeType: inferMimeType_(blob.getContentType() || file.getMimeType(), fileName),
+      Base64Data: Utilities.base64Encode(blob.getBytes())
+    });
+  } catch (err) {
+    return jsonErr_('Unable to read Mulkiya file from Google Drive: ' + (err && err.message ? err.message : 'File not found or access denied.'));
+  }
 }
 
 function handleGetBikeHistory_(payload) {

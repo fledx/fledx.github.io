@@ -152,9 +152,10 @@ function handleRegisterRider_(payload) {
       return jsonErr_('Rider ID "' + riderId + '" is already registered.');
     }
 
+    var bikeNumber = String(payload.BikeNumber || '').trim().toUpperCase();
     var profilePhotoFileId = '';
-    if (payload.PhotoBase64 && payload.PhotoMimeType) {
-      var mime = String(payload.PhotoMimeType);
+    if (payload.PhotoBase64) {
+      var mime = inferMimeType_(payload.PhotoMimeType, payload.PhotoFileName || 'photo.jpg');
       if (mime.indexOf('image/') !== 0) {
         return jsonErr_('Profile photo must be an image file.');
       }
@@ -184,6 +185,7 @@ function handleRegisterRider_(payload) {
       BikeBrand: bikeBrand,
       BikeOwner: bikeOwner,
       WorkLocation: workLocation,
+      BikeNumber: bikeNumber,
       SIM_Type: equip.fields.SIM_Type,
       SIM_Type_Other: equip.fields.SIM_Type_Other,
       Company_Number: equip.fields.Company_Number,
@@ -201,6 +203,8 @@ function handleRegisterRider_(payload) {
       ProfilePhotoFileID: profilePhotoFileId,
       PINHash: hashSecret_(pin),
       Status: 'PENDING',
+      Account_Status: 'Pending',
+      Account_Status_Reason: '',
       RegistrationDate: now,
       ApprovedBy: '',
       ApprovalDate: '',
@@ -208,16 +212,19 @@ function handleRegisterRider_(payload) {
       LastLogin: '',
       CreatedAt: now,
       UpdatedAt: now,
+      Is_Deleted: 'FALSE',
       ProfileLocked: 'FALSE',
       ProfileUpdatedOnceAt: ''
     });
-    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval).');
+    logActivity_('RIDER', riderId, 'REGISTER', 'New rider registered (pending Admin approval): ' + fullName + (bikeNumber ? ' · Bike: ' + bikeNumber : ''));
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('riders', 'REGISTER_RIDER', riderId, riderId);
+      getOrBumpSyncVersion_('Riders', 'registerRider', riderId, riderId);
     }
     return jsonOk_('Registration submitted! Please wait for Admin approval before logging in.', {
       RiderID: riderId,
       Status: 'PENDING',
+      BikeNumber: bikeNumber,
+      RegistrationDate: now,
       ProfilePhotoFileID: profilePhotoFileId
     });
   });

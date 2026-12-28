@@ -42,7 +42,8 @@ import { MONTH_NAMES } from '../utils/fineImportParser.ts';
 import { downloadCsvRows } from '../utils/excelExport.ts';
 import { FineInvoiceModal } from './FineInvoiceModal.tsx';
 import { AdminFineDisputesTab } from './AdminFineDisputesTab.tsx';
-import { callFledxApi, getSecureFileUrl, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
+import MulkiyaDocumentViewer from './MulkiyaDocumentViewer.tsx';
+import { callFledxApi, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
 import {
   base64ToUint8Array,
   buildClientFineImportPreview,
@@ -188,6 +189,7 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
   // Payment Verification Modal / Action State
   const [verifyingPayment, setVerifyingPayment] = useState<any>(null);
   const [paymentDecisionReason, setPaymentDecisionReason] = useState('');
+  const [viewerDoc, setViewerDoc] = useState<{ fileId: string; title: string; subtitle?: string } | null>(null);
 
   // Unmatched Resolver State
   const [resolvingUnmatched, setResolvingUnmatched] = useState<any>(null);
@@ -1694,20 +1696,41 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
                   </div>
 
                   <div className="flex items-center gap-2 w-full md:w-auto justify-end">
-                    <a
-                      href={
-                        /^https?:\/\//i.test(String(p.Receipt_URL || ''))
-                          ? p.Receipt_URL
-                          : isUsingAppsScriptBackend() && (p.Receipt_Drive_File_ID || p.Receipt_File_ID)
-                          ? `https://drive.google.com/file/d/${encodeURIComponent(String(p.Receipt_Drive_File_ID || p.Receipt_File_ID))}/view`
-                          : getSecureFileUrl(String(p.Receipt_File_ID || p.Receipt_Drive_File_ID || ''), 'admin')
+                    {(() => {
+                      const rawFid = String(p.Receipt_Drive_File_ID || p.Receipt_File_ID || '').trim();
+                      const urlMatch = String(p.Receipt_URL || '').match(/\/api\/files\/([^/?#]+)/i);
+                      const resolvedFileId = rawFid || (urlMatch ? decodeURIComponent(urlMatch[1]) : '');
+                      if (resolvedFileId) {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setViewerDoc({
+                                fileId: resolvedFileId,
+                                title: `Payment Receipt · Fine ${p.Fine_Number}`,
+                                subtitle: `${p.Rider_Name} (${p.Rider_ID}) · ${Number(p.Paid_Amount || 0).toFixed(2)} AED`,
+                              })
+                            }
+                            className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-bold transition flex items-center gap-1.5"
+                          >
+                            <Eye className="w-4 h-4" /> View Receipt Photo
+                          </button>
+                        );
                       }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-bold transition flex items-center gap-1.5"
-                    >
-                      <Eye className="w-4 h-4" /> View Receipt Photo
-                    </a>
+                      if (/^https?:\/\//i.test(String(p.Receipt_URL || ''))) {
+                        return (
+                          <a
+                            href={String(p.Receipt_URL)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 text-xs font-bold transition flex items-center gap-1.5"
+                          >
+                            <Eye className="w-4 h-4" /> View Receipt Photo
+                          </a>
+                        );
+                      }
+                      return null;
+                    })()}
                     {isPending && (
                       <>
                         <button
@@ -2370,6 +2393,15 @@ export const FineManagementSection: React.FC<FineManagementSectionProps> = ({ to
             </div>
           </div>
         </div>
+      )}
+      {viewerDoc && (
+        <MulkiyaDocumentViewer
+          fileId={viewerDoc.fileId}
+          scope="admin"
+          title={viewerDoc.title}
+          subtitle={viewerDoc.subtitle}
+          onClose={() => setViewerDoc(null)}
+        />
       )}
     </div>
   );

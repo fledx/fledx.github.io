@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sortChatMessages } from '../utils/chatFormat.ts';
 import {
   buildAdminFileUrl,
+  downloadGoogleDriveFile,
   fetchRawSheetSnapshotForReconciliation,
   getGoogleRuntimeStatus,
   getLastSyncedSheetStatus,
@@ -3210,6 +3212,15 @@ function normalizePlate(val: unknown): string {
   return String(val || '').replace(/\s+/g, '').toUpperCase();
 }
 
+function normalizeDocType(raw: unknown): string {
+  const t = String(raw || '').trim().toUpperCase().replace(/\s+/g, '_');
+  if (t === 'DRIVING_LICENSE' || t === 'DRIVING_LICENCE' || t === 'LICENSE' || t === 'LICENCE') {
+    return 'DRIVING_LICENCE';
+  }
+  if (t === 'EMIRATESID') return 'EMIRATES_ID';
+  return t || 'OTHER';
+}
+
 const ACTIVE_OIL_STATUSES = new Set([
   'PENDING_ADMIN_APPROVAL',
   'APPROVED_WAITING_MECHANIC',
@@ -4176,41 +4187,57 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
   const lookupId = String(rawFileId || '').trim();
   if (!lookupId) return null;
 
-  // Match by File_ID OR real Google DRIVE_FILE_ID from Sheet links (?openFile=<DriveFileID>)
+  // Match by File_ID, real Google DRIVE_FILE_ID, or DocumentID
   let resolvedFileId = lookupId;
-  let reg = (db.File_Registry || []).find(
-    (f) => String(f.File_ID || '') === lookupId || String(f.DRIVE_FILE_ID || '') === lookupId
+  const docRec = (db.Documents || []).find(
+    (d) =>
+      isNotDeleted(d) &&
+      (String(d.DocumentID || '').trim() === lookupId ||
+        String(d.DriveFileID || '').trim() === lookupId ||
+        String(d.File_ID || '').trim() === lookupId ||
+        String(d.DRIVE_FILE_ID || '').trim() === lookupId)
+  );
+  if (docRec && String(docRec.DriveFileID || docRec.File_ID || '').trim()) {
+    resolvedFileId = String(docRec.DriveFileID || docRec.File_ID).trim();
+  }
+  const reg = (db.File_Registry || []).find(
+    (f) =>
+      String(f.File_ID || '') === lookupId ||
+      String(f.DRIVE_FILE_ID || '') === lookupId ||
+      String(f.File_ID || '') === resolvedFileId ||
+      String(f.DRIVE_FILE_ID || '') === resolvedFileId
   );
   if (reg && String(reg.File_ID || '')) {
     resolvedFileId = String(reg.File_ID);
   }
-  const meta = db.Files[resolvedFileId];
-  if (!meta && (!reg || !reg.DRIVE_FILE_ID)) return null;
+  const meta = db.Files[resolvedFileId] || db.Files[lookupId];
+  const driveIdFromAny = String(meta?.driveFileId || reg?.DRIVE_FILE_ID || docRec?.DRIVE_FILE_ID || '').trim();
+  if (!meta && (!reg || !driveIdFromAny) && !docRec) return null;
 
   const resolvedDiskPath = meta?.filePath ? path.resolve(meta.filePath) : '';
   const hasLocalDiskFile = Boolean(
     resolvedDiskPath && resolvedDiskPath.startsWith(STORAGE_ROOT + path.sep) && fs.existsSync(resolvedDiskPath)
   );
-  if (!hasLocalDiskFile && !String(meta?.driveFileId || reg?.DRIVE_FILE_ID || '').trim()) {
+  if (!hasLocalDiskFile && !driveIdFromAny) {
     return null;
   }
 
-  const ownerType = String(meta?.ownerType || reg?.File_Type || 'OTHER_DOCUMENT');
-  const ownerId = String(meta?.ownerId || reg?.Related_Record_ID || '');
+  const ownerType = normalizeDocType(meta?.ownerType || reg?.File_Type || docRec?.DocumentType || 'OTHER_DOCUMENT');
+  const ownerId = String(meta?.ownerId || reg?.Related_Record_ID || docRec?.RiderID || docRec?.BikeID || '');
   const oilRecordId = String(reg?.OIL_CHANGE_RECORD_ID || (ownerType === 'OIL_INVOICE' ? ownerId : '') || '');
-  const regRiderId = String(reg?.RIDER_ID || reg?.Related_Rider_ID || '');
+  const regRiderId = String(reg?.RIDER_ID || reg?.Related_Rider_ID || docRec?.RiderID || '');
   const regUploadedBy = String(reg?.Uploaded_By || '');
 
   const buildResult = (): AuthorizedFileRecord => ({
     fileId: resolvedFileId,
     filePath: hasLocalDiskFile ? resolvedDiskPath : '',
-    fileName: String(meta?.fileName || reg?.FILE_NAME || reg?.File_Name || resolvedFileId),
+    fileName: String(meta?.fileName || reg?.FILE_NAME || reg?.File_Name || docRec?.FileName || resolvedFileId),
     mimeType: String(meta?.mimeType || reg?.Mime_Type || 'application/octet-stream'),
-    driveFileId: String(meta?.driveFileId || reg?.DRIVE_FILE_ID || '').trim(),
+    driveFileId: driveIdFromAny,
     driveSyncStatus: String(reg?.Upload_Status || meta?.driveSyncStatus || 'PENDING_DRIVE_UPLOAD'),
     uploadError: String(reg?.Upload_Error || meta?.driveUploadError || ''),
     fileUrl: String(reg?.FILE_URL || buildAdminFileUrl(resolvedFileId)),
-    uploadDate: String(reg?.UPLOAD_DATE || reg?.Uploaded_At || meta?.uploadedAt || ''),
+    uploadDate: String(reg?.UPLOAD_DATE || reg?.Uploaded_At || meta?.uploadedAt || docRec?.UploadDate || ''),
     bikeNumber: String(reg?.BIKE_NUMBER || ''),
     riderId: regRiderId,
     oilChangeRecordId: oilRecordId,
@@ -4225,9 +4252,16 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
 
   if (sess.type === 'RIDER') {
     const riderIdUpper = String(sess.subjectId).toUpperCase();
-    if (ownerType === 'BIKE') {
+    if (docRec && String(docRec.RiderID || '').trim().toUpperCase() === riderIdUpper && normalizeDocType(docRec.DocumentType) !== 'MULKIYA') {
+      return buildResult();
+    }
+    if (regRiderId.toUpperCase() === riderIdUpper && ownerType !== 'MULKIYA') {
+      return buildResult();
+    }
+    if (ownerType === 'BIKE' || ownerType === 'MULKIYA') {
       const active = getActiveBikeForRider(db, sess.subjectId);
-      if (active && active.BikeID === ownerId) return buildResult();
+      const docBikeId = String(docRec?.BikeID || reg?.Related_Bike_ID || ownerId).trim().toUpperCase();
+      if (active && String(active.BikeID).trim().toUpperCase() === docBikeId) return buildResult();
       return null;
     }
     if (ownerType === 'FINE_PAYMENT_PROOF') {
@@ -4241,11 +4275,17 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
       return null;
     }
     if (
-      (ownerType === 'RIDER' || ownerType === 'PARTS_REQUEST_PHOTO' || ownerType === 'REPAIR_REQUEST_PHOTO') &&
-      String(ownerId).toUpperCase() === riderIdUpper
+      (ownerType === 'RIDER' || ownerType === 'PARTS_REQUEST_PHOTO' || ownerType === 'REPAIR_REQUEST_PHOTO' || ownerType === 'CHAT_ATTACHMENT') &&
+      (String(ownerId).toUpperCase() === riderIdUpper || regRiderId.toUpperCase() === riderIdUpper)
     ) {
       return buildResult();
     }
+    const hasChatAttachment = (db.Chat_Messages || []).some(
+      (m) =>
+        String(m.RiderID || '').trim().toUpperCase() === riderIdUpper &&
+        (String(m.AttachmentFileID || '').trim() === resolvedFileId || String(m.AttachmentFileID || '').trim() === lookupId)
+    );
+    if (hasChatAttachment) return buildResult();
     if (ownerType === 'OIL_INVOICE' || ownerType === 'OIL_CHANGE_ATTACHMENT' || oilRecordId) {
       const targetOilId = oilRecordId || ownerId;
       const matchesRiderOil = (db.Oil_Change || []).some((o) => {
@@ -4446,6 +4486,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             BikeBrand: bikeBrand,
             BikeOwner: bikeOwner,
             WorkLocation: workLocation,
+            BikeNumber: bikeNumber,
             SIM_Type: equip.fields.SIM_Type,
             SIM_Type_Other: equip.fields.SIM_Type_Other,
             Company_Number: equip.fields.Company_Number,
@@ -4463,6 +4504,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             ProfilePhotoFileID: profilePhotoFileId,
             PINHash: hashSecret(pin),
             Status: 'PENDING',
+            Account_Status: 'Pending',
+            Account_Status_Reason: '',
             RegistrationDate: ts,
             ApprovedBy: '',
             ApprovalDate: '',
@@ -4470,6 +4513,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             LastLogin: '',
             CreatedAt: ts,
             UpdatedAt: ts,
+            Is_Deleted: 'FALSE',
             ProfileLocked: 'FALSE',
             ProfileUpdatedOnceAt: '',
           });
@@ -4478,6 +4522,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           return ok('Registration submitted! Please wait for Admin approval before logging in.', {
             RiderID: riderId,
             Status: 'PENDING',
+            BikeNumber: bikeNumber,
+            RegistrationDate: ts,
             ProfilePhotoFileID: profilePhotoFileId,
           });
         });
@@ -4920,7 +4966,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
       case 'uploadDocument': {
         const db = loadDb();
         const { rider } = requireRider(db, payload.token);
-        const docType = String(payload.DocumentType || '').trim().toUpperCase();
+        const docType = normalizeDocType(payload.DocumentType);
         if (!['EMIRATES_ID', 'DRIVING_LICENCE'].includes(docType)) {
           return err('Riders can only upload EMIRATES_ID or DRIVING_LICENCE.');
         }
@@ -4994,15 +5040,59 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
       case 'getMyDocuments': {
         const db = loadDb();
         const { rider } = requireRider(db, payload.token);
+        const rid = String(rider.RiderID || '').trim().toUpperCase();
         const docs = db.Documents.filter(
           (d) =>
-            d.RiderID === rider.RiderID &&
-            d.DocumentType !== 'MULKIYA' &&
-            String(d.IsReplaced || '').toUpperCase() !== 'TRUE'
+            String(d.RiderID || '').trim().toUpperCase() === rid &&
+            normalizeDocType(d.DocumentType) !== 'MULKIYA' &&
+            String(d.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+            String(d.IsReplaced || '').trim().toUpperCase() !== 'TRUE'
         )
-          .map((d) => enrichDocumentRecord(db, d))
+          .map((d) => ({
+            ...enrichDocumentRecord(db, d),
+            DocumentType: normalizeDocType(d.DocumentType),
+          }))
           .reverse();
         return ok('Documents loaded.', docs);
+      }
+
+      case 'getDocumentSecurely': {
+        const lookupId = String(
+          payload.DocumentID || payload.FileID || payload.fileId || payload.DriveFileID || ''
+        ).trim();
+        const token = String(payload.token || '').trim();
+        if (!token) return err('UNAUTHORIZED: Please sign in again to view this document.');
+        if (!lookupId) return err('Document ID or File ID is required.');
+        const rec = getAuthorizedFileRecord(lookupId, token);
+        if (!rec) return err('FORBIDDEN: You do not have permission to view this document or it could not be found.');
+        if (rec.hasLocalDiskFile && rec.filePath) {
+          const buf = fs.readFileSync(rec.filePath);
+          return ok('Document retrieved securely.', {
+            DocumentID: lookupId,
+            FileID: rec.fileId,
+            DriveFileID: rec.driveFileId || rec.fileId,
+            FileName: rec.fileName,
+            MimeType: rec.mimeType,
+            UploadDate: rec.uploadDate,
+            Base64Data: buf.toString('base64'),
+          });
+        }
+        if (rec.driveFileId) {
+          const driveRes = await downloadGoogleDriveFile(rec.driveFileId);
+          if (driveRes.ok && driveRes.buffer) {
+            return ok('Document retrieved securely.', {
+              DocumentID: lookupId,
+              FileID: rec.fileId,
+              DriveFileID: rec.driveFileId,
+              FileName: driveRes.fileName || rec.fileName,
+              MimeType: driveRes.mimeType || rec.mimeType,
+              UploadDate: rec.uploadDate,
+              Base64Data: driveRes.buffer.toString('base64'),
+            });
+          }
+          return err(driveRes.error || 'Unable to download protected file from Google Drive.');
+        }
+        return err('Document file contents are unavailable.');
       }
 
       case 'getOilChangeStatus': {
@@ -5233,8 +5323,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const db = loadDb();
         const { rider } = requireRider(db, payload.token);
         const riderIdUpper = normalizeRiderId(rider.RiderID);
-        const msgs = db.Chat_Messages.filter((m) => normalizeRiderId(m.RiderID) === riderIdUpper).sort((a, b) =>
-          String(a.SentAt || '').localeCompare(String(b.SentAt || ''))
+        const msgs = sortChatMessages(
+          db.Chat_Messages.filter((m) => normalizeRiderId(m.RiderID) === riderIdUpper)
         );
         let changed = false;
         for (const m of msgs) {
@@ -5423,10 +5513,10 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         return ok('Admin dashboard loaded.', {
           riderStats: {
             total: activeRiders.length,
-            approved: activeRiders.filter((r) => r.Status === 'APPROVED').length,
-            pending: activeRiders.filter((r) => r.Status === 'PENDING').length,
-            rejected: activeRiders.filter((r) => r.Status === 'REJECTED').length,
-            suspended: activeRiders.filter((r) => r.Status === 'SUSPENDED').length,
+            approved: activeRiders.filter((r) => String(r.Status || '').trim().toUpperCase() === 'APPROVED').length,
+            pending: activeRiders.filter((r) => String(r.Status || '').trim().toUpperCase() === 'PENDING').length,
+            rejected: activeRiders.filter((r) => String(r.Status || '').trim().toUpperCase() === 'REJECTED').length,
+            suspended: activeRiders.filter((r) => String(r.Status || '').trim().toUpperCase() === 'SUSPENDED').length,
             active: activeRiderIds.size,
           },
           bikeStats: {
@@ -5564,6 +5654,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (!rider) return err('Rider not found.');
         const ts = nowDubai();
         rider.Status = 'APPROVED';
+        rider.Account_Status = 'Active';
+        rider.Account_Status_Reason = '';
         rider.ApprovedBy = admin.AdminEmail;
         rider.ApprovalDate = ts;
         rider.RejectionReason = '';
@@ -5580,9 +5672,15 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const targetId = String(payload.RiderID || '').trim().toUpperCase();
         const rider = db.Riders.find((r) => String(r.RiderID).trim().toUpperCase() === targetId);
         if (!rider) return err('Rider not found.');
+        const ts = nowDubai();
+        const reason = String(payload.RejectionReason || 'Rejected by Admin');
         rider.Status = 'REJECTED';
-        rider.RejectionReason = String(payload.RejectionReason || 'Rejected by Admin');
-        rider.UpdatedAt = nowDubai();
+        rider.Account_Status = 'Inactive';
+        rider.Account_Status_Reason = reason;
+        rider.ApprovedBy = admin.AdminEmail;
+        rider.ApprovalDate = ts;
+        rider.RejectionReason = reason;
+        rider.UpdatedAt = ts;
         addNotification(db, String(rider.RiderID), 'Registration Rejected', `Reason: ${rider.RejectionReason}`, 'REGISTRATION_REJECTED');
         logActivity(db, 'ADMIN', String(admin.AdminID), 'REJECT_RIDER', `Rejected rider ${rider.RiderID}`);
         saveDb(db);
@@ -5597,13 +5695,16 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (!rider) return err('Rider not found.');
         const nextStatus = String(payload.Status || 'SUSPENDED').trim().toUpperCase();
         if (!['SUSPENDED', 'APPROVED'].includes(nextStatus)) return err('Invalid status.');
+        const ts = nowDubai();
         rider.Status = nextStatus;
+        rider.Account_Status = nextStatus === 'SUSPENDED' ? 'Suspended' : 'Active';
         if (nextStatus === 'APPROVED') {
           rider.ApprovedBy = admin.AdminEmail;
-          rider.ApprovalDate = nowDubai();
+          rider.ApprovalDate = ts;
           rider.RejectionReason = '';
+          rider.Account_Status_Reason = '';
         }
-        rider.UpdatedAt = nowDubai();
+        rider.UpdatedAt = ts;
         logActivity(db, 'ADMIN', String(admin.AdminID), nextStatus === 'SUSPENDED' ? 'SUSPEND_RIDER' : 'REACTIVATE_RIDER', `${rider.RiderID} -> ${nextStatus}`);
         saveDb(db);
         return ok(`Rider status updated to ${nextStatus}.`, sanitizeRider(rider));
@@ -5646,6 +5747,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             BikeBrand: bikeBrand,
             BikeOwner: bikeOwner,
             WorkLocation: workLocation,
+            BikeNumber: String(payload.BikeNumber || '').trim().toUpperCase(),
             SIM_Type: equip.fields.SIM_Type,
             SIM_Type_Other: equip.fields.SIM_Type_Other,
             Company_Number: equip.fields.Company_Number,
@@ -5663,6 +5765,8 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             ProfilePhotoFileID: '',
             PINHash: hashSecret(pin),
             Status: status,
+            Account_Status: status === 'APPROVED' ? 'Active' : 'Pending',
+            Account_Status_Reason: '',
             RegistrationDate: ts,
             ApprovedBy: status === 'APPROVED' ? String(admin.AdminEmail || admin.AdminID) : '',
             ApprovalDate: status === 'APPROVED' ? ts : '',
@@ -5670,6 +5774,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             LastLogin: '',
             CreatedAt: ts,
             UpdatedAt: ts,
+            Is_Deleted: 'FALSE',
             ProfileLocked: 'FALSE',
             ProfileUpdatedOnceAt: '',
           };
@@ -5689,8 +5794,10 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         if (!rider) return err(`Rider "${targetRiderId}" not found.`);
         const equip = normalizeAndValidateRiderEquipment(payload, rider);
         if (!equip.ok) return err(equip.error || 'Invalid equipment or SIM selection.');
-        for (const k of ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation']) {
-          if (payload[k] !== undefined) rider[k] = String(payload[k]).trim();
+        for (const k of ['FullName', 'Mobile', 'Email', 'Project', 'BikeBrand', 'BikeOwner', 'WorkLocation', 'BikeNumber']) {
+          if (payload[k] !== undefined) {
+            rider[k] = k === 'BikeNumber' ? String(payload[k]).trim().toUpperCase() : String(payload[k]).trim();
+          }
         }
         rider.SIM_Type = equip.fields.SIM_Type;
         rider.SIM_Type_Other = equip.fields.SIM_Type_Other;
@@ -6740,7 +6847,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
       }
 
       case 'replaceDocument': {
-        return await withLock(() => {
+        return await withLock(async () => {
           const db = loadDb();
           const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
           const targetDocId = String(payload.DocumentID || '').trim();
@@ -6757,7 +6864,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           const oldDoc = targetDocId
             ? db.Documents.find((d) => String(d.DocumentID).trim() === targetDocId)
             : null;
-          const docType = String(oldDoc?.DocumentType || payload.DocumentType || 'MULKIYA').trim().toUpperCase();
+          const docType = normalizeDocType(oldDoc?.DocumentType || payload.DocumentType || 'MULKIYA');
           const bikeId = String(oldDoc?.BikeID || payload.BikeID || '').trim().toUpperCase();
           const riderId = String(oldDoc?.RiderID || payload.RiderID || '').trim().toUpperCase();
 
@@ -6769,10 +6876,10 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           const newDocId = generateId('DOC');
           const folder = docType === 'MULKIYA' ? FOLDERS.MULKIYA_DOCUMENTS : FOLDERS.RIDER_DOCS;
           const subFolder = bikeId || riderId || 'GENERAL';
-          const ownerType = docType === 'MULKIYA' || bikeId ? 'BIKE' : 'RIDER';
-          const ownerId = bikeId || riderId;
+          const ownerType = docType === 'MULKIYA' || (bikeId && !riderId) ? 'BIKE' : 'RIDER';
+          const ownerId = riderId || bikeId;
 
-          const newFileId = savePrivateFile(
+          const uploaded = await savePrivateFileWithDriveSync(
             db,
             folder,
             subFolder,
@@ -6790,6 +6897,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
               documentStatus: 'ACTIVE',
             }
           );
+          const newFileId = uploaded.fileId;
 
           // Preserve all previous active document(s) for audit history without deleting
           const replacedIds: string[] = [];
@@ -7476,7 +7584,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           }
         }
         for (const conv of Object.values(convMap)) {
-          conv.messages.sort((a, b) => String(a.SentAt || '').localeCompare(String(b.SentAt || '')));
+          conv.messages = sortChatMessages(conv.messages);
           const preview = getConversationLastMessagePreview(conv.messages);
           conv.lastMessageText = preview.lastMessageText;
           conv.lastSentAt = preview.lastSentAt;
@@ -9122,7 +9230,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const mechName = String(mechanic.FullName || payload.MechanicName || 'Mechanic').trim();
         if (!Array.isArray(db.Mechanic_Attendance)) db.Mechanic_Attendance = [];
         const today = todayDubai();
-        const existing = db.Mechanic_Attendance.find((a) => String(a.MechanicID).toUpperCase() === mechId && a.Date === today);
+        const existing = [...db.Mechanic_Attendance]
+          .reverse()
+          .find(
+            (a) =>
+              String(a.MechanicID).toUpperCase() === mechId &&
+              String(a.Date || '').slice(0, 10) === today &&
+              !String(a.CheckOutTime || '').trim()
+          );
         if (existing) {
           return ok('Already checked in for today.', existing);
         }
@@ -11484,7 +11599,7 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
       }
 
       case 'bulkUploadDocuments': {
-        return await withLock(() => {
+        return await withLock(async () => {
           const db = loadDb();
           const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
           const files = Array.isArray(payload.files) ? payload.files : [];
@@ -11496,11 +11611,11 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
 
           for (const f of files) {
             const fileObj = f as Record<string, unknown>;
-            const fileName = String(fileObj.FileName || 'document').trim();
-            const mimeType = String(fileObj.MimeType || '').trim();
-            const base64Data = String(fileObj.Base64Data || '').trim();
-            const docType = String(fileObj.DocumentType || 'OTHER').trim().toUpperCase();
-            const expiryDate = String(fileObj.ExpiryDate || '').trim();
+            const fileName = String(fileObj.FileName || fileObj.fileName || 'document').trim();
+            const mimeType = String(fileObj.MimeType || fileObj.mimeType || '').trim();
+            const base64Data = String(fileObj.Base64Data || fileObj.base64 || '').trim();
+            const docType = normalizeDocType(fileObj.DocumentType || 'OTHER');
+            const expiryDate = String(fileObj.ExpiryDate || fileObj.expiryDate || '').trim();
             let targetRiderId = String(fileObj.RiderID || '').trim().toUpperCase();
             let targetBikeId = String(fileObj.BikeID || '').trim().toUpperCase();
 
@@ -11518,40 +11633,76 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
               });
               if (matchedRider) targetRiderId = String(matchedRider.RiderID).toUpperCase();
 
-              const matchedBike = db.Bikes.find((b) => {
-                const bid = String(b.BikeID || '').toUpperCase();
-                const plate = normalizePlate(b.RegistrationNumber);
-                return (bid && upperBase.includes(bid)) || (plate && upperBase.replace(/\s+/g, '').includes(plate));
-              });
-              if (matchedBike) targetBikeId = String(matchedBike.BikeID).toUpperCase();
+              if (!targetRiderId) {
+                const matchedBike = db.Bikes.find((b) => {
+                  const bid = String(b.BikeID || '').toUpperCase();
+                  const plate = normalizePlate(b.RegistrationNumber);
+                  return (bid && upperBase.includes(bid)) || (plate && upperBase.replace(/\s+/g, '').includes(plate));
+                });
+                if (matchedBike) targetBikeId = String(matchedBike.BikeID).toUpperCase();
+              }
             }
 
             const docId = generateId('DOC');
-            const isMulkiya = docType === 'MULKIYA' || (targetBikeId && !targetRiderId);
+            const isMulkiya = docType === 'MULKIYA' || (Boolean(targetBikeId) && !targetRiderId);
+            const resolvedDocType = isMulkiya ? 'MULKIYA' : docType;
             const ownerType = isMulkiya ? 'BIKE' : 'RIDER';
             const ownerId = isMulkiya ? targetBikeId || 'FLEET' : targetRiderId || 'GENERAL';
-            const folder = isMulkiya ? FOLDERS.MULKIYA_DOCUMENTS : FOLDERS.OTHER_DOCUMENTS;
+            const folder = isMulkiya ? FOLDERS.MULKIYA_DOCUMENTS : FOLDERS.RIDER_DOCS;
 
-            const fileId = savePrivateFile(db, folder, ownerId, fileName, mimeType, base64Data, ownerType, ownerId, {
-              fileType: isMulkiya ? 'MULKIYA' : docType,
-              relatedRecordId: docId,
-              relatedRiderId: targetRiderId,
-              relatedBikeId: targetBikeId,
-              uploadedBy: String(admin.AdminEmail),
-              documentStatus: 'APPROVED',
-            });
+            const uploaded = await savePrivateFileWithDriveSync(
+              db,
+              folder,
+              ownerId,
+              fileName,
+              mimeType,
+              base64Data,
+              ownerType,
+              ownerId,
+              {
+                fileType: resolvedDocType,
+                relatedRecordId: docId,
+                relatedRiderId: targetRiderId,
+                relatedBikeId: targetBikeId,
+                uploadedBy: String(admin.AdminEmail),
+                documentStatus: 'ACTIVE',
+              }
+            );
+            const fileId = uploaded.fileId;
+
+            if (isMulkiya && targetBikeId) {
+              for (const existingDoc of db.Documents) {
+                if (
+                  String(existingDoc.BikeID || '').trim().toUpperCase() === targetBikeId &&
+                  normalizeDocType(existingDoc.DocumentType) === 'MULKIYA' &&
+                  String(existingDoc.IsReplaced || '').trim().toUpperCase() !== 'TRUE'
+                ) {
+                  existingDoc.IsReplaced = 'TRUE';
+                  existingDoc.Document_Status = 'REPLACED';
+                  existingDoc.ReplacedAt = ts;
+                  existingDoc.ReplacedBy = admin.AdminEmail;
+                  existingDoc.ReplacedByDocID = docId;
+                }
+              }
+            }
 
             const docRec = {
               DocumentID: docId,
               RiderID: targetRiderId,
               BikeID: targetBikeId,
-              DocumentType: isMulkiya ? 'MULKIYA' : docType,
+              DocumentType: resolvedDocType,
               DriveFileID: fileId,
+              File_ID: fileId,
+              DRIVE_FILE_ID: uploaded.driveFileId,
+              Drive_View_Link: uploaded.fileUrl,
+              Drive_Download_Link: `/api/files/${fileId}?download=1`,
               FileName: fileName,
               UploadDate: ts,
               ExpiryDate: expiryDate,
               ReviewStatus: 'APPROVED',
-              AdminRemarks: 'Bulk Uploaded by Admin',
+              Document_Status: 'ACTIVE',
+              IsReplaced: 'FALSE',
+              AdminRemarks: String(fileObj.AdminRemarks || 'Uploaded by Admin'),
               ReviewedBy: admin.AdminEmail,
               ReviewedAt: ts,
               Is_Deleted: 'FALSE',
@@ -11565,6 +11716,14 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
                 if (expiryDate) bike.MulkiyaExpiry = expiryDate;
                 bike.UpdatedAt = ts;
               }
+            } else if (targetRiderId) {
+              addNotification(
+                db,
+                targetRiderId,
+                'New Document Uploaded',
+                `Admin uploaded ${resolvedDocType} (${fileName}) to your profile.`,
+                'DOCUMENT_APPROVED'
+              );
             }
 
             uploadedCount++;

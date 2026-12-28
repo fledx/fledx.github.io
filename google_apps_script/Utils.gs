@@ -16,6 +16,81 @@ function generateId_(prefix) {
   return prefix + '-' + stamp + '-' + rand;
 }
 
+function normalizePlate_(val) {
+  return String(val || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+}
+
+function getSpreadsheetTzCached_() {
+  try {
+    return getSpreadsheet_().getSpreadsheetTimeZone() || 'Asia/Dubai';
+  } catch (e) {
+    return 'Asia/Dubai';
+  }
+}
+
+function parseChatTimestampMs_(raw) {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  if (typeof raw === 'number') return isFinite(raw) ? raw : 0;
+  if (raw instanceof Date) {
+    var dt = raw.getTime();
+    if (!isFinite(dt)) return 0;
+    // Recover wall-clock yyyy-MM-dd HH:mm:ss written as Dubai time even if Sheets parsed it under another spreadsheet timezone
+    var ssTz = getSpreadsheetTzCached_();
+    if (ssTz && ssTz !== 'Asia/Dubai') {
+      try {
+        var wallStr = Utilities.formatDate(raw, ssTz, 'yyyy-MM-dd HH:mm:ss');
+        var wm = wallStr.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+        if (wm) {
+          return Date.UTC(Number(wm[1]), Number(wm[2]) - 1, Number(wm[3]), Number(wm[4]), Number(wm[5]), Number(wm[6] || 0), raw.getMilliseconds()) - (4 * 60 * 60 * 1000);
+        }
+      } catch (e) {}
+    }
+    return dt;
+  }
+  var s = String(raw).trim();
+  if (!s || /^sending/i.test(s)) return 0;
+  var m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,3}))?$/);
+  if (m) {
+    var ms = Number(String(m[7] || '0').concat('000').slice(0, 3));
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0), ms) - (4 * 60 * 60 * 1000);
+  }
+  var dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
+  if (dmy) {
+    var p1 = Number(dmy[1]);
+    var p2 = Number(dmy[2]);
+    var isUsOrder = p2 > 12 && p1 >= 1 && p1 <= 12;
+    var monthIdx = (isUsOrder ? p1 : p2) - 1;
+    var dayNum = isUsOrder ? p2 : p1;
+    var hr = Number(dmy[4] || 0);
+    var ampm = String(dmy[7] || '').toUpperCase();
+    if (ampm === 'PM' && hr < 12) hr += 12;
+    if (ampm === 'AM' && hr === 12) hr = 0;
+    return Date.UTC(Number(dmy[3]), monthIdx, dayNum, hr, Number(dmy[5] || 0), Number(dmy[6] || 0), 0) - (4 * 60 * 60 * 1000);
+  }
+  var parsed = Date.parse(s);
+  return isFinite(parsed) ? parsed : 0;
+}
+
+function formatChatTimestampDubai_(raw) {
+  var ms = parseChatTimestampMs_(raw);
+  if (!ms) return String(raw || '').trim();
+  return Utilities.formatDate(new Date(ms), 'Asia/Dubai', 'yyyy-MM-dd HH:mm:ss');
+}
+
+function normalizeChatMessageGas_(row) {
+  var copy = {};
+  for (var k in row) {
+    if (Object.prototype.hasOwnProperty.call(row, k)) copy[k] = row[k];
+  }
+  copy.MessageID = String(row.MessageID || '').trim();
+  copy.RiderID = String(row.RiderID || '').trim().toUpperCase();
+  copy.SenderType = String(row.SenderType || '').trim().toUpperCase();
+  copy.IsRead = String(row.IsRead || 'FALSE').trim().toUpperCase();
+  copy.SentAt = formatChatTimestampDubai_(row.SentAt);
+  copy.MessageType = String(row.MessageType || 'TEXT').trim().toUpperCase();
+  return copy;
+}
+
 /**
  * Salted SHA-256 hash: salt$hexDigest
  */
@@ -550,8 +625,10 @@ function getAllRows_(sheetName) {
     var row = values[r];
     if (row.join('') === '') continue;
     var obj = { _rowIndex: r + 1 };
-    for (var c = 0; c < rawHeaders.length; c++) {
-      obj[rawHeaders[c]] = row[c];
+    for (var c = 0; c < headers.length; c++) {
+      if (headers[c]) {
+        obj[headers[c]] = row[c];
+      }
     }
     result.push(obj);
   }
@@ -717,6 +794,11 @@ function createNotification_(riderId, title, message, type) {
   });
 }
 
+function formatDubaiStrGas_(raw) {
+  if (raw === null || raw === undefined || raw === '') return '';
+  return formatChatTimestampDubai_(raw);
+}
+
 function sanitizeRider_(r) {
   if (!r) return null;
   var copy = {};
@@ -727,8 +809,30 @@ function sanitizeRider_(r) {
       copy[k] = r[k];
     }
   }
+  copy.RiderID = String(copy.RiderID || '').trim().toUpperCase();
+  copy.FullName = String(copy.FullName || '').trim();
+  copy.Mobile = String(copy.Mobile || '').trim();
+  copy.Email = String(copy.Email || '').trim();
+  copy.BikeNumber = String(copy.BikeNumber || '').trim().toUpperCase();
+  var normStatus = String(copy.Status || 'PENDING').trim().toUpperCase();
+  copy.Status = normStatus || 'PENDING';
+  if (!String(copy.Account_Status || '').trim()) {
+    copy.Account_Status =
+      normStatus === 'PENDING' ? 'Pending' :
+      normStatus === 'SUSPENDED' ? 'Suspended' :
+      normStatus === 'REMOVED' ? 'Removed' :
+      (normStatus === 'REJECTED' || normStatus === 'INACTIVE') ? 'Inactive' : 'Active';
+  }
+  copy.RegistrationDate = formatDubaiStrGas_(copy.RegistrationDate);
+  copy.ApprovalDate = formatDubaiStrGas_(copy.ApprovalDate);
+  copy.LastLogin = formatDubaiStrGas_(copy.LastLogin);
+  copy.CreatedAt = formatDubaiStrGas_(copy.CreatedAt);
+  copy.UpdatedAt = formatDubaiStrGas_(copy.UpdatedAt);
+  copy.ProfileUpdatedOnceAt = formatDubaiStrGas_(copy.ProfileUpdatedOnceAt);
+  copy.ApprovedBy = String(copy.ApprovedBy || '').trim();
+  copy.RejectionReason = String(copy.RejectionReason || '').trim();
+  copy.Is_Deleted = String(copy.Is_Deleted || 'FALSE').trim().toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE';
   copy.ProfileLocked = String(copy.ProfileLocked || '').trim().toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE';
-  copy.ProfileUpdatedOnceAt = String(copy.ProfileUpdatedOnceAt || '');
   return copy;
 }
 
@@ -794,7 +898,21 @@ function upsertOilMechanicAssignment_(params) {
   return rec;
 }
 
+function inferMimeType_(rawMimeType, fileName) {
+  var mime = String(rawMimeType || '').split(';')[0].trim().toLowerCase();
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (!mime || mime === 'application/octet-stream') {
+    var name = String(fileName || '').trim().toLowerCase();
+    if (/\.pdf$/.test(name)) return 'application/pdf';
+    if (/\.png$/.test(name)) return 'image/png';
+    if (/\.webp$/.test(name)) return 'image/webp';
+    if (/\.jpe?g$/.test(name)) return 'image/jpeg';
+  }
+  return mime || 'application/octet-stream';
+}
+
 function savePrivateDriveFile_(rootPropKey, subfolderName, fileName, mimeType, base64Data) {
+  mimeType = inferMimeType_(mimeType, fileName);
   if (ALLOWED_MIME_TYPES.indexOf(mimeType) === -1) {
     throw new Error('Invalid file type. Allowed: JPEG, PNG, WEBP, PDF.');
   }

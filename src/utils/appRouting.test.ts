@@ -125,7 +125,11 @@ test('static GitHub Pages and AI Studio hosts resolve API URLs to live Apps Scri
   );
   assert.equal(
     PUBLIC_APPS_SCRIPT_ENDPOINT,
-    'https://script.google.com/macros/s/AKfycbySCEichfbGBjnLzETaku0tTK6ukA7ytHUfX5lLCICTRjf4N_4hlPPCYHb6ACaemE07/exec'
+    'https://script.google.com/macros/s/AKfycbxuhtitPc_u4C_ROO-amZN5rEFMItgk7A37GJh0kzDQ6RP8_zcCTFV-f7JgfZLD0jIB/exec'
+  );
+  assert.equal(
+    SHARED_CLOUD_RUN_ORIGIN,
+    'https://ais-dev-ujix2lx3n3dkskc3ltnd7u-1008582889432.europe-west2.run.app'
   );
   assert.equal(
     resolveServerApiUrl('/api/google/status', 'abdulrehman.github.io'),

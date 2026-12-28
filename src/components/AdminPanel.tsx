@@ -1,13 +1,16 @@
+import { Loader2 } from "lucide-react";
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowLeftRight,
   BarChart3,
   Bell,
   Bike,
   Camera,
   Check,
+  CheckCheck,
   CheckCircle2,
   ClipboardList,
   Cloud,
@@ -67,6 +70,8 @@ import {
 import {
   type ApiResponse,
   callFledxApi,
+  downloadSecureFile,
+  fetchSecureFileBlobUrl,
   fileToBase64,
   getAdminToken,
   getSecureFileUrl,
@@ -74,6 +79,15 @@ import {
   refreshAdminSessionClient,
   setAdminToken,
 } from '../services/fledxClient.ts';
+import SecureFileImage from './SecureFileImage.tsx';
+import {
+  formatChatDateKey,
+  formatChatDateLabel,
+  formatChatTime,
+  formatConversationPreviewTime,
+  parseChatTimestampMs,
+  sortChatMessages,
+} from '../utils/chatFormat.ts';
 const DeploymentAndCodeHub = lazy(() => import('./DeploymentAndCodeHub.tsx'));
 const GoogleSheetsSyncPanel = lazy(() => import('./GoogleSheetsSyncPanel.tsx'));
 const FirebaseMigrationPanel = lazy(() => import('./FirebaseMigrationPanel.tsx').then((m) => ({ default: m.FirebaseMigrationPanel })));
@@ -206,6 +220,71 @@ function readInitialAdminTab(): AdminTab {
 
 function StatusText({ value }: { value: string }) {
   return <StatusBadge status={value} size="xs" />;
+}
+
+const DEFAULT_RIDER_AVATAR = '/assets/images/rider_avatar_default_1794775314769.jpg';
+
+function RiderProfileAvatar({
+  fileId,
+  alt,
+  className,
+}: {
+  fileId?: unknown;
+  alt: string;
+  className?: string;
+}) {
+  const cleanId = String(fileId || '').trim();
+  const [src, setSrc] = useState<string>(() =>
+    cleanId && !isUsingAppsScriptBackend() ? getSecureFileUrl(cleanId, 'admin') : DEFAULT_RIDER_AVATAR
+  );
+
+  useEffect(() => {
+    let active = true;
+    let revokeUrl = '';
+    if (!cleanId) {
+      setSrc(DEFAULT_RIDER_AVATAR);
+      return;
+    }
+    if (!isUsingAppsScriptBackend()) {
+      setSrc(getSecureFileUrl(cleanId, 'admin'));
+      return;
+    }
+    fetchSecureFileBlobUrl(cleanId, 'admin')
+      .then((blobUrl) => {
+        if (!active) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        revokeUrl = blobUrl;
+        setSrc(blobUrl);
+      })
+      .catch(() => {
+        if (active) setSrc(DEFAULT_RIDER_AVATAR);
+      });
+    return () => {
+      active = false;
+      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+    };
+  }, [cleanId]);
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      referrerPolicy="no-referrer"
+      onError={() => setSrc(DEFAULT_RIDER_AVATAR)}
+    />
+  );
+}
+
+function formatRiderTimestampDubai(raw: unknown): string {
+  const ms = parseChatTimestampMs(raw);
+  if (!ms) {
+    const s = String(raw || '').trim();
+    return s ? s.slice(0, 16) : '-';
+  }
+  return `${formatChatDateKey(ms)} ${formatChatTime(ms)}`;
 }
 
 export default function AdminPanel() {
@@ -757,6 +836,18 @@ export default function AdminPanel() {
   const [replaceDocFile, setReplaceDocFile] = useState<File | null>(null);
   const [replaceDocExpiry, setReplaceDocExpiry] = useState('');
   const [replaceDocRemarks, setReplaceDocRemarks] = useState('');
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+  const [loadingMediaId, setLoadingMediaId] = useState<string | null>(null);
+  const [uploadDocModal, setUploadDocModal] = useState<{
+    TargetKind: 'RIDER' | 'BIKE';
+    RiderID: string;
+    BikeID: string;
+    DocumentType: string;
+    ExpiryDate: string;
+    AdminRemarks: string;
+    File: File | null;
+    Submitting: boolean;
+  } | null>(null);
   const [newBikeMulkiyaFile, setNewBikeMulkiyaFile] = useState<File | null>(null);
   const [oilFilter, setOilFilter] = useState<
     | 'PENDING_ADMIN_APPROVAL'
@@ -786,9 +877,11 @@ export default function AdminPanel() {
   const [selectedChatRiderId, setSelectedChatRiderId] = useState<string>('');
   const [adminReplyText, setAdminReplyText] = useState('');
   const [chatSending, setChatSending] = useState(false);
+  const [chatUploadingFile, setChatUploadingFile] = useState(false);
+  const [chatRefreshing, setChatRefreshing] = useState(false);
   const adminChatEndRef = useRef<HTMLDivElement>(null);
   const convLoadingRef = useRef(false);
-  const prevAdminChatCountRef = useRef(0);
+  const prevAdminChatSigRef = useRef('');
   const prevAdminChatRiderRef = useRef('');
 
   // Dropdown management
@@ -1155,14 +1248,14 @@ export default function AdminPanel() {
 
     const tasks: Array<Promise<void>> = [];
 
-    if (!skipCoreDupes && (tab === 'riders' || tab === 'rider_accounts' || (tab === 'fines' && riders.length === 0))) {
+    if (!skipCoreDupes && (tab === 'riders' || tab === 'rider_accounts' || ((tab === 'fines' || tab === 'documents') && riders.length === 0))) {
       tasks.push(
         callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setRiders(res.data);
         })
       );
     }
-    if (!skipCoreDupes && (tab === 'bikes' || (tab === 'fines' && bikes.length === 0))) {
+    if (!skipCoreDupes && (tab === 'bikes' || ((tab === 'fines' || tab === 'documents') && bikes.length === 0))) {
       tasks.push(
         callFledxApi<Array<Record<string, unknown>>>('getAllBikes', {}, 'admin', opts).then((res) => {
           if (reqSeq === loadSeqRef.current && res.success && Array.isArray(res.data)) setBikes(res.data);
@@ -1437,11 +1530,15 @@ export default function AdminPanel() {
     await syncGoogleBannerStatus();
   };
 
-  const pollActiveAdminTab = async (evt?: { action?: string; module?: string }) => {
+  const pollActiveAdminTab = async (evt?: { action?: string; module?: string; source?: string }) => {
     if (!admin || !getAdminToken()) return;
     const tab = activeTabRef.current;
     const evtAction = String(evt?.action || '');
     const evtModule = String(evt?.module || '');
+    if (evt) {
+      // Clear cached tab load timestamps whenever a real sync event arrives
+      tabLoadedAtRef.current = {};
+    }
     if (evtAction === 'sendAdminMessage' && tab === 'chat') {
       return;
     }
@@ -1449,11 +1546,18 @@ export default function AdminPanel() {
     if (!evt && tab === 'chat') {
       return;
     }
+    const evtModuleLower = evtModule.toLowerCase();
+    const isRiderLifecycleEvent =
+      evtModuleLower === 'riders' ||
+      evtModuleLower === 'handover' ||
+      evtModuleLower === 'receiving' ||
+      /rider/i.test(evtAction);
+
     // Skip reloading the active tab when a realtime event clearly belongs to a different module
-    if (evtModule && evtModule !== 'general' && evtModule !== 'system') {
+    if (evtModule && evtModuleLower !== 'general' && evtModuleLower !== 'system') {
       const relevantByTab: Partial<Record<AdminTab, string[]>> = {
         riders: ['Riders', 'Handover', 'Receiving', 'Live_Assigned_Bikes'],
-        rider_accounts: ['Riders', 'Rider_Account_Audit', 'Password_Reset_Requests'],
+        rider_accounts: ['Riders', 'Rider_Account_Audit', 'Password_Reset_Requests', 'Handover', 'Receiving'],
         bikes: ['Bikes', 'Handover', 'Receiving', 'Live_Assigned_Bikes', 'Bike_Inspections', 'Maintenance_History', 'Parking_Transfers', 'Bike_Damage'],
         handovers: ['Handover', 'Receiving', 'Live_Assigned_Bikes', 'Bikes', 'Riders'],
         inspections: ['Bike_Inspections', 'Maintenance_History', 'Bikes'],
@@ -1473,24 +1577,46 @@ export default function AdminPanel() {
         logs: ['Activity_Logs'],
       };
       const allowed = relevantByTab[tab];
-      if (allowed && !allowed.includes(evtModule)) {
+      if (allowed && !allowed.some((m) => m.toLowerCase() === evtModuleLower)) {
+        // Still refresh core riders/dashboard counts silently when a rider registers/updates while Admin is on another tab
+        if (isRiderLifecycleEvent) {
+          const bgSeq = loadSeqRef.current;
+          void callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', { bypassCache: true }).then((ridersRes) => {
+            if (bgSeq === loadSeqRef.current && ridersRes?.success && Array.isArray(ridersRes.data)) {
+              setRiders(ridersRes.data);
+            }
+          });
+          void callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((dashRes) => {
+            if (bgSeq === loadSeqRef.current && dashRes?.success && dashRes.data) {
+              setDashboard(dashRes.data);
+            }
+          });
+        }
         return;
       }
     }
     const reqSeq = loadSeqRef.current;
-    const isManualOrForce = !evt;
+    const forceFresh = !evt || Boolean(evtModule) || evt?.source === 'local-client' || evt?.source === 'server';
     if (tab === 'dashboard') {
-      await loadCoreAdminData(isManualOrForce, reqSeq, undefined, false);
+      await loadCoreAdminData(forceFresh, reqSeq, undefined, false);
     } else if (tab === 'chat') {
       await loadAdminConversations();
     } else {
-      await loadTabModuleData(tab, isManualOrForce || Boolean(evtModule), reqSeq);
+      await loadTabModuleData(tab, forceFresh, reqSeq);
+      if (isRiderLifecycleEvent || tab === 'riders' || tab === 'rider_accounts') {
+        void callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((dashRes) => {
+          if (reqSeq === loadSeqRef.current && dashRes?.success && dashRes.data) {
+            setDashboard(dashRes.data);
+          }
+        });
+      }
     }
   };
 
-  const loadAdminConversations = async () => {
+  const loadAdminConversations = async (manual = false) => {
     if (!admin || !getAdminToken() || convLoadingRef.current) return;
     convLoadingRef.current = true;
+    if (manual) setChatRefreshing(true);
     try {
       const convRes = await callFledxApi<Array<Record<string, unknown>>>(
         'getAllConversations',
@@ -1508,30 +1634,28 @@ export default function AdminPanel() {
             );
             if (rid && msgs.length > 0) optimisticByRider.set(rid, msgs);
           }
-          if (optimisticByRider.size === 0) return convRes.data;
           return convRes.data.map((conv) => {
             const rid = normalizeRiderId(conv.RiderID);
+            const serverMsgs = sortChatMessages((conv.messages || []) as Array<Record<string, unknown>>);
             const pending = optimisticByRider.get(rid);
-            if (!pending) return conv;
-            const serverMsgs = (conv.messages || []) as Array<Record<string, unknown>>;
+            if (!pending) return { ...conv, messages: serverMsgs };
             const serverIds = new Set(serverMsgs.map((m) => String(m.MessageID || '')));
             const stillPending = pending.filter((m) => !serverIds.has(String(m.MessageID || '')));
-            if (stillPending.length === 0) return conv;
-            return { ...conv, messages: [...serverMsgs, ...stillPending] };
+            return { ...conv, messages: sortChatMessages([...serverMsgs, ...stillPending]) };
           });
         });
       }
     } finally {
       convLoadingRef.current = false;
+      if (manual) setChatRefreshing(false);
     }
   };
 
   const handleSendAdminReply = async (attachmentFile?: File) => {
-    if (!selectedConversation || isReadOnly) return;
+    if (!selectedConversation || isReadOnly || chatSending) return;
     const trimmed = adminReplyText.trim();
     if (!trimmed && !attachmentFile) return;
     const isFileSend = Boolean(attachmentFile);
-    if (isFileSend && chatSending) return;
 
     const targetRid = normalizeRiderId(selectedConversation.RiderID);
     const tempId = `temp-admin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1554,11 +1678,11 @@ export default function AdminPanel() {
           const existing = (c.messages || []) as Array<Record<string, unknown>>;
           let nextMsgs: Array<Record<string, unknown>>;
           if (replaceId && msg) {
-            nextMsgs = existing.map((m) => (String(m.MessageID) === replaceId ? msg : m));
+            nextMsgs = sortChatMessages(existing.map((m) => (String(m.MessageID) === replaceId ? msg : m)));
           } else if (replaceId && !msg) {
             nextMsgs = existing.filter((m) => String(m.MessageID) !== replaceId);
           } else if (msg) {
-            nextMsgs = [...existing, msg];
+            nextMsgs = sortChatMessages([...existing, msg]);
           } else {
             nextMsgs = existing;
           }
@@ -1576,13 +1700,14 @@ export default function AdminPanel() {
       );
     };
 
-    if (!isFileSend) {
-      setAdminReplyText('');
+    setChatSending(true);
+    if (isFileSend) {
+      setChatUploadingFile(true);
     } else {
-      setChatSending(true);
+      setAdminReplyText('');
     }
     appendOrReplace(null, optimisticMsg);
-    setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 30);
+    setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 30);
 
     try {
       const payload: Record<string, unknown> = {
@@ -1599,6 +1724,7 @@ export default function AdminPanel() {
       if (res.success && res.data && res.data.MessageID) {
         appendOrReplace(tempId, res.data);
         if (isFileSend) setAdminReplyText('');
+        setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 40);
       } else if (res.success) {
         if (isFileSend) setAdminReplyText('');
         await loadAdminConversations();
@@ -1612,7 +1738,8 @@ export default function AdminPanel() {
       if (!isFileSend && trimmed) setAdminReplyText(trimmed);
       notify(false, err instanceof Error ? err.message : 'Failed to send reply.');
     } finally {
-      if (isFileSend) setChatSending(false);
+      setChatSending(false);
+      if (isFileSend) setChatUploadingFile(false);
     }
   };
 
@@ -1806,7 +1933,13 @@ export default function AdminPanel() {
 
   useEffect(() => {
     if (!admin) return;
-    loadTabModuleData(activeTab, false).catch(() => {});
+    const shouldBypassOnSwitch =
+      (activeTab === 'riders' || activeTab === 'rider_accounts' || activeTab === 'dashboard') &&
+      Date.now() - (tabLoadedAtRef.current[activeTab] || 0) >= 2_000;
+    loadTabModuleData(activeTab, shouldBypassOnSwitch).catch(() => {});
+    if ((activeTab === 'dashboard' || activeTab === 'riders') && shouldBypassOnSwitch) {
+      loadCoreAdminData(true, loadSeqRef.current, undefined, false).catch(() => {});
+    }
     if (activeTab === 'dropdowns') loadDropdownCategory(ddCategory);
     if (activeTab === 'admins') loadAdminSessionAudit();
   }, [admin, activeTab, ddCategory]);
@@ -1869,16 +2002,22 @@ export default function AdminPanel() {
 
   useEffect(() => {
     if (!admin || activeTab !== 'chat' || !selectedConversation) {
-      prevAdminChatCountRef.current = 0;
+      prevAdminChatSigRef.current = '';
       prevAdminChatRiderRef.current = '';
       return;
     }
     const rid = normalizeRiderId(selectedConversation.RiderID);
-    const msgs = (selectedConversation.messages || []) as Array<Record<string, unknown>>;
-    if (rid !== prevAdminChatRiderRef.current || msgs.length !== prevAdminChatCountRef.current) {
+    const msgs = sortChatMessages((selectedConversation.messages || []) as Array<Record<string, unknown>>);
+    const lastId = msgs.length > 0 ? String(msgs[msgs.length - 1]?.MessageID || '') : '';
+    const sig = `${msgs.length}:${lastId}`;
+    const switchedThread = rid !== prevAdminChatRiderRef.current;
+    if (switchedThread || sig !== prevAdminChatSigRef.current) {
       prevAdminChatRiderRef.current = rid;
-      prevAdminChatCountRef.current = msgs.length;
-      setTimeout(() => adminChatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+      prevAdminChatSigRef.current = sig;
+      setTimeout(
+        () => adminChatEndRef.current?.scrollIntoView({ behavior: switchedThread ? 'auto' : 'smooth', block: 'end' }),
+        60
+      );
     }
   }, [admin, activeTab, selectedConversation]);
 
@@ -2189,23 +2328,28 @@ export default function AdminPanel() {
   const filteredRiders = riders
     .filter((r) => {
       const q = riderSearch.trim().toLowerCase();
+      const statusNorm = String(r.Status || '').trim().toUpperCase();
       const matchesQ =
         !q ||
         String(r.RiderID).toLowerCase().includes(q) ||
         String(r.FullName).toLowerCase().includes(q) ||
         String(r.Mobile || '').toLowerCase().includes(q) ||
-        String(r.Email || '').toLowerCase().includes(q);
-      const matchesStatus = riderStatusFilter === 'ALL' || r.Status === riderStatusFilter;
-      const matchesProj = riderProjectFilter === 'ALL' || r.Project === riderProjectFilter;
-      const matchesLoc = riderLocationFilter === 'ALL' || r.WorkLocation === riderLocationFilter;
+        String(r.Email || '').toLowerCase().includes(q) ||
+        String(r.BikeNumber || '').toLowerCase().includes(q);
+      const matchesStatus = riderStatusFilter === 'ALL' || statusNorm === riderStatusFilter;
+      const matchesProj = riderProjectFilter === 'ALL' || String(r.Project || '') === riderProjectFilter;
+      const matchesLoc = riderLocationFilter === 'ALL' || String(r.WorkLocation || '') === riderLocationFilter;
       return matchesQ && matchesStatus && matchesProj && matchesLoc;
     })
     .sort((a, b) => {
-      if (a.Status === 'PENDING' && b.Status !== 'PENDING') return -1;
-      if (b.Status === 'PENDING' && a.Status !== 'PENDING') return 1;
-      return String(b.RegistrationDate || b.CreatedAt || '').localeCompare(
-        String(a.RegistrationDate || a.CreatedAt || '')
-      );
+      const aPending = String(a.Status || '').trim().toUpperCase() === 'PENDING';
+      const bPending = String(b.Status || '').trim().toUpperCase() === 'PENDING';
+      if (aPending && !bPending) return -1;
+      if (bPending && !aPending) return 1;
+      const bMs = parseChatTimestampMs(b.RegistrationDate || b.CreatedAt);
+      const aMs = parseChatTimestampMs(a.RegistrationDate || a.CreatedAt);
+      if (bMs !== aMs) return bMs - aMs;
+      return String(b.RiderID || '').localeCompare(String(a.RiderID || ''));
     });
 
   const filteredBikes = bikes.filter((b) => {
@@ -2222,7 +2366,7 @@ export default function AdminPanel() {
   const activeNavLabel = navItems.find((item) => item.id === activeTab)?.label || 'Dashboard';
 
   return (
-    <div className="min-h-screen bg-[#F5F7FA] flex flex-col lg:flex-row">
+    <div className={`${activeTab === 'chat' ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'} bg-[#F5F7FA] flex flex-col lg:flex-row`}>
       {/* Mobile & Tablet Top Bar */}
       <header className="flex lg:hidden bg-[#102139] text-white px-3.5 py-2.5 items-center justify-between gap-2 sticky top-0 z-30 shadow-md">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -2381,9 +2525,15 @@ export default function AdminPanel() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 overflow-x-clip">
+      <main
+        className={`flex-1 min-w-0 ${
+          activeTab === 'chat'
+            ? 'min-h-0 flex flex-col p-2.5 sm:p-4 lg:p-5 gap-2.5 overflow-hidden'
+            : 'p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 overflow-x-clip'
+        }`}
+      >
         <OfflineIndicator />
-        <div className="flex justify-end">
+        <div className="flex justify-end shrink-0">
           <FirestoreStatusPill />
         </div>
         {feedback && (
@@ -2485,23 +2635,203 @@ export default function AdminPanel() {
               };
               const currAsn = (dashboard.currentAssignments || []) as Array<Record<string, unknown>>;
 
+              const pendingRidersList = riders
+                .filter((r) => String(r.Status || '').trim().toUpperCase() === 'PENDING')
+                .sort(
+                  (a, b) =>
+                    parseChatTimestampMs(b.RegistrationDate || b.CreatedAt) -
+                    parseChatTimestampMs(a.RegistrationDate || a.CreatedAt)
+                );
+
               return (
                 <>
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                     {[
                       { label: 'Total Riders', val: rs.total },
                       { label: 'Approved Riders', val: rs.approved },
-                      { label: 'Pending Riders', val: rs.pending },
+                      { label: 'Pending Riders', val: rs.pending ?? pendingRidersList.length, pendingCard: true },
                       { label: 'Active Riders (Assigned)', val: rs.active ?? currAsn.length },
                       { label: 'Total Handovers', val: ops.totalHandovers ?? assignmentsData.handovers.length },
                       { label: 'Total Receivings', val: ops.totalReceivings ?? assignmentsData.receivings.length },
-                    ].map((s) => (
-                      <div key={s.label} className="bg-white rounded-xl border border-slate-200 p-4">
-                        <div className="text-xs text-slate-500">{s.label}</div>
-                        <div className="font-mono-num text-2xl font-bold text-[#102139] mt-1">{s.val}</div>
-                      </div>
-                    ))}
+                    ].map((s) =>
+                      s.pendingCard ? (
+                        <button
+                          key={s.label}
+                          type="button"
+                          onClick={() => {
+                            setRiderStatusFilter('PENDING');
+                            setActiveTab('riders');
+                          }}
+                          className={`text-left rounded-xl border p-4 transition ${
+                            Number(s.val || 0) > 0
+                              ? 'bg-amber-50 border-amber-300 hover:bg-amber-100/70'
+                              : 'bg-white border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="text-xs text-slate-600 flex items-center justify-between gap-1">
+                            <span>{s.label}</span>
+                            {Number(s.val || 0) > 0 && (
+                              <span className="text-[10px] font-bold text-amber-800 underline">Review</span>
+                            )}
+                          </div>
+                          <div className="font-mono-num text-2xl font-bold text-[#102139] mt-1">{s.val}</div>
+                        </button>
+                      ) : (
+                        <div key={s.label} className="bg-white rounded-xl border border-slate-200 p-4">
+                          <div className="text-xs text-slate-500">{s.label}</div>
+                          <div className="font-mono-num text-2xl font-bold text-[#102139] mt-1">{s.val}</div>
+                        </div>
+                      )
+                    )}
                   </div>
+
+                  {(pendingRidersList.length > 0 || Number(rs.pending || 0) > 0) && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 sm:p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="font-display font-bold text-sm sm:text-base text-amber-950 flex items-center gap-2">
+                            <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>Pending Rider Registrations &amp; Approval Queue ({pendingRidersList.length || rs.pending})</span>
+                          </h3>
+                          <p className="text-xs text-amber-900/80">
+                            New riders registered from the FLEDX Rider App waiting for Admin review and approval.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRiderStatusFilter('PENDING');
+                            setActiveTab('riders');
+                          }}
+                          className="px-3.5 h-9 rounded-lg bg-[#102139] text-white text-xs font-semibold hover:bg-[#193256]"
+                        >
+                          Open All in Riders Tab
+                        </button>
+                      </div>
+                      {pendingRidersList.length > 0 && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {pendingRidersList.slice(0, 6).map((pr) => {
+                            const prid = String(pr.RiderID || '').trim().toUpperCase();
+                            const busy = processingApprovalId === `rider-${prid}`;
+                            return (
+                              <div
+                                key={prid}
+                                className="bg-white rounded-xl border border-amber-200 p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="font-bold text-[#102139] truncate">
+                                    {String(pr.FullName || prid)} <span className="font-mono-num text-slate-500">({prid})</span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-600 font-mono-num truncate">
+                                    {String(pr.Mobile || '—')}
+                                    {pr.Project ? ` · ${String(pr.Project)}` : ''}
+                                    {pr.WorkLocation ? ` · ${String(pr.WorkLocation)}` : ''}
+                                    {pr.BikeNumber ? ` · Bike ${String(pr.BikeNumber)}` : ''}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">
+                                    Registered: {formatRiderTimestampDubai(pr.RegistrationDate || pr.CreatedAt)}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRiderStatusFilter('PENDING');
+                                      setSelectedRiderDetail(pr);
+                                      setActiveTab('riders');
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[#102139] font-semibold hover:bg-slate-50"
+                                  >
+                                    Details
+                                  </button>
+                                  {!isReadOnly && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={async () => {
+                                          if (processingApprovalId) return;
+                                          setProcessingApprovalId(`rider-${prid}`);
+                                          try {
+                                            const res = await callFledxApi<Record<string, unknown>>(
+                                              'approveRider',
+                                              { RiderID: prid },
+                                              'admin'
+                                            );
+                                            notify(res.success, res.message);
+                                            if (res.success) {
+                                              const updatedRow = res.data || { Status: 'APPROVED', RejectionReason: '' };
+                                              setRiders((prev) =>
+                                                prev.map((row) =>
+                                                  String(row.RiderID || '').trim().toUpperCase() === prid
+                                                    ? { ...row, ...updatedRow, Status: 'APPROVED', RejectionReason: '' }
+                                                    : row
+                                                )
+                                              );
+                                              void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
+                                                if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                              });
+                                              void callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', { bypassCache: true }).then((rr) => {
+                                                if (rr.success && Array.isArray(rr.data)) setRiders(rr.data);
+                                              });
+                                            }
+                                          } finally {
+                                            setProcessingApprovalId(null);
+                                          }
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center gap-1"
+                                      >
+                                        {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                        <span>{busy ? 'Approving...' : 'Approve'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={async () => {
+                                          if (processingApprovalId) return;
+                                          setProcessingApprovalId(`rider-${prid}`);
+                                          try {
+                                            const res = await callFledxApi<Record<string, unknown>>(
+                                              'rejectRider',
+                                              { RiderID: prid, RejectionReason: 'Incomplete profile' },
+                                              'admin'
+                                            );
+                                            notify(res.success, res.message);
+                                            if (res.success) {
+                                              const updatedRow = res.data || { Status: 'REJECTED', RejectionReason: 'Incomplete profile' };
+                                              setRiders((prev) =>
+                                                prev.map((row) =>
+                                                  String(row.RiderID || '').trim().toUpperCase() === prid
+                                                    ? { ...row, ...updatedRow, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                                    : row
+                                                )
+                                              );
+                                              void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
+                                                if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                              });
+                                              void callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', { bypassCache: true }).then((rr) => {
+                                                if (rr.success && Array.isArray(rr.data)) setRiders(rr.data);
+                                              });
+                                            }
+                                          } finally {
+                                            setProcessingApprovalId(null);
+                                          }
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 disabled:opacity-50 inline-flex items-center gap-1"
+                                      >
+                                        {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                        <span>Reject</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 gap-3">
                     {[
@@ -2857,6 +3187,15 @@ export default function AdminPanel() {
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => loadAllAdminData(true)}
+                  disabled={loadingDashboard}
+                  className="px-3.5 h-10 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-1.5 hover:bg-slate-50 shadow-xs disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 text-[#16C5AC] ${loadingDashboard ? 'animate-spin' : ''}`} />
+                  <span>{loadingDashboard ? 'Refreshing...' : 'Refresh'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => exportModuleRows('Riders', filteredRiders, 'XLSX')}
@@ -3233,9 +3572,10 @@ export default function AdminPanel() {
                   <button
                     type="submit"
                     disabled={addingRider}
-                    className="px-5 h-10 rounded-lg bg-[#16C5AC] text-[#102139] text-xs font-bold hover:bg-[#13b099] disabled:opacity-50"
+                    className="px-5 h-10 rounded-lg bg-[#16C5AC] text-[#102139] text-xs font-bold hover:bg-[#13b099] disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
-                    {addingRider ? 'Saving Rider...' : 'Save New Rider'}
+                    {addingRider && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{addingRider ? 'Saving Rider...' : 'Save New Rider'}</span>
                   </button>
                 </div>
               </form>
@@ -3367,19 +3707,27 @@ export default function AdminPanel() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredRiders.map((r) => (
-                    <tr key={String(r.RiderID)} className="hover:bg-slate-50">
+                  {filteredRiders.map((r) => {
+                    const rowId = String(r.RiderID || '').trim().toUpperCase();
+                    const rowStatus = String(r.Status || 'PENDING').trim().toUpperCase();
+                    return (
+                    <tr key={rowId || String(r.RiderID)} className="hover:bg-slate-50">
                       {!isReadOnly && (
                         <td className="py-3 px-3">
                           <input
                             type="checkbox"
-                            aria-label={`Select ${String(r.RiderID)}`}
+                            aria-label={`Select ${rowId}`}
                             checked={(selectedIdsByModule.Riders || []).includes(String(r.RiderID))}
                             onChange={() => toggleSelectRow('Riders', String(r.RiderID))}
                           />
                         </td>
                       )}
-                      <td className="py-3 px-2.5 font-mono-num font-semibold whitespace-nowrap">{String(r.RiderID)}</td>
+                      <td className="py-3 px-2.5 font-mono-num font-semibold whitespace-nowrap">
+                        <div>{rowId}</div>
+                        {Boolean(r.BikeNumber) && (
+                          <div className="text-[10px] font-normal text-slate-500">Bike: {String(r.BikeNumber)}</div>
+                        )}
+                      </td>
                       <td className="py-3 px-2.5 font-medium">{String(r.FullName)}</td>
                       <td className="py-3 px-2.5 font-mono-num text-xs whitespace-nowrap">{String(r.Mobile)}</td>
                       <td className="py-3 px-2.5">{String(r.Project || '—')}</td>
@@ -3417,9 +3765,9 @@ export default function AdminPanel() {
                         </div>
                       </td>
                       <td className="py-3 px-2.5 font-mono-num text-xs text-slate-500 whitespace-nowrap">
-                        {String(r.RegistrationDate || r.CreatedAt || '-').slice(0, 16)}
+                        {formatRiderTimestampDubai(r.RegistrationDate || r.CreatedAt)}
                       </td>
-                      <td className="py-3 px-2.5 whitespace-nowrap"><StatusText value={String(r.Status)} /></td>
+                      <td className="py-3 px-2.5 whitespace-nowrap"><StatusText value={rowStatus} /></td>
                       <td className="py-3 px-2.5 text-right">
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                         <button
@@ -3435,7 +3783,7 @@ export default function AdminPanel() {
                             onClick={() => {
                               setAlertForm({
                                 TargetGroup: 'SINGLE_RIDER',
-                                TargetID: String(r.RiderID),
+                                TargetID: rowId,
                                 Priority: 'URGENT',
                                 Title: '',
                                 Message: '',
@@ -3449,113 +3797,124 @@ export default function AdminPanel() {
                             <span>Alert</span>
                           </button>
                         )}
-                        {!isReadOnly && (r.Status === 'PENDING' || r.Status === 'REJECTED') && (
+                        {!isReadOnly && (rowStatus === 'PENDING' || rowStatus === 'REJECTED') && (
                           <button
                             type="button"
-                            disabled={processingApprovalId === `rider-${r.RiderID}`}
+                            disabled={processingApprovalId === `rider-${rowId}`}
                             onClick={async () => {
-                              const lockKey = `rider-${r.RiderID}`;
+                              const lockKey = `rider-${rowId}`;
                               if (processingApprovalId) return;
                               setProcessingApprovalId(lockKey);
                               try {
-                                const res = await callFledxApi('approveRider', { RiderID: r.RiderID }, 'admin');
+                                const res = await callFledxApi<Record<string, unknown>>('approveRider', { RiderID: rowId }, 'admin');
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  const patched = res.data || { Status: 'APPROVED', RejectionReason: '' };
                                   setRiders((prev) =>
                                     prev.map((row) =>
-                                      String(row.RiderID) === String(r.RiderID)
-                                        ? { ...row, Status: 'APPROVED', RejectionReason: '' }
+                                      String(row.RiderID || '').trim().toUpperCase() === rowId
+                                        ? { ...row, ...patched, Status: 'APPROVED', RejectionReason: '' }
                                         : row
                                     )
                                   );
                                   setSelectedRiderDetail((prev) =>
-                                    prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'APPROVED', RejectionReason: '' }
+                                    prev && String(prev.RiderID || '').trim().toUpperCase() === rowId
+                                      ? { ...prev, ...patched, Status: 'APPROVED', RejectionReason: '' }
                                       : prev
                                   );
-                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                     if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
+                                  void callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', { bypassCache: true }).then((rr) => {
+                                    if (rr.success && Array.isArray(rr.data)) setRiders(rr.data);
                                   });
                                 }
                               } finally {
                                 setProcessingApprovalId(null);
                               }
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
+                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1"
                           >
-                            {processingApprovalId === `rider-${r.RiderID}` ? 'Saving...' : 'Approve'}
+                            {processingApprovalId === `rider-${rowId}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>{processingApprovalId === `rider-${rowId}` ? 'Saving...' : 'Approve'}</span>
                           </button>
                         )}
-                        {!isReadOnly && r.Status === 'PENDING' && (
+                        {!isReadOnly && rowStatus === 'PENDING' && (
                           <button
                             type="button"
-                            disabled={processingApprovalId === `rider-${r.RiderID}`}
+                            disabled={processingApprovalId === `rider-${rowId}`}
                             onClick={async () => {
-                              const lockKey = `rider-${r.RiderID}`;
+                              const lockKey = `rider-${rowId}`;
                               if (processingApprovalId) return;
                               setProcessingApprovalId(lockKey);
                               try {
-                                const res = await callFledxApi(
+                                const res = await callFledxApi<Record<string, unknown>>(
                                   'rejectRider',
-                                  { RiderID: r.RiderID, RejectionReason: 'Incomplete profile' },
+                                  { RiderID: rowId, RejectionReason: 'Incomplete profile' },
                                   'admin'
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  const patched = res.data || { Status: 'REJECTED', RejectionReason: 'Incomplete profile' };
                                   setRiders((prev) =>
                                     prev.map((row) =>
-                                      String(row.RiderID) === String(r.RiderID)
-                                        ? { ...row, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                      String(row.RiderID || '').trim().toUpperCase() === rowId
+                                        ? { ...row, ...patched, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
                                         : row
                                     )
                                   );
                                   setSelectedRiderDetail((prev) =>
-                                    prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                    prev && String(prev.RiderID || '').trim().toUpperCase() === rowId
+                                      ? { ...prev, ...patched, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
                                       : prev
                                   );
-                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                     if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
+                                  });
+                                  void callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', { bypassCache: true }).then((rr) => {
+                                    if (rr.success && Array.isArray(rr.data)) setRiders(rr.data);
                                   });
                                 }
                               } finally {
                                 setProcessingApprovalId(null);
                               }
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
+                            className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1"
                           >
-                            Reject
+                            {processingApprovalId === `rider-${rowId}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>Reject</span>
                           </button>
                         )}
-                        {!isReadOnly && r.Status === 'APPROVED' && (
+                        {!isReadOnly && rowStatus === 'APPROVED' && (
                           <button
                             type="button"
-                            disabled={processingApprovalId === `rider-${r.RiderID}`}
+                            disabled={processingApprovalId === `rider-${rowId}`}
                             onClick={async () => {
-                              const lockKey = `rider-${r.RiderID}`;
+                              const lockKey = `rider-${rowId}`;
                               if (processingApprovalId) return;
                               setProcessingApprovalId(lockKey);
                               try {
-                                const res = await callFledxApi(
+                                const res = await callFledxApi<Record<string, unknown>>(
                                   'suspendRider',
-                                  { RiderID: r.RiderID, Status: 'SUSPENDED' },
+                                  { RiderID: rowId, Status: 'SUSPENDED' },
                                   'admin'
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  const patched = res.data || { Status: 'SUSPENDED' };
                                   setRiders((prev) =>
                                     prev.map((row) =>
-                                      String(row.RiderID) === String(r.RiderID)
-                                        ? { ...row, Status: 'SUSPENDED' }
+                                      String(row.RiderID || '').trim().toUpperCase() === rowId
+                                        ? { ...row, ...patched, Status: 'SUSPENDED' }
                                         : row
                                     )
                                   );
                                   setSelectedRiderDetail((prev) =>
-                                    prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'SUSPENDED' }
+                                    prev && String(prev.RiderID || '').trim().toUpperCase() === rowId
+                                      ? { ...prev, ...patched, Status: 'SUSPENDED' }
                                       : prev
                                   );
-                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                     if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                   });
                                 }
@@ -3565,38 +3924,39 @@ export default function AdminPanel() {
                             }}
                             className="px-2.5 py-1 rounded-lg border border-red-200 text-red-700 text-xs font-semibold disabled:opacity-50"
                           >
-                            {processingApprovalId === `rider-${r.RiderID}` ? 'Saving...' : 'Suspend'}
+                            {processingApprovalId === `rider-${rowId}` ? 'Saving...' : 'Suspend'}
                           </button>
                         )}
-                        {!isReadOnly && r.Status === 'SUSPENDED' && (
+                        {!isReadOnly && rowStatus === 'SUSPENDED' && (
                           <button
                             type="button"
-                            disabled={processingApprovalId === `rider-${r.RiderID}`}
+                            disabled={processingApprovalId === `rider-${rowId}`}
                             onClick={async () => {
-                              const lockKey = `rider-${r.RiderID}`;
+                              const lockKey = `rider-${rowId}`;
                               if (processingApprovalId) return;
                               setProcessingApprovalId(lockKey);
                               try {
-                                const res = await callFledxApi(
+                                const res = await callFledxApi<Record<string, unknown>>(
                                   'suspendRider',
-                                  { RiderID: r.RiderID, Status: 'APPROVED' },
+                                  { RiderID: rowId, Status: 'APPROVED' },
                                   'admin'
                                 );
                                 notify(res.success, res.message);
                                 if (res.success) {
+                                  const patched = res.data || { Status: 'APPROVED' };
                                   setRiders((prev) =>
                                     prev.map((row) =>
-                                      String(row.RiderID) === String(r.RiderID)
-                                        ? { ...row, Status: 'APPROVED' }
+                                      String(row.RiderID || '').trim().toUpperCase() === rowId
+                                        ? { ...row, ...patched, Status: 'APPROVED' }
                                         : row
                                     )
                                   );
                                   setSelectedRiderDetail((prev) =>
-                                    prev && String(prev.RiderID) === String(r.RiderID)
-                                      ? { ...prev, Status: 'APPROVED' }
+                                    prev && String(prev.RiderID || '').trim().toUpperCase() === rowId
+                                      ? { ...prev, ...patched, Status: 'APPROVED' }
                                       : prev
                                   );
-                                  void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                  void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                     if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                   });
                                 }
@@ -3606,7 +3966,7 @@ export default function AdminPanel() {
                             }}
                             className="px-2.5 py-1 rounded-lg border border-emerald-200 text-emerald-700 text-xs font-semibold disabled:opacity-50"
                           >
-                            {processingApprovalId === `rider-${r.RiderID}` ? 'Saving...' : 'Reactivate'}
+                            {processingApprovalId === `rider-${rowId}` ? 'Saving...' : 'Reactivate'}
                           </button>
                         )}
                         {!isReadOnly && (
@@ -3631,34 +3991,31 @@ export default function AdminPanel() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
 
             {selectedRiderDetail && (() => {
-              const rid = String(selectedRiderDetail.RiderID);
-              const riderAsn = assignmentsData.active.find((a) => String(a.RiderID) === rid);
+              const rid = String(selectedRiderDetail.RiderID || '').trim().toUpperCase();
+              const detailStatus = String(selectedRiderDetail.Status || 'PENDING').trim().toUpperCase();
+              const riderAsn = assignmentsData.active.find((a) => String(a.RiderID || '').trim().toUpperCase() === rid);
               const riderBike = riderAsn ? bikes.find((b) => String(b.BikeID) === String(riderAsn.BikeID)) : null;
-              const riderHandovers = assignmentsData.handovers.filter((h) => String(h.RiderID) === rid);
-              const riderReceivings = assignmentsData.receivings.filter((r) => String(r.RiderID) === rid);
-              const riderDocs = documents.filter((d) => String(d.RiderID) === rid);
-              const riderReqs = requests.filter((rq) => String(rq.RiderID) === rid);
-              const riderPens = penalties.filter((p) => String(p.RiderID) === rid);
+              const riderHandovers = assignmentsData.handovers.filter((h) => String(h.RiderID || '').trim().toUpperCase() === rid);
+              const riderReceivings = assignmentsData.receivings.filter((r) => String(r.RiderID || '').trim().toUpperCase() === rid);
+              const riderDocs = documents.filter((d) => String(d.RiderID || '').trim().toUpperCase() === rid);
+              const riderReqs = requests.filter((rq) => String(rq.RiderID || '').trim().toUpperCase() === rid);
+              const riderPens = penalties.filter((p) => String(p.RiderID || '').trim().toUpperCase() === rid);
 
               return (
                 <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 space-y-5">
                   <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100">
                     <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                      <img
-                        src={
-                          selectedRiderDetail.ProfilePhotoFileID
-                            ? getSecureFileUrl(String(selectedRiderDetail.ProfilePhotoFileID), 'admin')
-                            : '/assets/images/rider_avatar_default_1794775314769.jpg'
-                        }
-                        alt={String(selectedRiderDetail.FullName)}
+                      <RiderProfileAvatar
+                        fileId={selectedRiderDetail.ProfilePhotoFileID}
+                        alt={String(selectedRiderDetail.FullName || rid)}
                         className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#16C5AC] bg-slate-100 shrink-0"
-                        referrerPolicy="no-referrer"
                       />
                       <div className="min-w-0">
                         <h3 className="font-display font-bold text-lg sm:text-xl text-[#102139] break-words">
@@ -3668,7 +4025,7 @@ export default function AdminPanel() {
                           {rid} · {String(selectedRiderDetail.Mobile)} {selectedRiderDetail.Email ? `· ${String(selectedRiderDetail.Email)}` : ''}
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center gap-2 sm:gap-3">
-                          <StatusText value={String(selectedRiderDetail.Status)} />
+                          <StatusText value={detailStatus} />
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${
                               isRiderProfileLocked(selectedRiderDetail)
@@ -3686,10 +4043,22 @@ export default function AdminPanel() {
                             </span>
                           )}
                         </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                          <span>Registered: <b className="text-slate-700 font-mono-num">{formatRiderTimestampDubai(selectedRiderDetail.RegistrationDate || selectedRiderDetail.CreatedAt)}</b></span>
+                          {Boolean(selectedRiderDetail.ApprovedBy) && (
+                            <span>
+                              Reviewed By: <b className="text-slate-700">{String(selectedRiderDetail.ApprovedBy)}</b>
+                              {selectedRiderDetail.ApprovalDate ? ` (${formatRiderTimestampDubai(selectedRiderDetail.ApprovalDate)})` : ''}
+                            </span>
+                          )}
+                          {Boolean(selectedRiderDetail.RejectionReason) && detailStatus === 'REJECTED' && (
+                            <span className="text-red-600 font-semibold">Reason: {String(selectedRiderDetail.RejectionReason)}</span>
+                          )}
+                        </div>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {!isReadOnly && (selectedRiderDetail.Status === 'PENDING' || selectedRiderDetail.Status === 'REJECTED') && (
+                      {!isReadOnly && (detailStatus === 'PENDING' || detailStatus === 'REJECTED') && (
                         <button
                           type="button"
                           disabled={processingApprovalId === `rider-${rid}`}
@@ -3697,18 +4066,19 @@ export default function AdminPanel() {
                             if (processingApprovalId) return;
                             setProcessingApprovalId(`rider-${rid}`);
                             try {
-                              const res = await callFledxApi('approveRider', { RiderID: rid }, 'admin');
+                              const res = await callFledxApi<Record<string, unknown>>('approveRider', { RiderID: rid }, 'admin');
                               notify(res.success, res.message);
                               if (res.success) {
+                                const patched = res.data || { Status: 'APPROVED', RejectionReason: '' };
                                 setRiders((prev) =>
                                   prev.map((row) =>
-                                    String(row.RiderID) === String(rid)
-                                      ? { ...row, Status: 'APPROVED', RejectionReason: '' }
+                                    String(row.RiderID || '').trim().toUpperCase() === rid
+                                      ? { ...row, ...patched, Status: 'APPROVED', RejectionReason: '' }
                                       : row
                                   )
                                 );
-                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED', RejectionReason: '' });
-                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                setSelectedRiderDetail({ ...selectedRiderDetail, ...patched, Status: 'APPROVED', RejectionReason: '' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                   if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                 });
                               }
@@ -3721,7 +4091,7 @@ export default function AdminPanel() {
                           {processingApprovalId === `rider-${rid}` ? 'Saving...' : 'Approve Rider'}
                         </button>
                       )}
-                      {!isReadOnly && selectedRiderDetail.Status === 'PENDING' && (
+                      {!isReadOnly && detailStatus === 'PENDING' && (
                         <button
                           type="button"
                           disabled={processingApprovalId === `rider-${rid}`}
@@ -3729,22 +4099,23 @@ export default function AdminPanel() {
                             if (processingApprovalId) return;
                             setProcessingApprovalId(`rider-${rid}`);
                             try {
-                              const res = await callFledxApi(
+                              const res = await callFledxApi<Record<string, unknown>>(
                                 'rejectRider',
                                 { RiderID: rid, RejectionReason: 'Incomplete profile' },
                                 'admin'
                               );
                               notify(res.success, res.message);
                               if (res.success) {
+                                const patched = res.data || { Status: 'REJECTED', RejectionReason: 'Incomplete profile' };
                                 setRiders((prev) =>
                                   prev.map((row) =>
-                                    String(row.RiderID) === String(rid)
-                                      ? { ...row, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
+                                    String(row.RiderID || '').trim().toUpperCase() === rid
+                                      ? { ...row, ...patched, Status: 'REJECTED', RejectionReason: 'Incomplete profile' }
                                       : row
                                   )
                                 );
-                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'REJECTED', RejectionReason: 'Incomplete profile' });
-                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                setSelectedRiderDetail({ ...selectedRiderDetail, ...patched, Status: 'REJECTED', RejectionReason: 'Incomplete profile' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                   if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                 });
                               }
@@ -3757,7 +4128,7 @@ export default function AdminPanel() {
                           Reject
                         </button>
                       )}
-                      {!isReadOnly && selectedRiderDetail.Status === 'APPROVED' && (
+                      {!isReadOnly && detailStatus === 'APPROVED' && (
                         <button
                           type="button"
                           disabled={processingApprovalId === `rider-${rid}`}
@@ -3765,22 +4136,23 @@ export default function AdminPanel() {
                             if (processingApprovalId) return;
                             setProcessingApprovalId(`rider-${rid}`);
                             try {
-                              const res = await callFledxApi(
+                              const res = await callFledxApi<Record<string, unknown>>(
                                 'suspendRider',
                                 { RiderID: rid, Status: 'SUSPENDED' },
                                 'admin'
                               );
                               notify(res.success, res.message);
                               if (res.success) {
+                                const patched = res.data || { Status: 'SUSPENDED' };
                                 setRiders((prev) =>
                                   prev.map((row) =>
-                                    String(row.RiderID) === String(rid)
-                                      ? { ...row, Status: 'SUSPENDED' }
+                                    String(row.RiderID || '').trim().toUpperCase() === rid
+                                      ? { ...row, ...patched, Status: 'SUSPENDED' }
                                       : row
                                   )
                                 );
-                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'SUSPENDED' });
-                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                setSelectedRiderDetail({ ...selectedRiderDetail, ...patched, Status: 'SUSPENDED' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                   if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                 });
                               }
@@ -3793,7 +4165,7 @@ export default function AdminPanel() {
                           Suspend
                         </button>
                       )}
-                      {!isReadOnly && selectedRiderDetail.Status === 'SUSPENDED' && (
+                      {!isReadOnly && detailStatus === 'SUSPENDED' && (
                         <button
                           type="button"
                           disabled={processingApprovalId === `rider-${rid}`}
@@ -3801,22 +4173,23 @@ export default function AdminPanel() {
                             if (processingApprovalId) return;
                             setProcessingApprovalId(`rider-${rid}`);
                             try {
-                              const res = await callFledxApi(
+                              const res = await callFledxApi<Record<string, unknown>>(
                                 'suspendRider',
                                 { RiderID: rid, Status: 'APPROVED' },
                                 'admin'
                               );
                               notify(res.success, res.message);
                               if (res.success) {
+                                const patched = res.data || { Status: 'APPROVED' };
                                 setRiders((prev) =>
                                   prev.map((row) =>
-                                    String(row.RiderID) === String(rid)
-                                      ? { ...row, Status: 'APPROVED' }
+                                    String(row.RiderID || '').trim().toUpperCase() === rid
+                                      ? { ...row, ...patched, Status: 'APPROVED' }
                                       : row
                                   )
                                 );
-                                setSelectedRiderDetail({ ...selectedRiderDetail, Status: 'APPROVED' });
-                                void callFledxApi('getAdminDashboard', {}, 'admin').then((d) => {
+                                setSelectedRiderDetail({ ...selectedRiderDetail, ...patched, Status: 'APPROVED' });
+                                void callFledxApi('getAdminDashboard', {}, 'admin', { bypassCache: true }).then((d) => {
                                   if (d.success && d.data && typeof d.data === 'object') setDashboard(d.data as Record<string, unknown>);
                                 });
                               }
@@ -3886,6 +4259,7 @@ export default function AdminPanel() {
                                     BikeBrand: String(selectedRiderDetail.BikeBrand || ''),
                                     BikeOwner: String(selectedRiderDetail.BikeOwner || ''),
                                     WorkLocation: String(selectedRiderDetail.WorkLocation || ''),
+                                    BikeNumber: String(selectedRiderDetail.BikeNumber || ''),
                                     ...buildRiderEquipmentFormState(selectedRiderDetail),
                                   }
                             );
@@ -4067,6 +4441,15 @@ export default function AdminPanel() {
                               <option key={o} value={o}>{o}</option>
                             ))}
                           </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-600 mb-1">Bike Number</label>
+                          <input
+                            placeholder="Bike Number / Plate"
+                            value={editingRiderForm.BikeNumber || ''}
+                            onChange={(e) => setEditingRiderForm({ ...editingRiderForm, BikeNumber: e.target.value })}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs"
+                          />
                         </div>
                         <div>
                           <label className="block font-semibold text-slate-600 mb-1">SIM Type</label>
@@ -4263,7 +4646,7 @@ export default function AdminPanel() {
                         </b>
                       </div>
                     </div>
-                    <div className="pt-2 border-t border-slate-200/70 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="pt-2 border-t border-slate-200/70 grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <span className="text-slate-500 block">Bike Brand</span>
                         <b className="text-[#102139]">{String(selectedRiderDetail.BikeBrand || 'Not Set')}</b>
@@ -4271,6 +4654,10 @@ export default function AdminPanel() {
                       <div>
                         <span className="text-slate-500 block">Bike Owner</span>
                         <b className="text-[#102139]">{String(selectedRiderDetail.BikeOwner || 'Not Set')}</b>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Bike Plate / ID (Registration)</span>
+                        <b className="text-[#102139] font-mono-num">{String(selectedRiderDetail.BikeNumber || 'Not Set')}</b>
                       </div>
                     </div>
                   </div>
@@ -5642,14 +6029,35 @@ export default function AdminPanel() {
                     <span>CSV</span>
                   </button>
                   {!isReadOnly && (
-                    <button
-                      type="button"
-                      onClick={() => setBulkImportModule({ name: 'Documents', label: 'Documents & Mulkiya Files' })}
-                      className="px-3.5 h-9 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold flex items-center gap-1.5"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Bulk Upload Documents</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUploadDocModal({
+                            TargetKind: 'RIDER',
+                            RiderID: String(riders[0]?.RiderID || ''),
+                            BikeID: String(bikes[0]?.BikeID || ''),
+                            DocumentType: 'EMIRATES_ID',
+                            ExpiryDate: '',
+                            AdminRemarks: 'Uploaded by Admin',
+                            File: null,
+                            Submitting: false,
+                          })
+                        }
+                        className="px-3.5 h-9 rounded-xl bg-[#102139] text-white text-xs font-bold flex items-center gap-1.5 hover:bg-[#193256]"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-[#16C5AC]" />
+                        <span>Upload Document</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBulkImportModule({ name: 'Documents', label: 'Documents & Mulkiya Files' })}
+                        className="px-3.5 h-9 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Bulk Upload Documents</span>
+                      </button>
+                    </>
                   )}
                   {!isReadOnly && docsViewMode === 'drive_registry' && (
                     <button
@@ -5821,14 +6229,29 @@ export default function AdminPanel() {
                                 <Eye className="w-3.5 h-3.5 text-[#16C5AC]" />
                                 <span>View</span>
                               </button>
-                              <a
-                                href={getSecureFileUrl(fid, 'admin', { download: true })}
-                                download={String(d.FileName || `${fid}`)}
-                                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[#102139] text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-50"
+                              <button
+                                type="button"
+                                disabled={downloadingDocId === fid || !fid}
+                                onClick={async () => {
+                                  if (!fid || downloadingDocId) return;
+                                  setDownloadingDocId(fid);
+                                  try {
+                                    await downloadSecureFile(fid, 'admin', String(d.FileName || fid));
+                                  } catch (err) {
+                                    notify(false, err instanceof Error ? err.message : 'Unable to download document.');
+                                  } finally {
+                                    setDownloadingDocId(null);
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[#102139] text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-50 disabled:opacity-50"
                               >
-                                <Download className="w-3.5 h-3.5" />
-                                <span>Download</span>
-                              </a>
+                                {downloadingDocId === fid ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="w-3.5 h-3.5" />
+                                )}
+                                <span>{downloadingDocId === fid ? 'Downloading...' : 'Download'}</span>
+                              </button>
                               {!isReadOnly && !isRep && (
                                 <button
                                   type="button"
@@ -5848,7 +6271,7 @@ export default function AdminPanel() {
                                 <>
                                   <button
                                     type="button"
-                                    disabled={processingApprovalId === `doc-${d.DocumentID}`}
+                                    disabled={processingApprovalId === `doc-${d.DocumentID}` || processingApprovalId === `doc-rej-${d.DocumentID}`}
                                     onClick={async () => {
                                       const lockKey = `doc-${d.DocumentID}`;
                                       if (processingApprovalId) return;
@@ -5860,20 +6283,21 @@ export default function AdminPanel() {
                                           'admin'
                                         );
                                         notify(res.success, res.message);
-                                        await loadAllAdminData();
+                                        await loadAllAdminData(true);
                                       } finally {
                                         setProcessingApprovalId(null);
                                       }
                                     }}
-                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                                   >
-                                    {processingApprovalId === `doc-${d.DocumentID}` ? 'Saving...' : 'Approve'}
+                                    {processingApprovalId === `doc-${d.DocumentID}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    <span>{processingApprovalId === `doc-${d.DocumentID}` ? 'Saving...' : 'Approve'}</span>
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={processingApprovalId === `doc-${d.DocumentID}`}
+                                    disabled={processingApprovalId === `doc-${d.DocumentID}` || processingApprovalId === `doc-rej-${d.DocumentID}`}
                                     onClick={async () => {
-                                      const lockKey = `doc-${d.DocumentID}`;
+                                      const lockKey = `doc-rej-${d.DocumentID}`;
                                       if (processingApprovalId) return;
                                       setProcessingApprovalId(lockKey);
                                       try {
@@ -5883,14 +6307,15 @@ export default function AdminPanel() {
                                           'admin'
                                         );
                                         notify(res.success, res.message);
-                                        await loadAllAdminData();
+                                        await loadAllAdminData(true);
                                       } finally {
                                         setProcessingApprovalId(null);
                                       }
                                     }}
-                                    className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
+                                    className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                                   >
-                                    Reject
+                                    {processingApprovalId === `doc-rej-${d.DocumentID}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    <span>{processingApprovalId === `doc-rej-${d.DocumentID}` ? 'Rejecting...' : 'Reject'}</span>
                                   </button>
                                 </>
                               )}
@@ -6014,13 +6439,25 @@ export default function AdminPanel() {
                                   Copy URL
                                 </button>
                               )}
-                              <a
-                                href={getSecureFileUrl(fid, 'admin', { download: true })}
-                                download={fileName}
-                                className="font-semibold text-[#102139] hover:underline"
+                              <button
+                                type="button"
+                                disabled={downloadingDocId === fid || !fid}
+                                onClick={async () => {
+                                  if (!fid || downloadingDocId) return;
+                                  setDownloadingDocId(fid);
+                                  try {
+                                    await downloadSecureFile(fid, 'admin', fileName);
+                                  } catch (err) {
+                                    notify(false, err instanceof Error ? err.message : 'Unable to download file.');
+                                  } finally {
+                                    setDownloadingDocId(null);
+                                  }
+                                }}
+                                className="font-semibold text-[#102139] hover:underline inline-flex items-center gap-1 disabled:opacity-50"
                               >
-                                Download
-                              </a>
+                                {downloadingDocId === fid && <Loader2 className="w-3 h-3 animate-spin" />}
+                                <span>{downloadingDocId === fid ? 'Downloading...' : 'Download'}</span>
+                              </button>
                             </td>
                           </tr>
                         );
@@ -7446,9 +7883,10 @@ export default function AdminPanel() {
                                   setProcessingApprovalId(null);
                                 }
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1"
                             >
-                              {processingApprovalId === `req-${r.RequestID}` ? 'Saving...' : 'Approve'}
+                              {processingApprovalId === `req-${r.RequestID}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                              <span>{processingApprovalId === `req-${r.RequestID}` ? 'Saving...' : 'Approve'}</span>
                             </button>
                             <button
                               type="button"
@@ -7464,14 +7902,15 @@ export default function AdminPanel() {
                                     'admin'
                                   );
                                   notify(res.success, res.message);
-                                  await loadAllAdminData();
+                                  await loadAllAdminData(true);
                                 } finally {
                                   setProcessingApprovalId(null);
                                 }
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50"
+                              className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center gap-1"
                             >
-                              Reject
+                              {processingApprovalId === `req-${r.RequestID}` && <Loader2 className="w-3 h-3 animate-spin" />}
+                              <span>Reject</span>
                             </button>
                           </>
                         )}
@@ -7486,9 +7925,13 @@ export default function AdminPanel() {
 
         {/* I. LIVE CHAT MANAGEMENT */}
         {activeTab === 'chat' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-[640px]">
-            <div className="lg:col-span-4 bg-white rounded-xl border border-slate-200 flex flex-col overflow-hidden h-64 lg:h-auto">
-              <div className="p-3 border-b border-slate-200 flex items-center gap-2">
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 overflow-hidden">
+            <div
+              className={`${
+                selectedConversation ? 'hidden lg:flex' : 'flex'
+              } lg:col-span-4 min-h-0 bg-white rounded-xl border border-slate-200 flex-col overflow-hidden`}
+            >
+              <div className="p-3 border-b border-slate-200 flex items-center gap-2 shrink-0">
                 <input
                   type="text"
                   value={chatSearch}
@@ -7499,15 +7942,16 @@ export default function AdminPanel() {
                 />
                 <button
                   type="button"
-                  onClick={() => loadAdminConversations()}
+                  disabled={chatRefreshing}
+                  onClick={() => loadAdminConversations(true)}
                   title="Refresh conversations"
                   aria-label="Refresh conversations"
-                  className="h-9 w-9 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 shrink-0"
+                  className="h-9 w-9 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 shrink-0 disabled:opacity-50"
                 >
-                  <RefreshCw className="w-4 h-4 text-slate-600" />
+                  <RefreshCw className={`w-4 h-4 text-slate-600 ${chatRefreshing ? 'animate-spin' : ''}`} />
                 </button>
               </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
                 {conversations
                   .filter((c) => {
                     const q = chatSearch.trim().toLowerCase();
@@ -7524,9 +7968,10 @@ export default function AdminPanel() {
                   })
                   .map((c) => {
                     const isSelected = normalizeRiderId(selectedChatRiderId) === normalizeRiderId(c.RiderID);
-                    const msgs = (c.messages || []) as Array<Record<string, unknown>>;
+                    const msgs = sortChatMessages((c.messages || []) as Array<Record<string, unknown>>);
                     const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-                    const preview = String(c.lastMessageText || lastMsg?.MessageText || (lastMsg?.AttachmentFileID ? '[Attachment]' : '')).trim();
+                    const preview = String(lastMsg?.MessageText || (lastMsg?.AttachmentFileID ? '[Attachment]' : c.lastMessageText || '')).trim();
+                    const previewTime = formatConversationPreviewTime(lastMsg?.SentAt || c.lastSentAt);
                     const bikeMeta = [c.BikeNumber, c.Project].filter(Boolean).join(' · ');
                     return (
                       <button
@@ -7546,77 +7991,108 @@ export default function AdminPanel() {
                             void callFledxApi('markAdminConversationRead', { RiderID: targetRid }, 'admin');
                           }
                         }}
-                        className={`w-full p-3.5 sm:p-4 text-left hover:bg-slate-50 flex items-center justify-between gap-2 ${
-                          isSelected ? 'bg-slate-100' : ''
+                        className={`w-full p-3.5 text-left hover:bg-slate-50 flex items-start justify-between gap-2 transition-colors ${
+                          isSelected ? 'bg-slate-100 border-l-4 border-[#16C5AC]' : ''
                         }`}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="font-semibold text-sm text-[#102139] truncate">{String(c.RiderName)}</div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-semibold text-sm text-[#102139] truncate">{String(c.RiderName)}</div>
+                            {previewTime && (
+                              <span className="text-[10px] font-mono-num text-slate-400 shrink-0">{previewTime}</span>
+                            )}
+                          </div>
                           <div className="font-mono-num text-xs text-slate-500 truncate">
                             {String(c.RiderID)}{c.RiderMobile ? ` · ${String(c.RiderMobile)}` : ''}
                           </div>
                           {bikeMeta && (
                             <div className="text-[11px] font-medium text-[#0F766E] truncate mt-0.5">{bikeMeta}</div>
                           )}
-                          {preview && (
-                            <div className="text-xs text-slate-500 truncate mt-0.5">{preview}</div>
-                          )}
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <div className="text-xs text-slate-500 truncate">{preview || 'No messages yet'}</div>
+                            {Number(c.unreadCount || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#16C5AC] font-mono-num text-[10px] font-bold text-[#102139] shrink-0">
+                                {String(c.unreadCount)}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        {Number(c.unreadCount || 0) > 0 && (
-                          <span className="px-2 py-0.5 rounded-full bg-[#16C5AC]/15 font-mono-num text-xs font-bold text-[#0F8C7A] shrink-0">
-                            {String(c.unreadCount)} new
-                          </span>
-                        )}
                       </button>
                     );
                   })}
               </div>
             </div>
 
-            <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 flex flex-col overflow-hidden h-[460px] lg:h-auto">
+            <div
+              className={`${
+                selectedConversation ? 'flex' : 'hidden lg:flex'
+              } lg:col-span-8 min-h-0 bg-white rounded-xl border border-slate-200 flex-col overflow-hidden`}
+            >
               {!selectedConversation ? (
                 <div className="flex-1 flex items-center justify-center p-4 text-center text-sm text-slate-500">
                   Select a rider conversation to view messages.
                 </div>
               ) : (
                 <>
-                  <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <div className="font-display font-bold text-sm text-[#102139] truncate">
-                        {String(selectedConversation.RiderName)} ({String(selectedConversation.RiderID)})
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
-                        {Boolean(selectedConversation.RiderMobile) && (
-                          <span className="font-mono-num font-semibold">{String(selectedConversation.RiderMobile)}</span>
-                        )}
-                        {Boolean(selectedConversation.Project) && (
-                          <span>Project: <strong className="text-[#102139]">{String(selectedConversation.Project)}</strong></span>
-                        )}
-                        {Boolean(selectedConversation.WorkLocation) && (
-                          <span>Location: <strong className="text-[#102139]">{String(selectedConversation.WorkLocation)}</strong></span>
-                        )}
-                        {Boolean(selectedConversation.BikeNumber) && (
-                          <span className="font-mono-num">Bike: <strong className="text-[#102139]">{String(selectedConversation.BikeNumber)}</strong></span>
-                        )}
-                        {Boolean(selectedConversation.BikeStatus) && (
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[#102139] font-semibold">
-                            {String(selectedConversation.BikeStatus)}
-                          </span>
-                        )}
+                  <div className="px-3 sm:px-5 py-3 border-b border-slate-200 flex items-start justify-between gap-2 shrink-0 bg-white">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChatRiderId('')}
+                        aria-label="Back to conversations"
+                        className="lg:hidden mt-0.5 w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-[#102139] hover:bg-slate-50 shrink-0"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-display font-bold text-sm text-[#102139] truncate">
+                          {String(selectedConversation.RiderName)} ({String(selectedConversation.RiderID)})
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+                          {Boolean(selectedConversation.RiderMobile) && (
+                            <span className="font-mono-num font-semibold">{String(selectedConversation.RiderMobile)}</span>
+                          )}
+                          {Boolean(selectedConversation.Project) && (
+                            <span>Project: <strong className="text-[#102139]">{String(selectedConversation.Project)}</strong></span>
+                          )}
+                          {Boolean(selectedConversation.WorkLocation) && (
+                            <span>Location: <strong className="text-[#102139]">{String(selectedConversation.WorkLocation)}</strong></span>
+                          )}
+                          {Boolean(selectedConversation.BikeNumber) && (
+                            <span className="font-mono-num">Bike: <strong className="text-[#102139]">{String(selectedConversation.BikeNumber)}</strong></span>
+                          )}
+                          {Boolean(selectedConversation.BikeStatus) && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[#102139] font-semibold">
+                              {String(selectedConversation.BikeStatus)}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                     <span className="text-[11px] font-mono-num text-slate-400 shrink-0">
                       {((selectedConversation.messages || []) as Array<Record<string, unknown>>).length} msgs
                     </span>
                   </div>
-                  <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2.5 bg-[#F5F7FA]">
+                  <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-2 bg-[#EEF2F6]">
                     {((selectedConversation.messages || []) as Array<Record<string, unknown>>).length === 0 ? (
-                      <div className="h-full flex items-center justify-center text-center text-xs text-slate-400 p-4">
+                      <div className="h-full flex items-center justify-center text-center text-xs text-slate-500 p-4">
                         No messages yet with {String(selectedConversation.RiderName)}. Send a reply below to start the conversation.
                       </div>
                     ) : (
-                      ((selectedConversation.messages || []) as Array<Record<string, unknown>>).map((m) => {
+                      sortChatMessages(
+                        (selectedConversation.messages || []) as Array<Record<string, unknown>>
+                      ).map((m, idx, arr) => {
                         const isAdmin = String(m.SenderType || '').toUpperCase() === 'ADMIN';
+                        const isRead = String(m.IsRead || '').toUpperCase() === 'TRUE';
+                        const dateKey = m._optimistic ? formatChatDateKey(Date.now()) : formatChatDateKey(m.SentAt);
+                        const prevDateKey =
+                          idx > 0
+                            ? arr[idx - 1]._optimistic
+                              ? formatChatDateKey(Date.now())
+                              : formatChatDateKey(arr[idx - 1].SentAt)
+                            : '';
+                        const showDateDivider = Boolean(dateKey && dateKey !== prevDateKey);
+                        const timeLabel = m._optimistic ? 'Sending...' : formatChatTime(m.SentAt);
                         const hasLoc =
                           m.MessageType === 'LOCATION' ||
                           (m.Latitude !== null && m.Latitude !== undefined && m.Latitude !== '' && m.Longitude !== null && m.Longitude !== undefined && m.Longitude !== '');
@@ -7626,87 +8102,131 @@ export default function AdminPanel() {
                           String(m.GoogleMapsUrl || '') ||
                           (Number.isFinite(lat) && Number.isFinite(lng) ? `https://www.google.com/maps?q=${lat},${lng}` : '');
                         return (
-                          <div key={String(m.MessageID)} className={`flex ${isAdmin ? 'justify-end' : 'justify-start'}`}>
-                            <div
-                              className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm space-y-2 break-words ${
-                                isAdmin ? 'bg-[#102139] text-white' : 'bg-white border border-slate-200 text-[#102139]'
-                              }`}
-                            >
-                              {Boolean(m.AttachmentFileID) && (
-                                <img
-                                  src={getSecureFileUrl(String(m.AttachmentFileID), 'admin')}
-                                  alt="Attachment"
-                                  className="max-h-48 max-w-full rounded-lg mb-1"
-                                />
-                              )}
-                              {hasLoc && Number.isFinite(lat) && Number.isFinite(lng) && (
-                                <div className={`rounded-xl border p-2.5 space-y-2 ${isAdmin ? 'bg-white/10 border-white/20' : 'bg-emerald-50/70 border-emerald-200'}`}>
-                                  <div className="flex items-center gap-1.5 text-xs font-bold">
-                                    <MapPin className="w-4 h-4 text-[#16C5AC] shrink-0" />
-                                    <span>Shared Rider Location</span>
-                                  </div>
-                                  {Boolean(m.Address) && (
-                                    <p className="text-xs opacity-90 leading-snug">{String(m.Address)}</p>
-                                  )}
-                                  <div className="text-[11px] font-mono-num opacity-80">
-                                    {lat.toFixed(6)}, {lng.toFixed(6)}
-                                  </div>
-                                  <div className="rounded-lg overflow-hidden border border-slate-200 bg-slate-100 h-36">
-                                    <iframe
-                                      title={`Rider location ${String(m.MessageID)}`}
-                                      src={`https://maps.google.com/maps?q=${lat},${lng}&z=15&output=embed`}
-                                      className="w-full h-full border-0"
-                                      loading="lazy"
+                          <React.Fragment key={String(m.MessageID || idx)}>
+                            {showDateDivider && (
+                              <div className="flex justify-center py-1.5">
+                                <span className="px-2.5 py-0.5 rounded-full bg-white/90 border border-slate-200 text-[10px] font-semibold text-slate-600 shadow-2xs">
+                                  {formatChatDateLabel(m._optimistic ? Date.now() : m.SentAt)}
+                                </span>
+                              </div>
+                            )}
+                            <div className={`flex ${isAdmin ? 'justify-end' : 'justify-start'}`}>
+                              <div
+                                className={`max-w-[85%] sm:max-w-[72%] rounded-2xl px-3.5 py-2 text-sm leading-snug space-y-1.5 break-words shadow-2xs ${
+                                  isAdmin
+                                    ? 'bg-[#102139] text-white rounded-br-sm'
+                                    : 'bg-white border border-slate-200 text-[#102139] rounded-bl-sm'
+                                }`}
+                              >
+                                {Boolean(m.AttachmentFileID) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setViewerDoc({
+                                        fileId: String(m.AttachmentFileID),
+                                        title: `Chat Attachment · ${String(selectedConversation.RiderName)}`,
+                                        subtitle: `Sent ${formatChatDateLabel(m.SentAt)} ${formatChatTime(m.SentAt)}`,
+                                      })
+                                    }
+                                    className="block text-left rounded-lg overflow-hidden border border-current/20"
+                                  >
+                                    <SecureFileImage
+                                      fileId={m.AttachmentFileID}
+                                      scope="admin"
+                                      alt="Attachment"
+                                      className="max-h-48 max-w-full rounded-lg"
+                                      hideOnError
                                     />
-                                  </div>
-                                  {mapsUrl && (
-                                    <div className="flex flex-wrap gap-2">
-                                      <a
-                                        href={mapsUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16C5AC] text-[#102139] text-xs font-bold hover:opacity-90"
-                                      >
-                                        <ExternalLink className="w-3.5 h-3.5" />
-                                        <span>Open on Map</span>
-                                      </a>
-                                      <a
-                                        href={`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#102139] text-white text-xs font-semibold hover:opacity-90"
-                                      >
-                                        <Navigation className="w-3.5 h-3.5" />
-                                        <span>Directions</span>
-                                      </a>
+                                    <span className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold underline">
+                                      <Eye className="w-3.5 h-3.5" />
+                                      <span>View Attachment</span>
+                                    </span>
+                                  </button>
+                                )}
+                                {hasLoc && Number.isFinite(lat) && Number.isFinite(lng) && (
+                                  <div className={`rounded-xl border p-2.5 space-y-2 ${isAdmin ? 'bg-white/10 border-white/20' : 'bg-emerald-50/70 border-emerald-200'}`}>
+                                    <div className="flex items-center gap-1.5 text-xs font-bold">
+                                      <MapPin className="w-4 h-4 text-[#16C5AC] shrink-0" />
+                                      <span>Shared Rider Location</span>
                                     </div>
+                                    {Boolean(m.Address) && (
+                                      <p className="text-xs opacity-90 leading-snug">{String(m.Address)}</p>
+                                    )}
+                                    <div className="text-[11px] font-mono-num opacity-80">
+                                      {lat.toFixed(6)}, {lng.toFixed(6)}
+                                    </div>
+                                    <div className="rounded-lg overflow-hidden border border-slate-200 bg-slate-100 h-36">
+                                      <iframe
+                                        title={`Rider location ${String(m.MessageID)}`}
+                                        src={`https://maps.google.com/maps?q=${lat},${lng}&z=15&output=embed`}
+                                        className="w-full h-full border-0"
+                                        loading="lazy"
+                                      />
+                                    </div>
+                                    {mapsUrl && (
+                                      <div className="flex flex-wrap gap-2">
+                                        <a
+                                          href={mapsUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16C5AC] text-[#102139] text-xs font-bold hover:opacity-90"
+                                        >
+                                          <ExternalLink className="w-3.5 h-3.5" />
+                                          <span>Open on Map</span>
+                                        </a>
+                                        <a
+                                          href={`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#102139] text-white text-xs font-semibold hover:opacity-90"
+                                        >
+                                          <Navigation className="w-3.5 h-3.5" />
+                                          <span>Directions</span>
+                                        </a>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                                {Boolean(m.MessageText) && <p className="whitespace-pre-wrap">{String(m.MessageText)}</p>}
+                                <div
+                                  className={`flex items-center gap-1 text-[10px] opacity-70 font-mono-num ${
+                                    isAdmin ? 'justify-end' : 'justify-start'
+                                  }`}
+                                >
+                                  <span>{timeLabel}</span>
+                                  {isAdmin && !m._optimistic && (
+                                    isRead ? (
+                                      <CheckCheck className="w-3.5 h-3.5 text-[#16C5AC]" />
+                                    ) : (
+                                      <Check className="w-3 h-3 opacity-80" />
+                                    )
                                   )}
                                 </div>
-                              )}
-                              {Boolean(m.MessageText) && <p className="whitespace-pre-wrap">{String(m.MessageText)}</p>}
-                              <div className="text-[10px] opacity-65 font-mono-num">
-                                {m._optimistic ? 'Sending...' : String(m.SentAt)}
                               </div>
                             </div>
-                          </div>
+                          </React.Fragment>
                         );
                       })
                     )}
                     <div ref={adminChatEndRef} />
                   </div>
                   {isReadOnly ? (
-                    <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 text-xs text-slate-500">
+                    <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 text-xs text-slate-500 shrink-0">
                       Read-only Viewer account: replying to rider messages requires Admin or Super Admin access.
                     </div>
                   ) : (
-                    <div className="p-2.5 sm:p-3 border-t border-slate-200 flex items-center gap-1.5 sm:gap-2">
+                    <div className="p-2.5 sm:p-3 border-t border-slate-200 bg-white flex items-center gap-1.5 sm:gap-2 shrink-0">
                       <label
                         className={`w-10 h-10 rounded-xl border border-slate-200 flex items-center justify-center hover:bg-slate-50 shrink-0 ${
                           chatSending ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                         }`}
                         title="Attach photo"
                       >
-                        <Paperclip className="w-4 h-4 text-slate-600" />
+                        {chatUploadingFile ? (
+                          <Loader2 className="w-4 h-4 text-[#16C5AC] animate-spin" />
+                        ) : (
+                          <Paperclip className="w-4 h-4 text-slate-600" />
+                        )}
                         <input
                           type="file"
                           accept="image/*"
@@ -7741,7 +8261,7 @@ export default function AdminPanel() {
                         aria-label="Reply"
                         className="px-3 sm:px-4 h-10 rounded-xl bg-[#16C5AC] text-[#102139] font-semibold text-sm flex items-center gap-1.5 shrink-0 disabled:opacity-50"
                       >
-                        <Send className="w-4 h-4" />
+                        {chatSending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                         <span className="hidden min-[380px]:inline">{chatSending ? 'Sending...' : 'Reply'}</span>
                       </button>
                     </div>
@@ -9018,11 +9538,12 @@ export default function AdminPanel() {
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="flex items-center gap-3 min-w-0">
                         {em.RiderPhotoFileID ? (
-                          <img
-                            src={getSecureFileUrl(String(em.RiderPhotoFileID), 'admin')}
+                          <SecureFileImage
+                            fileId={em.RiderPhotoFileID}
+                            scope="admin"
+                            fallbackSrc={DEFAULT_RIDER_AVATAR}
                             alt="Rider"
                             className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0"
-                            referrerPolicy="no-referrer"
                           />
                         ) : (
                           <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 font-bold shrink-0">
@@ -9064,15 +9585,28 @@ export default function AdminPanel() {
                         </div>
                         <button
                           type="button"
-                          onClick={() =>
-                            setPreviewMedia({
-                              url: getSecureFileUrl(String(em.MediaFileID), 'admin'),
-                              mimeType: String(em.MediaType || 'image/jpeg'),
-                            })
-                          }
-                          className="px-3 py-1.5 bg-[#102139] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5"
+                          disabled={loadingMediaId === String(em.MediaFileID)}
+                          onClick={async () => {
+                            const mediaId = String(em.MediaFileID);
+                            const mime = String(em.MediaType || 'image/jpeg');
+                            if (!isUsingAppsScriptBackend()) {
+                              setPreviewMedia({ url: getSecureFileUrl(mediaId, 'admin'), mimeType: mime });
+                              return;
+                            }
+                            setLoadingMediaId(mediaId);
+                            try {
+                              const blobUrl = await fetchSecureFileBlobUrl(mediaId, 'admin');
+                              setPreviewMedia({ url: blobUrl, mimeType: mime });
+                            } catch (err) {
+                              notify(false, err instanceof Error ? err.message : 'Unable to load emergency media.');
+                            } finally {
+                              setLoadingMediaId(null);
+                            }
+                          }}
+                          className="px-3 py-1.5 bg-[#102139] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
                         >
-                          View / Play Media
+                          {loadingMediaId === String(em.MediaFileID) && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#16C5AC]" />}
+                          <span>{loadingMediaId === String(em.MediaFileID) ? 'Loading...' : 'View / Play Media'}</span>
                         </button>
                       </div>
                     ) : (
@@ -11334,9 +11868,208 @@ export default function AdminPanel() {
                 <button
                   type="submit"
                   disabled={!replaceDocFile || processingApprovalId === `replace-${replaceDocModal.DocumentID}`}
-                  className="px-5 h-10 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold disabled:opacity-50"
+                  className="px-5 h-10 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  {processingApprovalId === `replace-${replaceDocModal.DocumentID}` ? 'Uploading...' : 'Replace & Save History'}
+                  {processingApprovalId === `replace-${replaceDocModal.DocumentID}` && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{processingApprovalId === `replace-${replaceDocModal.DocumentID}` ? 'Uploading...' : 'Replace & Save History'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {uploadDocModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md overflow-hidden shadow-2xl border border-slate-200">
+            <div className="bg-[#102139] text-white px-5 py-3.5 flex items-center justify-between">
+              <h3 className="font-display font-bold text-sm">Upload Document for Rider / Bike</h3>
+              <button
+                type="button"
+                disabled={uploadDocModal.Submitting}
+                onClick={() => setUploadDocModal(null)}
+                className="text-slate-300 hover:text-white disabled:opacity-40"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!uploadDocModal.File || uploadDocModal.Submitting) return;
+                if (uploadDocModal.TargetKind === 'RIDER' && !uploadDocModal.RiderID.trim()) {
+                  notify(false, 'Please select a Rider.');
+                  return;
+                }
+                if (uploadDocModal.TargetKind === 'BIKE' && !uploadDocModal.BikeID.trim()) {
+                  notify(false, 'Please select a Bike.');
+                  return;
+                }
+                setUploadDocModal((prev) => (prev ? { ...prev, Submitting: true } : null));
+                try {
+                  const enc = await fileToBase64(uploadDocModal.File);
+                  const res = await callFledxApi(
+                    'replaceDocument',
+                    {
+                      DocumentID: '',
+                      DocumentType: uploadDocModal.DocumentType,
+                      RiderID: uploadDocModal.TargetKind === 'RIDER' ? uploadDocModal.RiderID.trim() : '',
+                      BikeID: uploadDocModal.TargetKind === 'BIKE' ? uploadDocModal.BikeID.trim() : '',
+                      FileName: enc.fileName,
+                      MimeType: enc.mimeType,
+                      Base64Data: enc.base64,
+                      ExpiryDate: uploadDocModal.ExpiryDate,
+                      AdminRemarks: uploadDocModal.AdminRemarks || 'Uploaded by Admin',
+                    },
+                    'admin'
+                  );
+                  notify(res.success, res.message);
+                  if (res.success) {
+                    setUploadDocModal(null);
+                    await loadAllAdminData(true);
+                  }
+                } catch (err) {
+                  notify(false, err instanceof Error ? err.message : 'Document upload failed.');
+                } finally {
+                  setUploadDocModal((prev) => (prev ? { ...prev, Submitting: false } : null));
+                }
+              }}
+              className="p-5 space-y-3"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                {(['RIDER', 'BIKE'] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() =>
+                      setUploadDocModal((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              TargetKind: kind,
+                              DocumentType: kind === 'BIKE' ? 'MULKIYA' : prev.DocumentType === 'MULKIYA' ? 'EMIRATES_ID' : prev.DocumentType,
+                            }
+                          : null
+                      )
+                    }
+                    className={`h-9 rounded-xl text-xs font-bold border ${
+                      uploadDocModal.TargetKind === kind
+                        ? 'bg-[#102139] text-white border-[#102139]'
+                        : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {kind === 'RIDER' ? 'Rider Document' : 'Bike Mulkiya'}
+                  </button>
+                ))}
+              </div>
+
+              {uploadDocModal.TargetKind === 'RIDER' ? (
+                <div>
+                  <label className="block text-xs font-bold text-[#102139] mb-1">Select Rider *</label>
+                  <select
+                    required
+                    value={uploadDocModal.RiderID}
+                    onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, RiderID: e.target.value } : null))}
+                    className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold"
+                  >
+                    <option value="">-- Choose Rider --</option>
+                    {riders.map((r) => (
+                      <option key={String(r.RiderID)} value={String(r.RiderID)}>
+                        {String(r.RiderID)} · {String(r.FullName)} ({String(r.Mobile)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-bold text-[#102139] mb-1">Select Bike *</label>
+                  <select
+                    required
+                    value={uploadDocModal.BikeID}
+                    onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, BikeID: e.target.value } : null))}
+                    className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold"
+                  >
+                    <option value="">-- Choose Bike --</option>
+                    {bikes.map((b) => (
+                      <option key={String(b.BikeID)} value={String(b.BikeID)}>
+                        {String(b.RegistrationNumber || b.BikeID)} · {String(b.BikeBrand)} ({String(b.BikeID)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-[#102139] mb-1">Document Type *</label>
+                <select
+                  value={uploadDocModal.DocumentType}
+                  onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, DocumentType: e.target.value } : null))}
+                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold"
+                >
+                  {uploadDocModal.TargetKind === 'BIKE' ? (
+                    <>
+                      <option value="MULKIYA">Mulkiya (Bike Registration)</option>
+                      <option value="OTHER">Other Bike Document</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="EMIRATES_ID">Emirates ID</option>
+                      <option value="DRIVING_LICENCE">Driving Licence</option>
+                      <option value="PASSPORT">Passport</option>
+                      <option value="OTHER">Other Rider Document</option>
+                    </>
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#102139] mb-1">Document File (PDF or Image) *</label>
+                <input
+                  type="file"
+                  required
+                  accept="image/*,.pdf"
+                  onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, File: e.target.files?.[0] || null } : null))}
+                  className="w-full text-xs pt-1"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#102139] mb-1">Expiry Date (Optional)</label>
+                <input
+                  type="date"
+                  value={uploadDocModal.ExpiryDate}
+                  onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, ExpiryDate: e.target.value } : null))}
+                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#102139] mb-1">Remarks</label>
+                <input
+                  type="text"
+                  value={uploadDocModal.AdminRemarks}
+                  onChange={(e) => setUploadDocModal((prev) => (prev ? { ...prev, AdminRemarks: e.target.value } : null))}
+                  placeholder="Visible in Rider App"
+                  className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={uploadDocModal.Submitting}
+                  onClick={() => setUploadDocModal(null)}
+                  className="px-4 h-10 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!uploadDocModal.File || uploadDocModal.Submitting}
+                  className="px-5 h-10 rounded-xl bg-[#16C5AC] text-[#102139] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {uploadDocModal.Submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{uploadDocModal.Submitting ? 'Uploading...' : 'Upload & Publish'}</span>
                 </button>
               </div>
             </form>

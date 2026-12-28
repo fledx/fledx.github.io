@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   X,
   Download,
+  Loader2,
   Printer,
   Share2,
   CheckCircle,
@@ -47,16 +48,26 @@ export const FineInvoiceModal: React.FC<FineInvoiceModalProps> = ({
   };
 
   const handleShare = async () => {
+    const shareText = `FLEDX Fine Invoice ${viewModel.invoiceNumber}\nFine #: ${viewModel.fineNumber}\nRider: ${viewModel.riderFullName} (${viewModel.riderId})\nPlate: ${viewModel.plateNumber}\nPayable: ${viewModel.totalAmountAfterDiscount.toFixed(2)} AED\nStatus: ${viewModel.fledxPaymentStatus}`;
     try {
+      setSharing(true);
       if (navigator.share) {
-        setSharing(true);
-        await navigator.share({
-          title: `FLEDX Invoice ${viewModel.invoiceNumber}`,
-          text: `Traffic Fine Invoice for ${viewModel.fineNumber} - Total ${viewModel.totalAmountAfterDiscount.toFixed(2)} AED`,
-          url: window.location.origin + pdfViewUrl,
-        });
+        await navigator.share(
+          isUsingAppsScriptBackend()
+            ? {
+                title: `FLEDX Invoice ${viewModel.invoiceNumber}`,
+                text: shareText,
+              }
+            : {
+                title: `FLEDX Invoice ${viewModel.invoiceNumber}`,
+                text: `Traffic Fine Invoice for ${viewModel.fineNumber} - Total ${viewModel.totalAmountAfterDiscount.toFixed(2)} AED`,
+                url: window.location.origin + pdfViewUrl,
+              }
+        );
       } else {
-        await navigator.clipboard.writeText(window.location.origin + pdfViewUrl);
+        await navigator.clipboard.writeText(
+          isUsingAppsScriptBackend() ? shareText : window.location.origin + pdfViewUrl
+        );
         setCopiedLink(true);
         setTimeout(() => setCopiedLink(false), 2500);
       }
@@ -116,9 +127,10 @@ export const FineInvoiceModal: React.FC<FineInvoiceModalProps> = ({
             <button
               onClick={handleShare}
               disabled={sharing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition disabled:opacity-50"
             >
-              <Share2 className="w-4 h-4" /> {copiedLink ? 'Link Copied' : 'Share'}
+              {sharing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Share2 className="w-4 h-4" />}
+              {copiedLink ? 'Copied' : sharing ? 'Sharing...' : 'Share'}
             </button>
             <button
               onClick={onClose}

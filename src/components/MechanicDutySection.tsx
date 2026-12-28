@@ -277,19 +277,25 @@ export function MechanicDutyCard({
                 <button
                   type="button"
                   data-testid="cancel-end-duty-button"
+                  disabled={submitting !== null}
                   onClick={() => setShowEndConfirm(false)}
-                  className="flex-1 min-h-11 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-[#102139] font-bold text-xs hover:bg-slate-50"
+                  className="flex-1 min-h-11 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-[#102139] font-bold text-xs hover:bg-slate-50 disabled:opacity-50"
                 >
                   {t.confirmEndDutyCancel}
                 </button>
                 <button
                   type="button"
                   data-testid="confirm-end-duty-button"
+                  disabled={submitting !== null}
                   onClick={handleConfirmEnd}
-                  className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-red-600 text-white font-bold text-xs hover:bg-red-700 flex items-center justify-center gap-1.5"
+                  className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-red-600 text-white font-bold text-xs hover:bg-red-700 flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>{t.confirmEndDutyConfirm}</span>
+                  {submitting === 'END' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>{submitting === 'END' ? t.endingDutyBtn : t.confirmEndDutyConfirm}</span>
                 </button>
               </div>
             </div>

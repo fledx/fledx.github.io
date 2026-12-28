@@ -124,14 +124,48 @@ export const MODULE_INVALIDATION_MAP: Record<string, string[]> = {
   Settings: ['getSettings', 'getAdminDashboard'],
 };
 
+const ACTION_INVALIDATION_NORMALIZED_MAP: Record<string, string[]> = Object.fromEntries(
+  Object.entries(ACTION_INVALIDATION_MAP).map(([k, v]) => [k.toLowerCase(), v])
+);
+const MODULE_INVALIDATION_NORMALIZED_MAP: Record<string, string[]> = Object.fromEntries(
+  Object.entries(MODULE_INVALIDATION_MAP).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+function normalizeActionOrModuleKey(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[\s_-]+/g, '')
+    .toLowerCase();
+}
+
 export function getTargetedInvalidationActions(action?: string, moduleName?: string): string[] | undefined {
   const cleanAction = String(action || '').trim();
-  if (cleanAction && ACTION_INVALIDATION_MAP[cleanAction]) {
-    return ACTION_INVALIDATION_MAP[cleanAction];
+  if (cleanAction) {
+    if (ACTION_INVALIDATION_MAP[cleanAction]) return ACTION_INVALIDATION_MAP[cleanAction];
+    const lower = cleanAction.toLowerCase();
+    if (ACTION_INVALIDATION_NORMALIZED_MAP[lower]) return ACTION_INVALIDATION_NORMALIZED_MAP[lower];
+    const compact = normalizeActionOrModuleKey(cleanAction);
+    if (ACTION_INVALIDATION_NORMALIZED_MAP[compact]) return ACTION_INVALIDATION_NORMALIZED_MAP[compact];
+    const alias: Record<string, string> = {
+      add_rider: 'adminaddrider',
+      add_rider_v2: 'adminaddrider',
+      update_rider: 'adminupdaterider',
+      set_rider_account_status: 'adminsetrideraccountstatus',
+      reactivate_rider: 'suspendrider',
+    };
+    if (alias[lower] && ACTION_INVALIDATION_NORMALIZED_MAP[alias[lower]]) {
+      return ACTION_INVALIDATION_NORMALIZED_MAP[alias[lower]];
+    }
   }
   const cleanModule = String(moduleName || '').trim();
-  if (cleanModule && MODULE_INVALIDATION_MAP[cleanModule]) {
-    return MODULE_INVALIDATION_MAP[cleanModule];
+  if (cleanModule) {
+    if (MODULE_INVALIDATION_MAP[cleanModule]) return MODULE_INVALIDATION_MAP[cleanModule];
+    const lowerMod = cleanModule.toLowerCase();
+    if (MODULE_INVALIDATION_NORMALIZED_MAP[lowerMod]) return MODULE_INVALIDATION_NORMALIZED_MAP[lowerMod];
+    const compactMod = normalizeActionOrModuleKey(cleanModule);
+    for (const [k, v] of Object.entries(MODULE_INVALIDATION_MAP)) {
+      if (normalizeActionOrModuleKey(k) === compactMod) return v;
+    }
   }
   return undefined;
 }

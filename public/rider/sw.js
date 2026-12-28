@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fledx-pwa-rider-v8';
+const CACHE_NAME = 'fledx-pwa-rider-v9';
 const STATIC_PRECACHE = [
   '/offline.html',
   '/rider/icons/rider-192.png',
@@ -33,9 +33,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept or cache API calls, auth, manifests, service workers, or dev bundler modules
+  // Never intercept or cache API calls, auth, private files, manifests, service workers, or dev bundler modules
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/auth/') ||
+    url.pathname.includes('/files/') ||
+    url.searchParams.has('token') ||
     url.pathname.endsWith('/sw.js') ||
     url.pathname === '/sw.js' ||
     url.pathname === '/dev-sw.js' ||

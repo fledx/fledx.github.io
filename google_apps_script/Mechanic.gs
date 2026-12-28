@@ -186,68 +186,59 @@ function handleGetMechanicDashboard_(payload) {
 
 function handleGetMechanicJobs_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
-  var data = sheet.getDataRange().getValues();
-  var mechId = ctx.mechanic.MechanicID;
+  ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_JOBS);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_JOBS);
   var jobs = [];
-
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === mechId) {
-      jobs.push({
-        JobID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        BikeID: data[i][3],
-        RegistrationNumber: data[i][4],
-        RiderID: data[i][5],
-        RiderName: data[i][6],
-        IssueSummary: data[i][7],
-        AdminInstructions: data[i][8],
-        Status: data[i][9],
-        RepairNotes: data[i][10],
-        PhotoFileIDs: data[i][11],
-        LaborCost: data[i][12],
-        PartsCost: data[i][13],
-        OilCost: data[i][14],
-        TotalInvoice: data[i][15],
-        InvoiceNotes: data[i][16],
-        AssignedDate: data[i][17],
-        CompletedDate: data[i][18],
-        CreatedAt: data[i][19]
-      });
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId) {
+      var copy = {};
+      for (var k in rows[i]) {
+        if (Object.prototype.hasOwnProperty.call(rows[i], k) && k !== '_rowIndex') {
+          copy[k] = rows[i][k];
+        }
+      }
+      jobs.push(copy);
     }
   }
-  return jsonOk_('Mechanic jobs loaded.', jobs);
+  return jsonOk_('Mechanic jobs loaded.', jobs.reverse());
 }
 
 function handleMechanicUpdateJob_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Jobs') || ss.insertSheet('Mechanic_Jobs');
-  var data = sheet.getDataRange().getValues();
-  var jobId = String(payload.JobID || '').trim();
-
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]) === jobId) {
-      if (String(data[i][1]).toUpperCase() !== ctx.mechanic.MechanicID) {
-        return jsonErr_('FORBIDDEN: This repair job belongs to another mechanic.');
-      }
-      var row = i + 1;
-      if (payload.Status) sheet.getRange(row, 10).setValue(payload.Status);
-      if (payload.RepairNotes !== undefined) sheet.getRange(row, 11).setValue(payload.RepairNotes);
-      if (payload.LaborCost !== undefined) sheet.getRange(row, 13).setValue(payload.LaborCost);
-      if (payload.PartsCost !== undefined) sheet.getRange(row, 14).setValue(payload.PartsCost);
-      if (payload.OilCost !== undefined) sheet.getRange(row, 15).setValue(payload.OilCost);
-      var total = (Number(payload.LaborCost || 0) + Number(payload.PartsCost || 0) + Number(payload.OilCost || 0));
-      sheet.getRange(row, 16).setValue(total);
-      if (payload.Status === 'COMPLETED') {
-        sheet.getRange(row, 19).setValue(new Date().toISOString());
-      }
-      return jsonOk_('Job updated successfully.', { JobID: jobId, Status: payload.Status });
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_JOBS);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var jobId = String(payload.JobID || '').trim();
+    if (!jobId) return jsonErr_('JobID is required.');
+    var job = findRowObj_(FLEDX_SHEETS.MECHANIC_JOBS, 'JobID', jobId);
+    if (!job) return jsonErr_('Job order not found.');
+    if (String(job.MechanicID || '').trim().toUpperCase() !== mechId) {
+      return jsonErr_('FORBIDDEN: This repair job belongs to another mechanic.');
     }
-  }
-  return jsonErr_('Job order not found.');
+
+    var nextStatus = payload.Status ? String(payload.Status).trim().toUpperCase() : String(job.Status || 'ASSIGNED').trim().toUpperCase();
+    var labor = payload.LaborCost !== undefined ? Number(payload.LaborCost || 0) : Number(job.LaborCost || 0);
+    var parts = payload.PartsCost !== undefined ? Number(payload.PartsCost || 0) : Number(job.PartsCost || 0);
+    var oil = payload.OilCost !== undefined ? Number(payload.OilCost || 0) : Number(job.OilCost || 0);
+    var total = Math.round((labor + parts + oil) * 100) / 100;
+
+    var updates = {
+      Status: nextStatus,
+      LaborCost: labor,
+      PartsCost: parts,
+      OilCost: oil,
+      TotalInvoice: total
+    };
+    if (payload.RepairNotes !== undefined) updates.RepairNotes = String(payload.RepairNotes || '').trim();
+    if (payload.InvoiceNotes !== undefined) updates.InvoiceNotes = String(payload.InvoiceNotes || '').trim();
+    if (nextStatus === 'COMPLETED') {
+      updates.CompletedDate = nowDubai_();
+    }
+    updateRowObj_(FLEDX_SHEETS.MECHANIC_JOBS, job._rowIndex, updates);
+    logActivity_('MECHANIC', mechId, 'UPDATE_JOB', 'Updated job ' + jobId + ' to ' + nextStatus);
+    return jsonOk_('Job updated successfully.', findRowObj_(FLEDX_SHEETS.MECHANIC_JOBS, 'JobID', jobId));
+  });
 }
 
 function handleMechanicCheckIn_(payload) {
@@ -344,49 +335,54 @@ function handleMechanicBreakToggle_(payload) {
 
 function handleMechanicRequestOvertime_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime') || ss.insertSheet('Mechanic_Overtime');
-  var otId = 'OT-' + Date.now();
-  sheet.appendRow([
-    otId,
-    ctx.mechanic.MechanicID,
-    ctx.mechanic.FullName || '',
-    payload.Date || new Date().toISOString().slice(0, 10),
-    payload.StartTime || '',
-    payload.EndTime || '',
-    Number(payload.TotalHours || 2),
-    payload.Reason || '',
-    'PENDING',
-    '',
-    '',
-    '',
-    new Date().toISOString()
-  ]);
-  return jsonOk_('Overtime request submitted for admin approval.', { OvertimeID: otId });
+  return withLock_(function () {
+    ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_OVERTIME);
+    var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+    var otId = generateId_('OT');
+    var rec = {
+      OvertimeID: otId,
+      MechanicID: mechId,
+      MechanicName: String(ctx.mechanic.FullName || ''),
+      Date: String(payload.Date || todayDubai_()).slice(0, 10),
+      StartTime: String(payload.StartTime || '').trim(),
+      EndTime: String(payload.EndTime || '').trim(),
+      TotalHours: Number(payload.TotalHours || 2),
+      Reason: String(payload.Reason || '').trim(),
+      ApprovalStatus: 'PENDING',
+      ReviewedBy: '',
+      ReviewedAt: '',
+      AdminRemarks: '',
+      CreatedAt: nowDubai_()
+    };
+    appendRowObj_(FLEDX_SHEETS.MECHANIC_OVERTIME, rec);
+    logActivity_('MECHANIC', mechId, 'OVERTIME_REQUEST', 'Submitted overtime request ' + otId);
+    return jsonOk_('Overtime request submitted for admin approval.', rec);
+  });
 }
 
 function handleGetMechanicAttendance_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Attendance');
-  if (!sheet) return jsonOk_('Attendance loaded.', []);
-  var data = sheet.getDataRange().getValues();
+  ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_ATTENDANCE);
   var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId) {
       logs.push({
-        AttendanceID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        Date: data[i][3],
-        CheckInTime: data[i][4],
-        CheckOutTime: data[i][5],
-        DutyHours: data[i][8],
-        Status: data[i][9]
+        AttendanceID: rows[i].AttendanceID,
+        MechanicID: rows[i].MechanicID,
+        MechanicName: rows[i].MechanicName,
+        Date: String(rows[i].Date || '').slice(0, 10),
+        CheckInTime: rows[i].CheckInTime,
+        CheckOutTime: rows[i].CheckOutTime,
+        BreakStartTime: rows[i].BreakStartTime || '',
+        BreakEndTime: rows[i].BreakEndTime || '',
+        DutyHours: Number(rows[i].DutyHours || 0),
+        Status: String(rows[i].Status || '')
       });
     }
   }
-  return jsonOk_('Attendance loaded.', logs);
+  return jsonOk_('Attendance loaded.', logs.reverse());
 }
 
 function handleAdminGetMechanicDutyRecords_(payload) {
@@ -415,28 +411,27 @@ function handleAdminGetMechanicDutyRecords_(payload) {
 
 function handleGetMechanicOvertime_(payload) {
   var ctx = requireMechanicSession_(payload);
-  var ss = getSpreadsheet_();
-  var sheet = ss.getSheetByName('Mechanic_Overtime');
-  if (!sheet) return jsonOk_('Overtime loaded.', []);
-  var data = sheet.getDataRange().getValues();
+  ensureSheetWithHeaders_(FLEDX_SHEETS.MECHANIC_OVERTIME);
+  var mechId = String(ctx.mechanic.MechanicID || '').trim().toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.MECHANIC_OVERTIME);
   var logs = [];
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][1]).toUpperCase() === ctx.mechanic.MechanicID) {
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i].MechanicID || '').trim().toUpperCase() === mechId) {
       logs.push({
-        OvertimeID: data[i][0],
-        MechanicID: data[i][1],
-        MechanicName: data[i][2],
-        Date: data[i][3],
-        StartTime: data[i][4],
-        EndTime: data[i][5],
-        TotalHours: data[i][6],
-        Reason: data[i][7],
-        ApprovalStatus: data[i][8],
-        AdminRemarks: data[i][11]
+        OvertimeID: rows[i].OvertimeID,
+        MechanicID: rows[i].MechanicID,
+        MechanicName: rows[i].MechanicName,
+        Date: String(rows[i].Date || '').slice(0, 10),
+        StartTime: rows[i].StartTime,
+        EndTime: rows[i].EndTime,
+        TotalHours: Number(rows[i].TotalHours || 0),
+        Reason: rows[i].Reason,
+        ApprovalStatus: rows[i].ApprovalStatus || 'PENDING',
+        AdminRemarks: rows[i].AdminRemarks || ''
       });
     }
   }
-  return jsonOk_('Overtime loaded.', logs);
+  return jsonOk_('Overtime loaded.', logs.reverse());
 }
 
 function parseDutyTimestampMsGas_(val, fallbackDate, fallbackTime) {

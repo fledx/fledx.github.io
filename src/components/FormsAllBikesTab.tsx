@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   Bike,
   History,
+  Loader2,
   RefreshCw,
   Search,
   Wrench,
@@ -18,6 +19,7 @@ import {
 
 interface FormsAllBikesTabProps {
   parkingLocations: string[];
+  fallbackBikes?: Array<Record<string, unknown>>;
   onInventoryChanged?: () => void;
 }
 
@@ -36,6 +38,7 @@ const DAMAGE_AREA_OPTIONS = [
 
 export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
   parkingLocations,
+  fallbackBikes = [],
   onInventoryChanged,
 }) => {
   const { t, isRtl } = useFledxLanguage();
@@ -78,7 +81,68 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
   const [damageNextStatus, setDamageNextStatus] = useState('DAMAGED');
   const [submitting, setSubmitting] = useState(false);
 
-  const loadInventory = useCallback(async () => {
+  const buildFallbackItems = useCallback(
+    (rawRows: Array<Record<string, unknown>>): CompleteBikeInventoryItem[] => {
+      const q = search.trim().toLowerCase();
+      return rawRows
+        .map((b): CompleteBikeInventoryItem => {
+          const st = String(b.BikeStatus || 'AVAILABLE').trim().toUpperCase() || 'AVAILABLE';
+          return {
+            BikeID: String(b.BikeID || ''),
+            RegistrationNumber: String(b.RegistrationNumber || ''),
+            BikeBrand: String(b.BikeBrand || ''),
+            BikeModel: String(b.BikeModel || ''),
+            BikeOwner: String(b.BikeOwner || ''),
+            WorkLocation: String(b.WorkLocation || ''),
+            ParkingLocation: String(b.ParkingLocation || ''),
+            CurrentKM: Number(b.CurrentKM || 0),
+            BikeStatus: st,
+            CurrentRiderID: String(b.CurrentRiderID || ''),
+            CurrentRiderName: String(b.CurrentRiderName || ''),
+            CurrentRiderMobile: String(b.CurrentRiderMobile || ''),
+            Project: String(b.Project || ''),
+            DamageStatus: 'NONE',
+            DamageCount: 0,
+            LatestDamageDetails: '',
+            CurrentMechanicID: '',
+            CurrentMechanicName: '',
+            CurrentRepairWork: '',
+            LastServiceDate: '',
+            LastServiceKM: null,
+            MulkiyaExpiry: String(b.MulkiyaExpiry || ''),
+            MulkiyaStatus: 'VALID',
+            HistoryCount: 0,
+            HandoverCount: 0,
+            ReceivingCount: 0,
+            RepairCount: 0,
+            TransferCount: 0,
+            History: [],
+            Handovers: [],
+            Receivings: [],
+            Damages: [],
+            Repairs: [],
+            Transfers: [],
+            Inspections: [],
+            OilChanges: [],
+          };
+        })
+        .filter((it) => {
+          if (filterStatus !== 'all' && it.BikeStatus !== filterStatus) return false;
+          if (filterBrand !== 'all' && it.BikeBrand !== filterBrand) return false;
+          if (filterOwner !== 'all' && it.BikeOwner !== filterOwner) return false;
+          if (filterLocation !== 'all' && it.WorkLocation !== filterLocation) return false;
+          if (filterParking !== 'all' && it.ParkingLocation !== filterParking) return false;
+          if (q) {
+            const hay = `${it.BikeID} ${it.RegistrationNumber} ${it.BikeBrand} ${it.CurrentRiderID} ${it.CurrentRiderName}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+    },
+    [search, filterStatus, filterBrand, filterOwner, filterLocation, filterParking]
+  );
+
+  const loadInventory = useCallback(async (bypassCache = false) => {
     setLoading(true);
     setErrorMsg('');
     try {
@@ -100,16 +164,46 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
             mechanic: filterMechanic,
           },
         },
-        'forms'
+        'forms',
+        bypassCache ? { bypassCache: true } : undefined
       );
-      if (!res.success || !res.data) {
-        setErrorMsg(res.message || 'Failed to load bike inventory.');
+      if (res.success && res.data && Array.isArray(res.data.items)) {
+        if (res.data.items.length === 0 && fallbackBikes.length > 0 && !search && filterStatus === 'all') {
+          setItems(buildFallbackItems(fallbackBikes));
+        } else {
+          setItems(res.data.items);
+        }
+        if (res.data.facets) setFacets(res.data.facets);
         return;
       }
-      setItems(res.data.items || []);
-      if (res.data.facets) setFacets(res.data.facets);
+      // Fallback to searchBikes if complete inventory endpoint failed or timed out
+      const fbRes = await callFledxApi<Array<Record<string, unknown>>>(
+        'searchBikes',
+        { query: search },
+        'forms',
+        bypassCache ? { bypassCache: true } : undefined
+      );
+      const fbSource = fbRes.success && Array.isArray(fbRes.data) ? fbRes.data : fallbackBikes;
+      if (fbSource.length > 0) {
+        setItems(buildFallbackItems(fbSource));
+        setFacets({
+          locations: Array.from(new Set(fbSource.map((b) => String(b.WorkLocation || '')).filter(Boolean))).sort(),
+          parkings: Array.from(new Set(fbSource.map((b) => String(b.ParkingLocation || '')).filter(Boolean))).sort(),
+          projects: [],
+          brands: Array.from(new Set(fbSource.map((b) => String(b.BikeBrand || '')).filter(Boolean))).sort(),
+          owners: Array.from(new Set(fbSource.map((b) => String(b.BikeOwner || '')).filter(Boolean))).sort(),
+          statuses: Array.from(new Set(fbSource.map((b) => String(b.BikeStatus || 'AVAILABLE').toUpperCase()).filter(Boolean))).sort(),
+          mechanics: [],
+        });
+      } else {
+        setErrorMsg(res.message || 'Failed to load bike inventory.');
+      }
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : 'Unable to fetch inventory.');
+      if (fallbackBikes.length > 0) {
+        setItems(buildFallbackItems(fallbackBikes));
+      } else {
+        setErrorMsg(e instanceof Error ? e.message : 'Unable to fetch inventory.');
+      }
     } finally {
       setLoading(false);
     }
@@ -123,6 +217,8 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
     filterStatus,
     filterDamage,
     filterMechanic,
+    fallbackBikes,
+    buildFallbackItems,
   ]);
 
   useEffect(() => {
@@ -237,11 +333,12 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void loadInventory()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#102139] text-white text-xs font-semibold hover:bg-[#1a3357]"
+              disabled={loading}
+              onClick={() => void loadInventory(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#102139] text-white text-xs font-semibold hover:bg-[#1a3357] disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              {t('common.refresh')}
+              <span>{loading ? t('common.loading') : t('common.refresh')}</span>
             </button>
           </div>
         </div>
@@ -537,8 +634,11 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
               />
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setTransferBike(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold">{t('common.cancel')}</button>
-              <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-[#102139] text-white text-xs font-bold">{t('forms.transferSubmit')}</button>
+              <button type="button" disabled={submitting} onClick={() => setTransferBike(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold disabled:opacity-40">{t('common.cancel')}</button>
+              <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-[#102139] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50">
+                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#16C5AC]" />}
+                <span>{submitting ? 'Transferring...' : t('forms.transferSubmit')}</span>
+              </button>
             </div>
           </form>
         </div>
@@ -604,8 +704,11 @@ export const FormsAllBikesTab: React.FC<FormsAllBikesTabProps> = ({
               />
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setDamageBike(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold">{t('common.cancel')}</button>
-              <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold">{t('forms.damageSubmit')}</button>
+              <button type="button" disabled={submitting} onClick={() => setDamageBike(null)} className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold disabled:opacity-40">{t('common.cancel')}</button>
+              <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50">
+                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{submitting ? 'Saving...' : t('forms.damageSubmit')}</span>
+              </button>
             </div>
           </form>
         </div>

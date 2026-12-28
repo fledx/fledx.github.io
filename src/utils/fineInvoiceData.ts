@@ -7,7 +7,7 @@ export type FledxPaymentStatus =
   | 'Rejected'
   | 'Cancelled'
   | 'Waived';
-export type RiderAccountStatus = 'Active' | 'Inactive' | 'Suspended' | 'Removed';
+export type RiderAccountStatus = 'Active' | 'Pending' | 'Inactive' | 'Suspended' | 'Removed';
 
 export interface FineSettingsConfig {
   companyName: string;

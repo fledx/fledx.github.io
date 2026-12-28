@@ -1245,7 +1245,7 @@ function createZipBuffer(entries: Array<{ name: string; content: Buffer }>): Buf
   function buildScopedSwScript(appKey: string): string {
     const safeApp = resolveAppKey(appKey);
     return `
-const CACHE_NAME = 'fledx-pwa-${safeApp}-v8';
+const CACHE_NAME = 'fledx-pwa-${safeApp}-v9';
 const STATIC_PRECACHE = [
   '/offline.html',
   '/${safeApp}/icons/${safeApp}-192.png',
@@ -1280,9 +1280,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept or cache API calls, auth, manifests, service workers, or dev bundler modules
+  // Never intercept or cache API calls, auth, private files, manifests, service workers, or dev bundler modules
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/auth/') ||
+    url.pathname.includes('/files/') ||
+    url.searchParams.has('token') ||
     url.pathname.endsWith('/sw.js') ||
     url.pathname === '/sw.js' ||
     url.pathname === '/dev-sw.js' ||

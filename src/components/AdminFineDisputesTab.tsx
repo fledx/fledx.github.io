@@ -2,16 +2,18 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
+  Eye,
   Loader2,
   MessageSquare,
   RefreshCw,
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { callFledxApi, getSecureFileUrl, isUsingAppsScriptBackend } from '../services/fledxClient.ts';
+import { callFledxApi } from '../services/fledxClient.ts';
 import { useFledxLanguage } from '../hooks/useFledxLanguage.tsx';
 import { FINE_DISPUTE_STATUSES, type FineDisputeStatus } from '../utils/fledxV2Helpers.ts';
 import { isUnknownActionError } from '../services/finePreviewClient.ts';
+import MulkiyaDocumentViewer from './MulkiyaDocumentViewer.tsx';
 
 interface AdminFineDisputesTabProps {
   token: string;
@@ -31,6 +33,7 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
   const [adminReply, setAdminReply] = useState('');
   const [internalNotes, setInternalNotes] = useState('');
   const [saving, setSaving] = useState(false);
+  const [viewerDoc, setViewerDoc] = useState<{ fileId: string; title: string; subtitle?: string } | null>(null);
 
   const loadDisputes = useCallback(async () => {
     setLoading(true);
@@ -180,24 +183,35 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
               {Array.isArray(d.Supporting_Photo_URLs) && d.Supporting_Photo_URLs.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {d.Supporting_Photo_URLs.map((u: string, i: number) => {
-                    const fid = String(d.Supporting_Photo_FileIDs || '').split(',')[i]?.trim() || '';
-                    const href =
-                      /^https?:\/\//i.test(String(u || '')) || isUsingAppsScriptBackend()
-                        ? /^https?:\/\//i.test(String(u || ''))
-                          ? u
-                          : fid
-                          ? `https://drive.google.com/file/d/${encodeURIComponent(fid)}/view`
-                          : u
-                        : fid
-                        ? getSecureFileUrl(fid, 'admin')
-                        : u;
+                    const rawFid = String(d.Supporting_Photo_FileIDs || '').split(',')[i]?.trim() || '';
+                    const urlMatch = String(u || '').match(/\/api\/files\/([^/?#]+)/i);
+                    const resolvedFileId = rawFid || (urlMatch ? decodeURIComponent(urlMatch[1]) : '');
+                    if (resolvedFileId) {
+                      return (
+                        <button
+                          key={`${u}-${i}`}
+                          type="button"
+                          onClick={() =>
+                            setViewerDoc({
+                              fileId: resolvedFileId,
+                              title: `Dispute Evidence #${i + 1} · ${String(d.Dispute_ID)}`,
+                              subtitle: `Fine #${String(d.Fine_Number || d.Fine_ID)} · ${String(d.Rider_Name || d.Rider_ID)}`,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] font-semibold text-[#102139]"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[#0F766E]" />
+                          <span>Evidence Photo #{i + 1}</span>
+                        </button>
+                      );
+                    }
                     return (
                       <a
                         key={`${u}-${i}`}
-                        href={href}
+                        href={String(u || '#')}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="text-[11px] font-semibold text-blue-600 underline"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 underline"
                       >
                         Evidence Photo #{i + 1}
                       </a>
@@ -302,6 +316,15 @@ export const AdminFineDisputesTab: React.FC<AdminFineDisputesTabProps> = ({ toke
             </div>
           </form>
         </div>
+      )}
+      {viewerDoc && (
+        <MulkiyaDocumentViewer
+          fileId={viewerDoc.fileId}
+          scope="admin"
+          title={viewerDoc.title}
+          subtitle={viewerDoc.subtitle}
+          onClose={() => setViewerDoc(null)}
+        />
       )}
     </div>
   );

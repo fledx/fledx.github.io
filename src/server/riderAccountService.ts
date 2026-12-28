@@ -42,12 +42,14 @@ export function sha256Hex(val: string): string {
 export function normalizeAccountStatus(rider: Record<string, any>): RiderAccountStatus {
   const acct = String(rider.Account_Status || '').trim().toLowerCase();
   if (acct === 'active') return 'Active';
+  if (acct === 'pending') return 'Pending';
   if (acct === 'inactive') return 'Inactive';
   if (acct === 'suspended') return 'Suspended';
   if (acct === 'removed') return 'Removed';
 
   const legacyStatus = String(rider.Status || '').trim().toUpperCase();
   if (String(rider.Is_Deleted || '').toUpperCase() === 'TRUE' || legacyStatus === 'REMOVED') return 'Removed';
+  if (legacyStatus === 'PENDING') return 'Pending';
   if (legacyStatus === 'SUSPENDED') return 'Suspended';
   if (legacyStatus === 'INACTIVE' || legacyStatus === 'REJECTED') return 'Inactive';
   return 'Active';
@@ -224,6 +226,7 @@ export async function handleRiderAccountAction(
       }
 
       const accounts = (db.Riders || [])
+        .filter((r: Record<string, any>) => String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE')
         .map((r: Record<string, any>) => {
           const rid = String(r.RiderID || '').toUpperCase();
           const assign = liveByRider.get(rid);
@@ -244,8 +247,11 @@ export async function handleRiderAccountAction(
             Project: r.Project || '',
             Status: r.Status || '',
             Account_Status: acctStatus,
-            BikeNumber: assign?.RegistrationNumber || '',
+            BikeNumber: assign?.RegistrationNumber || r.BikeNumber || '',
             BikeID: assign?.BikeID || '',
+            RegistrationDate: r.RegistrationDate || r.CreatedAt || '',
+            ApprovedBy: r.ApprovedBy || '',
+            ApprovalDate: r.ApprovalDate || '',
             Force_Password_Reset: String(r.Force_Password_Reset || 'FALSE').toUpperCase() === 'TRUE',
             LastLogin: r.LastLogin || '',
             Password_Updated_At: r.Password_Updated_At || '',
@@ -262,6 +268,12 @@ export async function handleRiderAccountAction(
             String(item.Mobile || '').toLowerCase().includes(q) ||
             String(item.BikeNumber || '').toLowerCase().includes(q)
           );
+        })
+        .sort((a: any, b: any) => {
+          const aPend = a.Account_Status === 'Pending' || String(a.Status || '').toUpperCase() === 'PENDING' ? 0 : 1;
+          const bPend = b.Account_Status === 'Pending' || String(b.Status || '').toUpperCase() === 'PENDING' ? 0 : 1;
+          if (aPend !== bPend) return aPend - bPend;
+          return String(b.RegistrationDate || '').localeCompare(String(a.RegistrationDate || ''));
         });
 
       const resetRequests = (db.Password_Reset_Requests || []).slice(0, 100);
@@ -277,8 +289,8 @@ export async function handleRiderAccountAction(
         const nextStatus = String(payload.Account_Status || '').trim() as RiderAccountStatus;
         const reason = String(payload.Reason || '').trim();
 
-        if (!['Active', 'Inactive', 'Suspended', 'Removed'].includes(nextStatus)) {
-          return ctx.err('Account_Status must be Active, Inactive, Suspended, or Removed.');
+        if (!['Active', 'Pending', 'Inactive', 'Suspended', 'Removed'].includes(nextStatus)) {
+          return ctx.err('Account_Status must be Active, Pending, Inactive, Suspended, or Removed.');
         }
         const rider = (db.Riders || []).find((r: Record<string, any>) => String(r.RiderID || '').toUpperCase() === riderId);
         if (!rider) return ctx.err('Rider not found.');
@@ -291,7 +303,12 @@ export async function handleRiderAccountAction(
 
         if (nextStatus === 'Active') {
           rider.Status = 'APPROVED';
+          rider.ApprovedBy = String(admin.AdminEmail || admin.AdminID);
+          rider.ApprovalDate = ts;
+          rider.RejectionReason = '';
           rider.Is_Deleted = 'FALSE';
+        } else if (nextStatus === 'Pending') {
+          rider.Status = 'PENDING';
         } else if (nextStatus === 'Suspended') {
           rider.Status = 'SUSPENDED';
         } else if (nextStatus === 'Inactive') {
