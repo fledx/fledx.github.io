@@ -3,6 +3,7 @@ import type { EngineContext } from './riderAccountService.ts';
 import {
   BIKE_DOCUMENT_CATEGORIES,
   RIDER_DOCUMENT_CATEGORIES,
+  bikeMatchesDocument,
   buildExpiryAlertCandidates,
   computeBoxInventoryCounts,
   computeDocEquipmentDashboardCounts,
@@ -13,6 +14,7 @@ import {
   isRowActive,
   normalizeBikeDocCategory,
   normalizeEquipmentType,
+  normalizePlateKey,
   normalizeRiderDocCategory,
   normalizeSimType,
   normalizeYmdDate,
@@ -147,6 +149,8 @@ function decorateBikeDoc(row: Record<string, unknown>, refDate: Date = new Date(
 
 function findActiveBikeForRider(db: Record<string, any>, riderId: string): Record<string, any> | null {
   const rid = riderId.trim().toUpperCase();
+  const bikes: Array<Record<string, any>> = Array.isArray(db.Bikes) ? db.Bikes : [];
+  const liveBikes = bikes.filter((b) => String(b.Is_Deleted || '').toUpperCase() !== 'TRUE');
   const assignments = Array.isArray(db.Live_Assigned_Bikes) ? db.Live_Assigned_Bikes : [];
   for (let i = assignments.length - 1; i >= 0; i--) {
     const a = assignments[i];
@@ -154,13 +158,32 @@ function findActiveBikeForRider(db: Record<string, any>, riderId: string): Recor
       String(a.RiderID || '').trim().toUpperCase() === rid &&
       String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
     ) {
-      const bike = (db.Bikes || []).find(
-        (b: Record<string, any>) =>
-          String(b.BikeID || '').trim().toUpperCase() === String(a.BikeID || '').trim().toUpperCase() &&
-          String(b.Is_Deleted || '').toUpperCase() !== 'TRUE'
+      const targetBikeId = String(a.BikeID || '').trim().toUpperCase();
+      const targetPlate = normalizePlateKey(a.RegistrationNumber);
+      const bike = liveBikes.find(
+        (b) =>
+          (targetBikeId && String(b.BikeID || '').trim().toUpperCase() === targetBikeId) ||
+          (targetPlate && normalizePlateKey(b.RegistrationNumber) === targetPlate)
       );
       return bike || { BikeID: a.BikeID, RegistrationNumber: a.RegistrationNumber };
     }
+  }
+  // Fallback 1: Bikes row explicitly pointing to CurrentRiderID
+  const directBike = liveBikes.find(
+    (b) => String(b.CurrentRiderID || '').trim().toUpperCase() === rid
+  );
+  if (directBike) return directBike;
+
+  // Fallback 2: Match Riders.BikeNumber against Bikes.RegistrationNumber (normalized)
+  const riderRow = (Array.isArray(db.Riders) ? db.Riders : []).find(
+    (r: Record<string, any>) =>
+      String(r.RiderID || '').trim().toUpperCase() === rid &&
+      String(r.Is_Deleted || '').toUpperCase() !== 'TRUE'
+  );
+  const riderPlate = normalizePlateKey(riderRow?.BikeNumber || riderRow?.RegistrationNumber || '');
+  if (riderPlate) {
+    const plateBike = liveBikes.find((b) => normalizePlateKey(b.RegistrationNumber) === riderPlate);
+    return plateBike || { BikeID: riderRow.BikeID || '', RegistrationNumber: riderRow.BikeNumber };
   }
   return null;
 }
@@ -471,15 +494,16 @@ export async function handleDocEquipmentAction(
         }
 
         const bikeIdRaw = String(payload.Bike_ID || payload.BikeID || '').trim();
+        const bikePlateRaw = normalizePlateKey(payload.Bike_Number || payload.RegistrationNumber || bikeIdRaw);
         const bikeRow = (db.Bikes || []).find(
           (b: Record<string, unknown>) =>
             String(b.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
-            (String(b.BikeID || '').trim().toUpperCase() === bikeIdRaw.toUpperCase() ||
-              String(b.RegistrationNumber || '').trim().toUpperCase() === bikeIdRaw.toUpperCase())
+            ((bikeIdRaw && String(b.BikeID || '').trim().toUpperCase() === bikeIdRaw.toUpperCase()) ||
+              (bikePlateRaw && normalizePlateKey(b.RegistrationNumber) === bikePlateRaw))
         );
         const bikeId = String(bikeRow?.BikeID || bikeIdRaw).trim().toUpperCase();
-        const bikeNum = String(bikeRow?.RegistrationNumber || payload.Bike_Number || bikeId).trim();
-        if (!bikeId) return ctx.err('Bike ID or Plate Number is required.');
+        const bikeNum = String(bikeRow?.RegistrationNumber || payload.Bike_Number || payload.RegistrationNumber || bikeId).trim();
+        if (!bikeId && !bikeNum) return ctx.err('Bike ID or Plate Number is required.');
 
         const category = normalizeBikeDocCategory(payload.Document_Category || payload.Document_Type || 'OTHER_DOCUMENTS');
         if (!BIKE_DOCUMENT_CATEGORIES.includes(category)) {
@@ -566,6 +590,18 @@ export async function handleDocEquipmentAction(
         };
 
         db.Bike_Documents.push(record);
+        // Keep Bike.Mulkiya* fields in sync when Admin uploads/updates Mulkiya (BIKE_REGISTRATION)
+        if (category === 'BIKE_REGISTRATION' && bikeRow) {
+          if (fileId) {
+            bikeRow.MulkiyaFileID = fileId;
+            bikeRow.Mulkiya_Drive_File_ID = driveFileId || fileId;
+          }
+          if (record.Expiry_Date) {
+            bikeRow.MulkiyaExpiry = record.Expiry_Date;
+            bikeRow.Mulkiya_Expiry_Date = record.Expiry_Date;
+          }
+          bikeRow.UpdatedAt = now;
+        }
         runExpiryAlertsScan(db, ctx);
         ctx.logActivity(
           db,
@@ -1273,14 +1309,40 @@ export async function handleDocEquipmentAction(
         .map((d: Record<string, unknown>) => decorateRiderDoc(d))
         .reverse();
 
-      const bikeDocuments = activeBikeId
+      const bikeDocuments = activeBike
         ? db.Bike_Documents.filter(
-            (b: Record<string, unknown>) =>
-              isRowActive(b) && String(b.Bike_ID || '').trim().toUpperCase() === activeBikeId
+            (b: Record<string, unknown>) => isRowActive(b) && bikeMatchesDocument(activeBike, b)
           )
             .map((b: Record<string, unknown>) => decorateBikeDoc(b))
             .reverse()
         : [];
+
+      // Include legacy Mulkiya from Bikes.MulkiyaFileID / Mulkiya_Drive_File_ID if not already in Bike_Documents
+      const hasBikeRegInDocs = bikeDocuments.some(
+        (b: Record<string, unknown>) =>
+          normalizeBikeDocCategory(b.Document_Category) === 'BIKE_REGISTRATION' && Boolean(b.File_ID || b.Drive_File_ID)
+      );
+      const legacyMulkiyaId = String(activeBike?.MulkiyaFileID || activeBike?.Mulkiya_Drive_File_ID || '').trim();
+      if (activeBike && !hasBikeRegInDocs && legacyMulkiyaId) {
+        bikeDocuments.unshift(
+          decorateBikeDoc({
+            Document_ID: `LEGACY-MULKIYA-${activeBikeId || normalizePlateKey(activeBike.RegistrationNumber)}`,
+            Bike_ID: activeBikeId,
+            Bike_Number: String(activeBike.RegistrationNumber || activeBikeId),
+            Document_Category: 'BIKE_REGISTRATION',
+            Document_Type: 'BIKE_REGISTRATION',
+            Document_Number: String(activeBike.RegistrationNumber || activeBikeId),
+            Issue_Date: '',
+            Expiry_Date: String(activeBike.MulkiyaExpiry || activeBike.Mulkiya_Expiry_Date || ''),
+            File_ID: legacyMulkiyaId,
+            Drive_File_ID: legacyMulkiyaId,
+            File_Name: `Mulkiya_${String(activeBike.RegistrationNumber || activeBikeId)}`,
+            Notes: 'Synced from Bike Mulkiya record.',
+            Is_Replaced: 'FALSE',
+            Is_Deleted: 'FALSE',
+          })
+        );
+      }
 
       const equipment = db.Equipment_Assignments.filter(
         (a: Record<string, unknown>) =>

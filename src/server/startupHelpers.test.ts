@@ -30,12 +30,12 @@ test('injectAppHeadMetadata swaps title, theme color, icons, and scoped manifest
   const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
   const adminHtml = injectAppHeadMetadata(indexHtml, '/admin/');
   assert.match(adminHtml, /<title>FLEDX Admin Panel<\/title>/);
-  assert.match(adminHtml, /<link rel="manifest" href="\/admin\/manifest\.webmanifest">/);
+  assert.match(adminHtml, /<link rel="manifest" href="\/admin\/manifest\.webmanifest" crossorigin="use-credentials" \/>/);
   assert.match(adminHtml, /<meta name="theme-color" content="#102139" \/>/);
 
   const mechHtml = injectAppHeadMetadata(indexHtml, '/mechanic/');
   assert.match(mechHtml, /<title>FLEDX Mechanic App<\/title>/);
-  assert.match(mechHtml, /<link rel="manifest" href="\/mechanic\/manifest\.webmanifest">/);
+  assert.match(mechHtml, /<link rel="manifest" href="\/mechanic\/manifest\.webmanifest" crossorigin="use-credentials" \/>/);
 });
 
 test('buildAppManifest preserves strict scope and icon paths for all 4 apps', () => {

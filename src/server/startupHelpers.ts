@@ -78,7 +78,7 @@ export function injectAppHeadMetadata(html: string, reqUrl: string, queryApp?: u
     .replace(/<meta property="og:title" content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${meta.name}" />`)
     .replace(/<meta property="og:description" content="[^"]*"\s*\/?>/i, `<meta property="og:description" content="${meta.description}" />`);
 
-  const manifestLinkTag = `<link rel="manifest" href="/${meta.id}/manifest.webmanifest">`;
+  const manifestLinkTag = `<link rel="manifest" href="/${meta.id}/manifest.webmanifest" crossorigin="use-credentials" />`;
   if (/<link rel="manifest"[^>]*>/i.test(out)) {
     out = out.replace(/<link rel="manifest"[^>]*>/i, manifestLinkTag);
   } else {

@@ -2,11 +2,15 @@
  * FLEDX DELIVERY SERVICE — Bike Assignment, Mulkiya Access & History
  */
 
+function normPlateKeyGas_(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+}
+
 function getActiveBikeForRider_(riderId) {
   var targetRid = String(riderId || '').trim().toUpperCase();
   var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
   var active = null;
-  for (var i = 0; i < assignments.length; i++) {
+  for (var i = assignments.length - 1; i >= 0; i--) {
     if (
       String(assignments[i].RiderID || '').trim().toUpperCase() === targetRid &&
       String(assignments[i].AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
@@ -15,15 +19,78 @@ function getActiveBikeForRider_(riderId) {
       break;
     }
   }
-  if (!active) return null;
-  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', active.BikeID);
+  var allBikes = getAllRows_(FLEDX_SHEETS.BIKES);
+  var bike = null;
+  if (active) {
+    var asnBid = String(active.BikeID || '').trim().toUpperCase();
+    var asnPlate = normPlateKeyGas_(active.RegistrationNumber);
+    for (var bi = 0; bi < allBikes.length; bi++) {
+      var cb = allBikes[bi];
+      if (String(cb.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (
+        (asnBid && String(cb.BikeID || '').trim().toUpperCase() === asnBid) ||
+        (asnPlate && normPlateKeyGas_(cb.RegistrationNumber) === asnPlate)
+      ) {
+        bike = cb;
+        break;
+      }
+    }
+  }
+  if (!bike) {
+    for (var b2 = 0; b2 < allBikes.length; b2++) {
+      var db2 = allBikes[b2];
+      if (String(db2.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (String(db2.CurrentRiderID || '').trim().toUpperCase() === targetRid) {
+        bike = db2;
+        break;
+      }
+    }
+  }
+  if (!bike) {
+    var riderRow = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', targetRid);
+    var riderPlate = normPlateKeyGas_(riderRow && (riderRow.BikeNumber || riderRow.RegistrationNumber));
+    if (riderPlate) {
+      for (var b3 = 0; b3 < allBikes.length; b3++) {
+        var db3 = allBikes[b3];
+        if (String(db3.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+        if (normPlateKeyGas_(db3.RegistrationNumber) === riderPlate) {
+          bike = db3;
+          break;
+        }
+      }
+    }
+  }
   if (!bike) return null;
   var mulkiyaFileId = String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim();
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
+  var mulkiyaExpiry = String(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date || '').trim();
+  if (!mulkiyaFileId) {
+    try {
+      var bDocs = getAllRows_(FLEDX_SHEETS.BIKE_DOCUMENTS);
+      var bPlate = normPlateKeyGas_(bike.RegistrationNumber);
+      var bId = String(bike.BikeID || '').trim().toUpperCase();
+      for (var bd = bDocs.length - 1; bd >= 0; bd--) {
+        var dRow = bDocs[bd];
+        if (String(dRow.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+        if (String(dRow.Is_Replaced || '').trim().toUpperCase() === 'TRUE') continue;
+        if (normBikeDocCatGas_(dRow.Document_Category) !== 'BIKE_REGISTRATION') continue;
+        var dBid = String(dRow.Bike_ID || '').trim().toUpperCase();
+        var dPlate = normPlateKeyGas_(dRow.Bike_Number || dRow.RegistrationNumber);
+        if ((bId && dBid === bId) || (bPlate && dPlate === bPlate)) {
+          var df = String(dRow.Drive_File_ID || dRow.File_ID || '').trim();
+          if (df) {
+            mulkiyaFileId = df;
+            mulkiyaExpiry = mulkiyaExpiry || String(dRow.Expiry_Date || '').trim();
+            break;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  var info = computeMulkiyaInfo_(mulkiyaExpiry, mulkiyaFileId);
   return {
-    AssignmentID: active.AssignmentID,
-    AssignedDate: active.AssignedDate,
-    AssignmentStatus: active.AssignmentStatus,
+    AssignmentID: active ? active.AssignmentID : '',
+    AssignedDate: active ? active.AssignedDate : '',
+    AssignmentStatus: active ? active.AssignmentStatus : 'ACTIVE',
     BikeID: bike.BikeID,
     BikeBrand: bike.BikeBrand,
     BikeModel: bike.BikeModel,
@@ -35,7 +102,7 @@ function getActiveBikeForRider_(riderId) {
     HasMulkiya: Boolean(mulkiyaFileId),
     MulkiyaFileID: mulkiyaFileId,
     Mulkiya_Drive_File_ID: mulkiyaFileId,
-    MulkiyaExpiry: bike.MulkiyaExpiry || '',
+    MulkiyaExpiry: mulkiyaExpiry,
     Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
     Mulkiya_Status: info.Mulkiya_Status,
     Days_To_Expiry: info.Days_To_Expiry,
@@ -55,12 +122,12 @@ function handleGetBikeMulkiya_(payload) {
   if (!activeBike) {
     return jsonErr_('No active bike assigned. Mulkiya access is restricted.');
   }
-  var bike = findRowObj_(FLEDX_SHEETS.BIKES, 'BikeID', activeBike.BikeID);
-  var mulkiyaFileId = bike ? String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || '').trim() : '';
-  if (!bike || !mulkiyaFileId) {
+  var mulkiyaFileId = String(activeBike.MulkiyaFileID || activeBike.Mulkiya_Drive_File_ID || '').trim();
+  if (!mulkiyaFileId) {
     return jsonErr_('Mulkiya has not been uploaded for this bike yet.');
   }
-  var info = computeMulkiyaInfo_(bike.MulkiyaExpiry || bike.Mulkiya_Expiry_Date, mulkiyaFileId);
+  var mulkiyaExpiry = String(activeBike.MulkiyaExpiry || activeBike.Mulkiya_Expiry_Date || '').trim();
+  var info = computeMulkiyaInfo_(mulkiyaExpiry, mulkiyaFileId);
   try {
     var file = DriveApp.getFileById(mulkiyaFileId);
     if (!file || file.isTrashed()) {
@@ -69,12 +136,12 @@ function handleGetBikeMulkiya_(payload) {
     var blob = file.getBlob();
     var fileName = file.getName();
     return jsonOk_('Mulkiya loaded securely.', {
-      BikeID: bike.BikeID,
-      RegistrationNumber: bike.RegistrationNumber,
+      BikeID: activeBike.BikeID,
+      RegistrationNumber: activeBike.RegistrationNumber,
       HasMulkiya: true,
       MulkiyaFileID: mulkiyaFileId,
       Mulkiya_Drive_File_ID: mulkiyaFileId,
-      MulkiyaExpiry: bike.MulkiyaExpiry || '',
+      MulkiyaExpiry: mulkiyaExpiry,
       Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
       Mulkiya_Status: info.Mulkiya_Status,
       Days_To_Expiry: info.Days_To_Expiry,

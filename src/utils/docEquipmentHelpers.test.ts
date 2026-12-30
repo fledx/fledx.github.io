@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BIKE_DOCUMENT_CATEGORY_LABELS,
+  bikeMatchesDocument,
   buildExpiryAlertCandidates,
   computeBoxInventoryCounts,
   computeDocEquipmentDashboardCounts,
@@ -9,6 +11,7 @@ import {
   evaluateDocumentExpiry,
   findActiveEquipmentAssignment,
   normalizeBikeDocCategory,
+  normalizePlateKey,
   normalizeRiderDocCategory,
   normalizeSimType,
   validateBulkDocumentPayload,
@@ -31,6 +34,34 @@ test('category and SIM type normalization handles variants safely', () => {
   assert.equal(normalizeSimType('Noon Food'), 'NOON FOOD SIM');
   assert.equal(normalizeSimType('personal sim'), 'PERSONAL SIM');
   assert.equal(normalizeSimType('etisalat custom'), 'OTHER');
+  assert.equal(BIKE_DOCUMENT_CATEGORY_LABELS.BIKE_REGISTRATION, 'Mulkiya (Bike Registration)');
+});
+
+test('normalizePlateKey and bikeMatchesDocument match by Bike ID or normalized plate number', () => {
+  assert.equal(normalizePlateKey(' ad - 12345 '), 'AD12345');
+  assert.equal(normalizePlateKey('DXB/9876'), 'DXB9876');
+
+  assert.equal(
+    bikeMatchesDocument(
+      { BikeID: 'BK-001', RegistrationNumber: 'AD 12345' },
+      { Bike_ID: 'BK-001', Bike_Number: '' }
+    ),
+    true
+  );
+  assert.equal(
+    bikeMatchesDocument(
+      { BikeID: 'BK-001', RegistrationNumber: 'AD 12345' },
+      { Bike_ID: 'BK-999', Bike_Number: 'ad-12345' }
+    ),
+    true
+  );
+  assert.equal(
+    bikeMatchesDocument(
+      { BikeID: 'BK-001', RegistrationNumber: 'AD 12345' },
+      { Bike_ID: 'BK-002', Bike_Number: 'DXB 99999' }
+    ),
+    false
+  );
 });
 
 test('evaluateDocumentExpiry flags ACTIVE, 30_DAYS, 7_DAYS, ON_EXPIRY, and EXPIRED correctly', () => {

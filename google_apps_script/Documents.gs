@@ -182,6 +182,52 @@ function handleGetDocumentSecurely_(payload) {
     } catch (e) {}
   }
 
+  // Also consult Rider_Documents & Bike_Documents so Admin-uploaded permits and Mulkiya resolve cleanly
+  var riderDocRowMatch = null;
+  var bikeDocRowMatch = null;
+  try {
+    var rDocRows = getAllRows_(FLEDX_SHEETS.RIDER_DOCUMENTS);
+    for (var rdi = 0; rdi < rDocRows.length; rdi++) {
+      var rdr = rDocRows[rdi];
+      if (String(rdr.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (
+        String(rdr.Document_ID || '').trim() === lookupId ||
+        idMatchesAnyGas_(extractDriveIdFromStringGas_(rdr.Drive_File_ID || ''), lookupId, driveFileId) ||
+        idMatchesAnyGas_(extractDriveIdFromStringGas_(rdr.File_ID || ''), lookupId, driveFileId)
+      ) {
+        riderDocRowMatch = rdr;
+        var rdDfid = extractDriveIdFromStringGas_(rdr.Drive_File_ID || rdr.File_ID || '');
+        if ((!driveFileId || /^FILE-/i.test(driveFileId)) && rdDfid) driveFileId = rdDfid;
+        fileName = fileName || String(rdr.File_Name || '').trim();
+        uploadDate = uploadDate || formatDubaiStrGas_(rdr.Created_At || '');
+        relatedRiderId = relatedRiderId || String(rdr.Rider_ID || '').trim().toUpperCase();
+        resolvedDocId = String(rdr.Document_ID || resolvedDocId);
+        break;
+      }
+    }
+  } catch (e) {}
+  try {
+    var bDocRows = getAllRows_(FLEDX_SHEETS.BIKE_DOCUMENTS);
+    for (var bdi = 0; bdi < bDocRows.length; bdi++) {
+      var bdr = bDocRows[bdi];
+      if (String(bdr.Is_Deleted || '').trim().toUpperCase() === 'TRUE') continue;
+      if (
+        String(bdr.Document_ID || '').trim() === lookupId ||
+        idMatchesAnyGas_(extractDriveIdFromStringGas_(bdr.Drive_File_ID || ''), lookupId, driveFileId) ||
+        idMatchesAnyGas_(extractDriveIdFromStringGas_(bdr.File_ID || ''), lookupId, driveFileId)
+      ) {
+        bikeDocRowMatch = bdr;
+        var bdDfid = extractDriveIdFromStringGas_(bdr.Drive_File_ID || bdr.File_ID || '');
+        if ((!driveFileId || /^FILE-/i.test(driveFileId)) && bdDfid) driveFileId = bdDfid;
+        fileName = fileName || String(bdr.File_Name || '').trim();
+        uploadDate = uploadDate || formatDubaiStrGas_(bdr.Created_At || '');
+        relatedBikeId = relatedBikeId || String(bdr.Bike_ID || '').trim().toUpperCase();
+        resolvedDocId = String(bdr.Document_ID || resolvedDocId);
+        break;
+      }
+    }
+  } catch (e) {}
+
   if (!driveFileId) {
     driveFileId = lookupId;
   }
@@ -193,7 +239,16 @@ function handleGetDocumentSecurely_(payload) {
     var rid = String(sess.subjectId || '').trim().toUpperCase();
     var activeBike = getActiveBikeForRider_(rid);
     var activeBikeId = activeBike ? String(activeBike.BikeID || '').trim().toUpperCase() : '';
-    if (relatedRiderId && relatedRiderId === rid) {
+    var activeBikePlate = activeBike ? normPlateKeyGas_(activeBike.RegistrationNumber) : '';
+    if (riderDocRowMatch) {
+      allowed = String(riderDocRowMatch.Rider_ID || '').trim().toUpperCase() === rid;
+    }
+    if (!allowed && bikeDocRowMatch && activeBike) {
+      var bdBid = String(bikeDocRowMatch.Bike_ID || '').trim().toUpperCase();
+      var bdPlate = normPlateKeyGas_(bikeDocRowMatch.Bike_Number || bikeDocRowMatch.RegistrationNumber);
+      allowed = Boolean((activeBikeId && bdBid === activeBikeId) || (activeBikePlate && bdPlate === activeBikePlate));
+    }
+    if (!allowed && relatedRiderId && relatedRiderId === rid) {
       allowed = docType !== 'MULKIYA' || Boolean(activeBikeId && activeBikeId === relatedBikeId);
     }
     if (!allowed && docType === 'MULKIYA' && activeBikeId && relatedBikeId === activeBikeId) {
@@ -202,6 +257,11 @@ function handleGetDocumentSecurely_(payload) {
     if (!allowed) {
       var riderRow = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', rid);
       if (riderRow && idMatchesAnyGas_(riderRow.ProfilePhotoFileID, lookupId, driveFileId)) {
+        allowed = true;
+      }
+    }
+    if (!allowed && activeBike) {
+      if (idMatchesAnyGas_(activeBike.MulkiyaFileID, lookupId, driveFileId) || idMatchesAnyGas_(activeBike.Mulkiya_Drive_File_ID, lookupId, driveFileId)) {
         allowed = true;
       }
     }
@@ -339,6 +399,9 @@ function handleGetDocumentSecurely_(payload) {
           }
         }
       }
+    }
+    if (!allowed && bikeDocRowMatch) {
+      allowed = true;
     }
     if (!allowed) {
       return jsonErr_('FORBIDDEN: This document is not linked to your assigned jobs.');

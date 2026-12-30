@@ -99,11 +99,13 @@ self.addEventListener('push', (event) => {
   }
   const n = payload.notification || payload;
   const title = n.title || 'FLEDX Rider Alert';
+  const rawUrl = (payload.data && payload.data.url) || '/rider/';
+  const safeUrl = (typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//')) ? rawUrl : '/rider/';
   const options = {
     body: n.body || 'You have a new FLEDX notification.',
     icon: '/rider/icons/rider-192.png',
     badge: '/rider/icons/rider-192.png',
-    data: { url: (payload.data && payload.data.url) || '/rider/' },
+    data: { url: safeUrl },
     tag: (payload.data && payload.data.type) || 'fledx-rider-alert',
   };
   event.waitUntil(self.registration.showNotification(title, options));
@@ -111,7 +113,8 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/rider/';
+  const rawUrl = (event.notification.data && event.notification.data.url) || '/rider/';
+  const targetUrl = (typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//')) ? rawUrl : '/rider/';
   event.waitUntil((async () => {
     const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of windowClients) {

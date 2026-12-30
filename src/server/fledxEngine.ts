@@ -3180,16 +3180,37 @@ function enrichDocumentRecord(db: FledxDatabase, doc: Record<string, unknown>): 
 
 function getActiveBikeForRider(db: FledxDatabase, riderId: string) {
   const targetRider = String(riderId || '').trim().toUpperCase();
+  const normPlate = (v: unknown) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
   const asn = db.Live_Assigned_Bikes.find(
     (a) =>
       isNotDeleted(a) &&
       String(a.RiderID || '').trim().toUpperCase() === targetRider &&
       String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE'
   );
-  if (!asn) return null;
-  const bike = db.Bikes.find(
-    (b) => isNotDeleted(b) && String(b.BikeID || '').trim().toUpperCase() === String(asn.BikeID || '').trim().toUpperCase()
-  );
+  let bike: Record<string, any> | undefined;
+  if (asn) {
+    const asnPlate = normPlate(asn.RegistrationNumber);
+    bike = db.Bikes.find(
+      (b) =>
+        isNotDeleted(b) &&
+        (String(b.BikeID || '').trim().toUpperCase() === String(asn.BikeID || '').trim().toUpperCase() ||
+          (asnPlate && normPlate(b.RegistrationNumber) === asnPlate))
+    );
+  }
+  if (!bike) {
+    bike = db.Bikes.find(
+      (b) => isNotDeleted(b) && String(b.CurrentRiderID || '').trim().toUpperCase() === targetRider
+    );
+  }
+  if (!bike) {
+    const rRow = db.Riders.find(
+      (r) => isNotDeleted(r) && String(r.RiderID || '').trim().toUpperCase() === targetRider
+    );
+    const rPlate = normPlate(rRow?.BikeNumber || rRow?.RegistrationNumber || '');
+    if (rPlate) {
+      bike = db.Bikes.find((b) => isNotDeleted(b) && normPlate(b.RegistrationNumber) === rPlate);
+    }
+  }
   if (!bike) return null;
   const handover = [...db.Handover].reverse().find((h) => h.BikeID === bike.BikeID && h.BikePhotoFileID);
   const doc = db.Documents.find(
@@ -3203,9 +3224,9 @@ function getActiveBikeForRider(db: FledxDatabase, riderId: string) {
   const mulkiyaFileId = String(bike.MulkiyaFileID || '').trim();
 
   return {
-    AssignmentID: asn.AssignmentID,
-    AssignedDate: asn.AssignedDate,
-    AssignmentStatus: asn.AssignmentStatus,
+    AssignmentID: asn?.AssignmentID || '',
+    AssignedDate: asn?.AssignedDate || '',
+    AssignmentStatus: asn?.AssignmentStatus || 'ACTIVE',
     BikeID: bike.BikeID,
     BikeBrand: bike.BikeBrand,
     BikeModel: bike.BikeModel,
@@ -4299,9 +4320,14 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
     );
     if (bikeDocMatch) {
       const active = getActiveBikeForRider(db, sess.subjectId);
-      return active && String(active.BikeID || '').trim().toUpperCase() === String(bikeDocMatch.Bike_ID || '').trim().toUpperCase()
-        ? buildResult()
-        : null;
+      if (!active) return null;
+      const normP = (v: unknown) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+      const idMatch =
+        String(active.BikeID || '').trim().toUpperCase() === String(bikeDocMatch.Bike_ID || '').trim().toUpperCase();
+      const plateMatch =
+        normP(active.RegistrationNumber) !== '' &&
+        normP(active.RegistrationNumber) === normP(bikeDocMatch.Bike_Number || bikeDocMatch.RegistrationNumber);
+      return idMatch || plateMatch ? buildResult() : null;
     }
     if (docRec && String(docRec.RiderID || '').trim().toUpperCase() === riderIdUpper && normalizeDocType(docRec.DocumentType) !== 'MULKIYA') {
       return buildResult();
@@ -4995,13 +5021,29 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const active = getActiveBikeForRider(db, String(rider.RiderID));
         if (!active) return err('No active bike assigned. Mulkiya access restricted.');
         const bike = db.Bikes.find((b) => b.BikeID === active.BikeID);
-        if (!bike || !bike.MulkiyaFileID) return err('Mulkiya has not been uploaded for this bike yet.');
-        const info = computeMulkiyaExpiryInfo(bike.MulkiyaExpiry, bike.MulkiyaFileID);
-        const fid = String(bike.MulkiyaFileID);
+        if (!bike) return err('No active bike assigned. Mulkiya access restricted.');
+        const normP = (v: unknown) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '');
+        const bikePlate = normP(bike.RegistrationNumber);
+        const docMulkiya = [...(db.Bike_Documents || [])]
+          .reverse()
+          .find((d) => {
+            if (String(d.Is_Deleted || '').toUpperCase() === 'TRUE' || String(d.Is_Replaced || '').toUpperCase() === 'TRUE') {
+              return false;
+            }
+            const cat = String(d.Document_Category || d.Document_Type || '').trim().toUpperCase();
+            if (cat !== 'BIKE_REGISTRATION' && cat !== 'MULKIYA' && cat !== 'REGISTRATION') return false;
+            const sameId = String(d.Bike_ID || '').trim().toUpperCase() === String(bike.BikeID || '').trim().toUpperCase();
+            const samePlate = bikePlate !== '' && normP(d.Bike_Number || d.RegistrationNumber) === bikePlate;
+            return (sameId || samePlate) && Boolean(d.File_ID || d.Drive_File_ID);
+          });
+        const fid = String(bike.MulkiyaFileID || bike.Mulkiya_Drive_File_ID || docMulkiya?.File_ID || docMulkiya?.Drive_File_ID || '').trim();
+        if (!fid) return err('Mulkiya has not been uploaded for this bike yet.');
+        const expVal = String(bike.MulkiyaExpiry || docMulkiya?.Expiry_Date || '');
+        const info = computeMulkiyaExpiryInfo(expVal, fid);
         return ok('Mulkiya authorized.', {
           BikeID: bike.BikeID,
           RegistrationNumber: bike.RegistrationNumber,
-          MulkiyaExpiry: bike.MulkiyaExpiry,
+          MulkiyaExpiry: expVal,
           MulkiyaFileID: fid,
           Mulkiya_Expiry_Date: info.Mulkiya_Expiry_Date,
           Mulkiya_Status: info.Mulkiya_Status,

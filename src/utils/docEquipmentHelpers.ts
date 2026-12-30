@@ -35,7 +35,7 @@ export type BikeDocumentCategory = (typeof BIKE_DOCUMENT_CATEGORIES)[number];
 
 export const BIKE_DOCUMENT_CATEGORY_LABELS: Record<BikeDocumentCategory, string> = {
   BIKE_PERMIT: 'Bike Permit',
-  BIKE_REGISTRATION: 'Bike Registration',
+  BIKE_REGISTRATION: 'Mulkiya (Bike Registration)',
   BIKE_INSURANCE: 'Bike Insurance',
   BIKE_INSPECTION: 'Bike Inspection',
   OTHER_DOCUMENTS: 'Other Documents',
@@ -211,6 +211,27 @@ export function normalizeEquipmentType(raw: unknown): EquipmentType | null {
   if (s === 'BOX' || s === 'BOXES' || s === 'DELIVERY_BOX') return 'BOX';
   if (s === 'SIM' || s === 'SIMS' || s === 'SIM_CARD') return 'SIM';
   return null;
+}
+
+export function normalizePlateKey(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '');
+}
+
+export function bikeMatchesDocument(
+  bike: { BikeID?: unknown; RegistrationNumber?: unknown; Bike_Number?: unknown } | null | undefined,
+  doc: { Bike_ID?: unknown; BikeID?: unknown; Bike_Number?: unknown; RegistrationNumber?: unknown } | null | undefined
+): boolean {
+  if (!bike || !doc) return false;
+  const bikeId = String(bike.BikeID || '').trim().toUpperCase();
+  const docBikeId = String(doc.Bike_ID || doc.BikeID || '').trim().toUpperCase();
+  if (bikeId && docBikeId && bikeId === docBikeId) return true;
+  const bikePlate = normalizePlateKey(bike.RegistrationNumber || bike.Bike_Number || bike.BikeID);
+  const docPlate = normalizePlateKey(doc.Bike_Number || doc.RegistrationNumber || doc.Bike_ID || doc.BikeID);
+  if (bikePlate && docPlate && bikePlate === docPlate) return true;
+  return false;
 }
 
 export function evaluateDocumentExpiry(

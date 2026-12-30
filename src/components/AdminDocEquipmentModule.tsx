@@ -424,16 +424,22 @@ export default function AdminDocEquipmentModule({
                 Replace_Document_ID: savedCount === 0 ? docModal.replaceDocId : undefined,
                 ...filePayload,
               }
-            : {
-                Bike_ID: docForm.entityId.trim(),
-                Document_Category: docForm.category,
-                Document_Number: docForm.documentNumber.trim(),
-                Issue_Date: docForm.issueDate,
-                Expiry_Date: docForm.expiryDate,
-                Notes: docForm.notes.trim(),
-                Replace_Document_ID: savedCount === 0 ? docModal.replaceDocId : undefined,
-                ...filePayload,
-              };
+            : (() => {
+                const selectedBike = activeBikes.find(
+                  (b) => String(b.BikeID || '').trim().toUpperCase() === docForm.entityId.trim().toUpperCase()
+                );
+                return {
+                  Bike_ID: docForm.entityId.trim(),
+                  Bike_Number: String(selectedBike?.RegistrationNumber || '').trim(),
+                  Document_Category: docForm.category,
+                  Document_Number: docForm.documentNumber.trim(),
+                  Issue_Date: docForm.issueDate,
+                  Expiry_Date: docForm.expiryDate,
+                  Notes: docForm.notes.trim(),
+                  Replace_Document_ID: savedCount === 0 ? docModal.replaceDocId : undefined,
+                  ...filePayload,
+                };
+              })();
         const res = await callFledxApi<Record<string, unknown>>(action, body, 'admin');
         if (res.success) savedCount++;
         else errors.push(res.message || 'Upload failed');
