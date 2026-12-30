@@ -1,4 +1,3 @@
-import { Loader2 } from "lucide-react";
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -19,6 +18,7 @@ import {
   Globe,
   Home,
   Image as ImageIcon,
+  Loader2,
   Lock,
   LogOut,
   MapPin,
@@ -73,6 +73,7 @@ import { OfflineIndicator, PWAInstallButton } from './PWAInstallBanner.tsx';
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { PushAlertButton } from './PushAlertButton.tsx';
+const RiderDocsEquipmentSection = lazy(() => import('./RiderDocsEquipmentSection.tsx'));
 import { StartupShell } from './StartupShell.tsx';
 import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
 import { classifyStartupFailure, type StartupFailureInfo } from '../utils/startupResilience.ts';
@@ -99,6 +100,7 @@ type MainTab = 'home' | 'bike' | 'oil' | 'profile';
 type OverlayScreen =
   | null
   | 'documents'
+  | 'docsEquipment'
   | 'mulkiya'
   | 'oilHistory'
   | 'parts'
@@ -2117,6 +2119,8 @@ export default function RiderMobileApp() {
                     <span className="font-display font-bold text-sm sm:text-base tracking-wide truncate">
                       {overlay === 'documents'
                         ? t.myDocuments
+                        : overlay === 'docsEquipment'
+                        ? (lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Equipment')
                         : overlay === 'mulkiya'
                         ? t.mulkiya
                         : overlay === 'oilHistory'
@@ -2284,6 +2288,18 @@ export default function RiderMobileApp() {
                   }
                 >
                   {/* OVERLAY SCREENS */}
+                  {overlay === 'docsEquipment' && (
+                    <Suspense
+                      fallback={
+                        <div className="flex min-h-[160px] items-center justify-center rounded-2xl border border-slate-200 bg-white">
+                          <Loader2 className="h-6 w-6 animate-spin text-[#16C5AC]" />
+                        </div>
+                      }
+                    >
+                      <RiderDocsEquipmentSection riderId={String(rider?.RiderID || '')} />
+                    </Suspense>
+                  )}
+
                   {overlay === 'documents' && (
                     <div className="space-y-4">
                       {docUploadType ? (
@@ -4365,7 +4381,8 @@ export default function RiderMobileApp() {
                       {/* Quick Action Cards */}
                       <div className="grid grid-cols-2 gap-3">
                         {[
-                          { label: t.myDocuments, icon: FileCheck2, onClick: () => setOverlay('documents') },
+                          { label: lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Gear', icon: FileCheck2, onClick: () => setOverlay('docsEquipment') },
+                          { label: t.myDocuments, icon: FileText, onClick: () => setOverlay('documents') },
                           { label: t.myBike, icon: Bike, onClick: () => setTab('bike') },
                           { label: t.oilChange, icon: Droplets, onClick: () => setTab('oil') },
                           { label: t.partsAndRepairs, icon: Wrench, onClick: () => setOverlay('parts') },
@@ -5061,7 +5078,8 @@ export default function RiderMobileApp() {
                         {[
                           { label: t.myProfile, icon: User, action: () => { setOverlay(null); setTab('profile'); } },
                           { label: t.myBike, icon: Bike, action: () => { setOverlay(null); setTab('bike'); } },
-                          { label: t.myDocuments, icon: FileCheck2, action: () => setOverlay('documents') },
+                          { label: lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Equipment', icon: FileCheck2, action: () => setOverlay('docsEquipment') },
+                          { label: t.myDocuments, icon: FileText, action: () => setOverlay('documents') },
                           { label: t.mulkiya, icon: FileText, action: () => setOverlay('mulkiya') },
                           { label: t.oilChange, icon: Droplets, action: () => { setOverlay(null); setTab('oil'); } },
                           { label: t.partsAndRepairs, icon: Wrench, action: () => setOverlay('parts') },

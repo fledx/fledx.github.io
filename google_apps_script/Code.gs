@@ -276,6 +276,26 @@ function doPost(e) {
       case 'registerDeviceToken': return handleRegisterDeviceToken_(payload);
       case 'updateAppDownload': return handleUpdateAppDownload_(payload);
 
+      // Document, Permit & Equipment Management System
+      case 'getDocEquipmentDashboard': return handleGetDocEquipmentDashboard_(payload);
+      case 'getRiderDocumentsList': return handleGetRiderDocumentsList_(payload);
+      case 'saveRiderDocument': return handleSaveRiderDocument_(payload);
+      case 'deleteRiderDocument': return handleDeleteRiderDocument_(payload);
+      case 'getBikeDocumentsList': return handleGetBikeDocumentsList_(payload);
+      case 'saveBikeDocument': return handleSaveBikeDocument_(payload);
+      case 'deleteBikeDocument': return handleDeleteBikeDocument_(payload);
+      case 'bulkUpdateDocuments': return handleBulkUpdateDocuments_(payload);
+      case 'getEquipmentInventory': return handleGetEquipmentInventory_(payload);
+      case 'saveEquipmentItem': return handleSaveEquipmentItem_(payload);
+      case 'getEquipmentAssignments': return handleGetEquipmentAssignments_(payload);
+      case 'assignEquipment': return handleAssignEquipment_(payload);
+      case 'returnEquipment': return handleReturnEquipment_(payload);
+      case 'transferEquipment': return handleTransferEquipment_(payload);
+      case 'getDocumentAlerts': return handleGetDocumentAlerts_(payload);
+      case 'runDocumentExpiryAlertsCheck': return handleRunDocumentExpiryAlertsCheck_(payload);
+      case 'acknowledgeDocumentAlert': return handleAcknowledgeDocumentAlert_(payload);
+      case 'riderGetMyDocsAndEquipment': return handleRiderGetMyDocsAndEquipment_(payload);
+
       default:
         return jsonErr_('Unknown API action: ' + action);
     }

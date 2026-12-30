@@ -124,8 +124,29 @@ test('static GitHub Pages and AI Studio hosts resolve API URLs to live Apps Scri
     '/api/fledx'
   );
   assert.equal(
+    resolveDefaultApiEndpoint(
+      'abdulrehman.github.io',
+      'https://script.google.com/macros/s/AKfycbxuhtitPc_u4C_ROO-amZN5rEFMItgk7A37GJh0kzDQ6RP8_zcCTFV-f7JgfZLD0jIB/exec'
+    ),
+    PUBLIC_APPS_SCRIPT_ENDPOINT
+  );
+  assert.equal(
+    resolveDefaultApiEndpoint(
+      'ais-dev-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app',
+      'https://script.google.com/macros/s/AKfycbxuhtitPc_u4C_ROO-amZN5rEFMItgk7A37GJh0kzDQ6RP8_zcCTFV-f7JgfZLD0jIB/exec'
+    ),
+    PUBLIC_APPS_SCRIPT_ENDPOINT
+  );
+  assert.equal(
+    resolveDefaultApiEndpoint(
+      'localhost',
+      'https://script.google.com/macros/s/AKfycbxuhtitPc_u4C_ROO-amZN5rEFMItgk7A37GJh0kzDQ6RP8_zcCTFV-f7JgfZLD0jIB/exec'
+    ),
+    '/api/fledx'
+  );
+  assert.equal(
     PUBLIC_APPS_SCRIPT_ENDPOINT,
-    'https://script.google.com/macros/s/AKfycbxuhtitPc_u4C_ROO-amZN5rEFMItgk7A37GJh0kzDQ6RP8_zcCTFV-f7JgfZLD0jIB/exec'
+    'https://script.google.com/macros/s/AKfycbwltUiC965itXwiTvRmnIvX5Yk9SAa84qPEL1zCUxKsJYNfM-GNcNQBNJo4LPWyO7Cg/exec'
   );
   assert.equal(
     SHARED_CLOUD_RUN_ORIGIN,

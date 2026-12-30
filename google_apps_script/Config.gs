@@ -68,7 +68,16 @@ var FLEDX_SHEETS = {
   REPAIR_HISTORY: 'Repair_History',
   PARKING_TRANSFERS: 'Parking_Transfers',
   FINE_DISPUTES: 'Fine_Disputes',
-  DEVICE_TOKENS: 'Device_Tokens'
+  DEVICE_TOKENS: 'Device_Tokens',
+  // FLEDX Document, Permit & Equipment Management System Tabs
+  RIDER_DOCUMENTS: 'Rider_Documents',
+  BIKE_DOCUMENTS: 'Bike_Documents',
+  HELMET_INVENTORY: 'Helmet_Inventory',
+  BOX_INVENTORY: 'Box_Inventory',
+  SIM_INVENTORY: 'SIM_Inventory',
+  EQUIPMENT_ASSIGNMENTS: 'Equipment_Assignments',
+  EQUIPMENT_RETURNS: 'Equipment_Returns',
+  DOCUMENT_ALERTS: 'Document_Alerts'
 };
 
 var FLEDX_HEADERS = {
@@ -380,6 +389,53 @@ var FLEDX_HEADERS = {
   Device_Tokens: [
     'Token_ID', 'User_Type', 'User_ID', 'Device_Token', 'Platform', 'App_Scope',
     'Device_Label', 'Is_Active', 'Last_Seen_At', 'created_at', 'updated_at', 'updated_by'
+  ],
+  Rider_Documents: [
+    'Document_ID', 'Rider_ID', 'Rider_Name', 'Document_Category', 'Permit_Number',
+    'Permit_Type', 'Permit_Country', 'Document_Number', 'Issue_Date', 'Expiry_Date',
+    'Permit_Status', 'Document_Status', 'File_ID', 'Drive_File_ID', 'File_URL',
+    'File_Name', 'Mime_Type', 'Notes', 'Is_Replaced', 'Previous_Document_ID',
+    'Replaced_By_Doc_ID', 'Replaced_By', 'Replaced_At', 'Uploaded_By',
+    'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  Bike_Documents: [
+    'Document_ID', 'Bike_ID', 'Bike_Number', 'Document_Category', 'Document_Type',
+    'Document_Number', 'Issue_Date', 'Expiry_Date', 'Status', 'File_ID',
+    'Drive_File_ID', 'File_URL', 'File_Name', 'Mime_Type', 'Notes', 'Is_Replaced',
+    'Previous_Document_ID', 'Replaced_By_Doc_ID', 'Replaced_By', 'Replaced_At',
+    'Uploaded_By', 'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  Helmet_Inventory: [
+    'Helmet_ID', 'Helmet_Brand', 'Helmet_Size', 'Condition', 'Status',
+    'Assigned_Rider_ID', 'Issue_Date', 'Return_Date', 'Notes',
+    'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  Box_Inventory: [
+    'Box_ID', 'Box_Brand', 'Box_Color', 'Condition', 'Status',
+    'Assigned_Rider_ID', 'Issue_Date', 'Return_Date', 'Notes',
+    'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  SIM_Inventory: [
+    'SIM_ID', 'SIM_Number', 'SIM_Type', 'SIM_Provider', 'Status',
+    'Assigned_Rider_ID', 'Issue_Date', 'Return_Date', 'Notes',
+    'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  Equipment_Assignments: [
+    'Assignment_ID', 'Rider_ID', 'Rider_Name', 'Bike_Number', 'Equipment_Type',
+    'Equipment_ID', 'Brand', 'Issue_Date', 'Return_Date', 'Equipment_Status',
+    'Remarks', 'Assigned_By', 'Created_At', 'Updated_At', 'Is_Deleted'
+  ],
+  Equipment_Returns: [
+    'Return_ID', 'Assignment_ID', 'Rider_ID', 'Rider_Name', 'Equipment_Type',
+    'Equipment_ID', 'Brand', 'Issue_Date', 'Return_Date', 'Return_Condition',
+    'Next_Inventory_Status', 'Remarks', 'Processed_By', 'Created_At', 'Is_Deleted'
+  ],
+  Document_Alerts: [
+    'Alert_ID', 'Alert_Key', 'Source_Sheet', 'Document_ID', 'Entity_Type',
+    'Entity_ID', 'Entity_Name', 'Document_Category', 'Document_Number',
+    'Expiry_Date', 'Days_To_Expiry', 'Milestone', 'Severity', 'Message',
+    'Alert_Status', 'Acknowledged_By', 'Acknowledged_At', 'Created_At',
+    'Updated_At', 'Is_Deleted'
   ]
 };
 
@@ -401,6 +457,10 @@ var PROP_KEYS = {
   PARTS_REQUEST_PHOTOS_FOLDER_ID: 'FLEDX_PARTS_REQUEST_PHOTOS_FOLDER_ID',
   REPAIR_REQUEST_PHOTOS_FOLDER_ID: 'FLEDX_REPAIR_REQUEST_PHOTOS_FOLDER_ID',
   EMERGENCY_ALERTS_FOLDER_ID: 'FLEDX_EMERGENCY_ALERTS_FOLDER_ID',
+  RIDER_DOCUMENTS_FOLDER_ID: 'FLEDX_RIDER_DOCUMENTS_FOLDER_ID',
+  RIDER_PERMITS_FOLDER_ID: 'FLEDX_RIDER_PERMITS_FOLDER_ID',
+  BIKE_DOCUMENTS_FOLDER_ID: 'FLEDX_BIKE_DOCUMENTS_FOLDER_ID',
+  BIKE_PERMITS_FOLDER_ID: 'FLEDX_BIKE_PERMITS_FOLDER_ID',
   SESSION_SECRET: 'FLEDX_SESSION_SECRET',
   CLOUD_WEBHOOK_URL: 'FLEDX_CLOUD_WEBHOOK_URL',
   PROCESSED_KEYS_CACHE: 'FLEDX_PROCESSED_KEYS'

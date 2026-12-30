@@ -1,4 +1,3 @@
-import { Loader2 } from "lucide-react";
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -26,10 +25,13 @@ import {
   FileSpreadsheet,
   FileText,
   Gavel,
+  HardHat,
   History,
   KeyRound,
+  Layers,
   LayoutDashboard,
   ListChecks,
+  Loader2,
   Lock,
   LogOut,
   MapPin,
@@ -93,6 +95,8 @@ const GoogleSheetsSyncPanel = lazy(() => import('./GoogleSheetsSyncPanel.tsx'));
 const FirebaseMigrationPanel = lazy(() => import('./FirebaseMigrationPanel.tsx').then((m) => ({ default: m.FirebaseMigrationPanel })));
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
+const AdminDocEquipmentModule = lazy(() => import('./AdminDocEquipmentModule.tsx'));
+import { DOC_EQUIP_TAB_IDS, type DocEquipmentTabId } from './AdminDocEquipmentModule.tsx';
 import { OilInvoiceModal } from './OilInvoiceModal.tsx';
 import type { BulkImportModule } from './BulkDataImportModal.tsx';
 const BulkDataImportModal = lazy(() => import('./BulkDataImportModal.tsx').then((m) => ({ default: m.BulkDataImportModal })));
@@ -153,6 +157,19 @@ type AdminTab =
   | 'fines'
   | 'rider_accounts'
   | 'documents'
+  | 'rider_documents'
+  | 'rider_permits'
+  | 'bike_documents'
+  | 'bike_permits'
+  | 'bulk_documents'
+  | 'helmet_inventory'
+  | 'box_inventory'
+  | 'sim_inventory'
+  | 'equipment_assignment'
+  | 'equipment_returns'
+  | 'expiry_alerts'
+  | 'documents_reports'
+  | 'equipment_reports'
   | 'oil'
   | 'parts_catalogue'
   | 'parts_requests'
@@ -182,6 +199,19 @@ const VALID_ADMIN_TABS: AdminTab[] = [
   'fines',
   'rider_accounts',
   'documents',
+  'rider_documents',
+  'rider_permits',
+  'bike_documents',
+  'bike_permits',
+  'bulk_documents',
+  'helmet_inventory',
+  'box_inventory',
+  'sim_inventory',
+  'equipment_assignment',
+  'equipment_returns',
+  'expiry_alerts',
+  'documents_reports',
+  'equipment_reports',
   'oil',
   'parts_catalogue',
   'parts_requests',
@@ -329,6 +359,7 @@ export default function AdminPanel() {
   const [pinResetTarget, setPinResetTarget] = useState<{ AdminID: string; AdminName: string; PIN: string } | null>(null);
 
   const [dashboard, setDashboard] = useState<Record<string, unknown> | null>(null);
+  const [docEquipDash, setDocEquipDash] = useState<Record<string, any> | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState<boolean>(false);
   const [dashboardLoadError, setDashboardLoadError] = useState<string>('');
   const [riders, setRiders] = useState<Array<Record<string, unknown>>>([]);
@@ -1226,6 +1257,11 @@ export default function AdminPanel() {
       callFledxApi<typeof dropdowns>('getDropdownData', {}, 'none', ddOpts).then((ddRes) => {
         if (reqSeq === loadSeqRef.current && ddRes?.success && ddRes.data) {
           setDropdowns(ddRes.data);
+        }
+      }),
+      callFledxApi<Record<string, any>>('getDocEquipmentDashboard', {}, 'admin', opts).then((deRes) => {
+        if (reqSeq === loadSeqRef.current && deRes?.success && deRes.data) {
+          setDocEquipDash(deRes.data);
         }
       }),
     ]);
@@ -2289,7 +2325,26 @@ export default function AdminPanel() {
     { id: 'penalties', label: 'Penalty Approvals', icon: Gavel },
     { id: 'fines', label: 'Fine Management', icon: ShieldAlert },
     { id: 'rider_accounts', label: 'Rider Accounts & Security', icon: Users },
-    { id: 'documents', label: 'Documents', icon: FileCheck2 },
+    { id: 'documents', label: 'Documents & Drive', icon: FileCheck2 },
+    { id: 'rider_documents', label: 'Rider Documents', icon: FileText },
+    { id: 'rider_permits', label: 'Rider Permits', icon: FileCheck2 },
+    { id: 'bike_documents', label: 'Bike Documents', icon: FileText },
+    { id: 'bike_permits', label: 'Bike Permits', icon: Bike },
+    { id: 'bulk_documents', label: 'Bulk Documents Update', icon: Layers },
+    { id: 'helmet_inventory', label: 'Helmet Inventory', icon: HardHat },
+    { id: 'box_inventory', label: 'Box Inventory', icon: Package },
+    { id: 'sim_inventory', label: 'SIM Inventory', icon: Smartphone },
+    { id: 'equipment_assignment', label: 'Equipment Assignment', icon: ArrowLeftRight },
+    { id: 'equipment_returns', label: 'Equipment Returns', icon: RotateCcw },
+    {
+      id: 'expiry_alerts',
+      label: Number(docEquipDash?.openAlertsCount || 0) > 0
+        ? `Expiry Alerts (${docEquipDash?.openAlertsCount})`
+        : 'Expiry Alerts',
+      icon: Bell,
+    },
+    { id: 'documents_reports', label: 'Documents Reports', icon: BarChart3 },
+    { id: 'equipment_reports', label: 'Equipment Reports', icon: BarChart3 },
     { id: 'oil', label: oilPendingActionCount > 0 ? `Oil Change (${oilPendingActionCount})` : 'Oil Change', icon: Droplets },
     { id: 'parts_catalogue', label: `Parts Catalogue (${partsCatalogue.length})`, icon: Package },
     {
@@ -2853,6 +2908,65 @@ export default function AdminPanel() {
                         <div className="font-mono-num text-2xl font-bold text-[#102139] mt-1">{s.val}</div>
                       </div>
                     ))}
+                  </div>
+
+                  {/* Permits & Equipment Overview — 15 Live KPI Cards */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-display text-sm font-bold text-[#102139] sm:text-base">
+                          Permits &amp; Equipment Overview
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Live counts from Rider Permits, Bike Permits, Helmet, Box, and SIM inventories.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('expiry_alerts')}
+                          className="min-h-[36px] rounded-xl border border-red-200 bg-red-50 px-3 text-xs font-semibold text-red-800 hover:bg-red-100 whitespace-nowrap shrink-0"
+                        >
+                          Expiry Alerts ({Number(docEquipDash?.openAlertsCount ?? 0)})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('bulk_documents')}
+                          className="min-h-[36px] rounded-xl bg-[#102139] px-3 text-xs font-semibold text-white hover:bg-[#193357] whitespace-nowrap shrink-0"
+                        >
+                          Bulk Update
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                      {[
+                        { label: 'Total Rider Permits', val: docEquipDash?.totalRiderPermits ?? 0, tone: 'text-[#102139]', tab: 'rider_permits' as AdminTab },
+                        { label: 'Active Rider Permits', val: docEquipDash?.activeRiderPermits ?? 0, tone: 'text-emerald-700', tab: 'rider_permits' as AdminTab },
+                        { label: 'Expired Rider Permits', val: docEquipDash?.expiredRiderPermits ?? 0, tone: 'text-red-700', tab: 'rider_permits' as AdminTab },
+                        { label: 'Expiring Rider Permits', val: docEquipDash?.expiringRiderPermits ?? 0, tone: 'text-amber-700', tab: 'rider_permits' as AdminTab },
+                        { label: 'Total Bike Permits', val: docEquipDash?.totalBikePermits ?? 0, tone: 'text-[#102139]', tab: 'bike_permits' as AdminTab },
+                        { label: 'Expired Bike Permits', val: docEquipDash?.expiredBikePermits ?? 0, tone: 'text-red-700', tab: 'bike_permits' as AdminTab },
+                        { label: 'Total Helmets', val: docEquipDash?.helmets?.totalHelmets ?? 0, tone: 'text-[#102139]', tab: 'helmet_inventory' as AdminTab },
+                        { label: 'Available Helmets', val: docEquipDash?.helmets?.availableHelmets ?? 0, tone: 'text-emerald-700', tab: 'helmet_inventory' as AdminTab },
+                        { label: 'Issued Helmets', val: docEquipDash?.helmets?.issuedHelmets ?? 0, tone: 'text-sky-700', tab: 'helmet_inventory' as AdminTab },
+                        { label: 'Total Boxes', val: docEquipDash?.boxes?.totalBoxes ?? 0, tone: 'text-[#102139]', tab: 'box_inventory' as AdminTab },
+                        { label: 'Available Boxes', val: docEquipDash?.boxes?.availableBoxes ?? 0, tone: 'text-emerald-700', tab: 'box_inventory' as AdminTab },
+                        { label: 'Issued Boxes', val: docEquipDash?.boxes?.issuedBoxes ?? 0, tone: 'text-sky-700', tab: 'box_inventory' as AdminTab },
+                        { label: 'Total SIMs', val: docEquipDash?.sims?.totalSims ?? 0, tone: 'text-[#102139]', tab: 'sim_inventory' as AdminTab },
+                        { label: 'Available SIMs', val: docEquipDash?.sims?.availableSims ?? 0, tone: 'text-emerald-700', tab: 'sim_inventory' as AdminTab },
+                        { label: 'Issued SIMs', val: docEquipDash?.sims?.issuedSims ?? 0, tone: 'text-sky-700', tab: 'sim_inventory' as AdminTab },
+                      ].map((kpi) => (
+                        <button
+                          key={kpi.label}
+                          type="button"
+                          onClick={() => setActiveTab(kpi.tab)}
+                          className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 text-left transition-colors hover:border-[#16C5AC] hover:bg-white"
+                        >
+                          <div className="text-[11px] font-semibold text-slate-600">{kpi.label}</div>
+                          <div className={`font-mono text-2xl font-extrabold tabular-nums mt-1 ${kpi.tone}`}>{kpi.val}</div>
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
                   {/* Mulkiya Expiry Smart Indicators & Alerts */}
@@ -5958,6 +6072,30 @@ export default function AdminPanel() {
             </div>
           );
         })()}
+
+        {/* F0. COMPLETE DOCUMENT, PERMIT & EQUIPMENT MANAGEMENT SYSTEM (13 MENUS) */}
+        {DOC_EQUIP_TAB_IDS.includes(activeTab as DocEquipmentTabId) && (
+          <Suspense
+            fallback={
+              <div className="flex min-h-[200px] items-center justify-center rounded-2xl border border-slate-200 bg-white">
+                <Loader2 className="h-6 w-6 animate-spin text-[#16C5AC]" />
+              </div>
+            }
+          >
+            <AdminDocEquipmentModule
+              activeTab={activeTab as DocEquipmentTabId}
+              riders={riders}
+              bikes={bikes}
+              notify={notify}
+              onNavigateTab={(t) => setActiveTab(t)}
+              onDashboardChanged={() => {
+                void callFledxApi<Record<string, any>>('getDocEquipmentDashboard', {}, 'admin', { bypassCache: true }).then((res) => {
+                  if (res.success && res.data) setDocEquipDash(res.data);
+                });
+              }}
+            />
+          </Suspense>
+        )}
 
         {/* F. DOCUMENTS & GOOGLE DRIVE FILES REGISTRY */}
         {activeTab === 'documents' && (() => {

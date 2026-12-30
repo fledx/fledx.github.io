@@ -205,6 +205,9 @@ export function getStatusMeta(rawStatus: unknown, customLabel?: string): StatusM
       break;
 
     case 'ASSIGNED':
+    case 'ISSUED':
+    case 'TRANSFERRED':
+    case 'ACKNOWLEDGED':
     case 'MECHANIC_ACCEPTED':
       tone = 'blue';
       break;
@@ -245,6 +248,9 @@ export function getStatusMeta(rawStatus: unknown, customLabel?: string): StatusM
 
     case 'REJECTED':
     case 'SUSPENDED':
+    case 'DAMAGED':
+    case 'LOST':
+    case 'DEACTIVATED':
     case 'CONNECTION_ERROR':
     case 'DEAD_LETTER':
     case 'REVOKED':
@@ -255,6 +261,7 @@ export function getStatusMeta(rawStatus: unknown, customLabel?: string): StatusM
     case 'INACTIVE':
     case 'REASSIGNED':
     case 'OFF_DUTY':
+    case 'MISSING':
     case 'N/A':
     default:
       tone = 'grey';

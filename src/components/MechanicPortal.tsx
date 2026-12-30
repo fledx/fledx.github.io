@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCircle2,
   Clock,
+  FileCheck2,
   FileText,
   LogOut,
   ShieldAlert,
@@ -37,6 +38,7 @@ import {
   setMechanicToken,
 } from '../services/fledxClient.ts';
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
+const MechanicBikeDocsTab = lazy(() => import('./MechanicBikeDocsTab.tsx'));
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallBanner.tsx';
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 import { PushAlertButton } from './PushAlertButton.tsx';
@@ -97,7 +99,7 @@ function isDutyNetworkErrorMessage(msg?: string): boolean {
   );
 }
 
-type MechTab = 'dashboard' | 'oil' | 'jobs' | 'parts' | 'attendance' | 'notifications' | 'profile';
+type MechTab = 'dashboard' | 'oil' | 'jobs' | 'parts' | 'bikeDocs' | 'attendance' | 'notifications' | 'profile';
 
 interface MechanicPortalProps {
   defaultTab?: MechTab;
@@ -2443,16 +2445,28 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
             </div>
           </div>
         )}
+        {tab === 'bikeDocs' && (
+          <Suspense
+            fallback={
+              <div className="flex min-h-[160px] items-center justify-center rounded-2xl border border-slate-200 bg-white">
+                <Loader2 className="h-6 w-6 animate-spin text-[#16C5AC]" />
+              </div>
+            }
+          >
+            <MechanicBikeDocsTab authScope="mechanic" />
+          </Suspense>
+        )}
           </main>
 
           {/* Flex-Locked Bottom Navigation matching Rider App */}
-          <nav className="shrink-0 w-full min-h-16 bg-[#102139] border-t border-slate-700 grid grid-cols-5 z-30 shadow-2xl safe-bottom">
+          <nav className="shrink-0 w-full min-h-16 bg-[#102139] border-t border-slate-700 grid grid-cols-6 z-30 shadow-2xl safe-bottom">
             {(
               [
                 { id: 'dashboard', label: t.tabDashboard, icon: Wrench, badge: 0 },
                 { id: 'oil', label: t.tabOil, icon: Droplets, badge: activeOilJobs.length },
                 { id: 'jobs', label: t.tabJobs, icon: Bike, badge: jobs.length },
                 { id: 'parts', label: t.tabParts, icon: Package, badge: 0 },
+                { id: 'bikeDocs', label: 'Docs', icon: FileCheck2, badge: 0 },
                 { id: 'attendance', label: t.tabAttendance, icon: Clock, badge: 0 },
               ] as const
             ).map((item) => {

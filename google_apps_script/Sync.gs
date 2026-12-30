@@ -55,7 +55,15 @@ var SYNC_TAB_ID_COL_ = {
   Fine_Audit_Log: 'Audit_ID',
   Rider_Account_Audit: 'Audit_ID',
   Password_Reset_Requests: 'Reset_ID',
-  Rider_Sessions: 'Session_ID'
+  Rider_Sessions: 'Session_ID',
+  Rider_Documents: 'Document_ID',
+  Bike_Documents: 'Document_ID',
+  Helmet_Inventory: 'Helmet_ID',
+  Box_Inventory: 'Box_ID',
+  SIM_Inventory: 'SIM_ID',
+  Equipment_Assignments: 'Assignment_ID',
+  Equipment_Returns: 'Return_ID',
+  Document_Alerts: 'Alert_ID'
 };
 
 function authenticateSyncPayload_(payload) {

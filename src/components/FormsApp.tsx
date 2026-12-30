@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle2,
   ClipboardCheck,
+  FileCheck2,
   Image as ImageIcon,
   Loader2,
   LogOut,
@@ -37,9 +38,10 @@ import { FormsAllBikesTab } from './FormsAllBikesTab.tsx';
 import { withBasePath } from '../utils/appRouting.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { PushAlertButton } from './PushAlertButton.tsx';
+import FormsDocEquipmentTab from './FormsDocEquipmentTab.tsx';
 
 type Lang = 'en' | 'ar';
-type FormTab = 'allBikes' | 'handover' | 'receiving' | 'addBike' | 'inspection';
+type FormTab = 'allBikes' | 'handover' | 'receiving' | 'addBike' | 'inspection' | 'docsEquipment';
 
 interface EncodedPhoto {
   FileName: string;
@@ -983,8 +985,8 @@ export default function FormsApp() {
           </div>
         </div>
 
-        {/* 5 Large Mobile-First Tabs */}
-        <div className="max-w-7xl mx-auto px-3 sm:px-4 pb-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+        {/* 6 Large Mobile-First Tabs */}
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 pb-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
           {(
             [
               { id: 'allBikes', label: `All Bikes (${allBikes.length})`, icon: Bike },
@@ -992,6 +994,7 @@ export default function FormsApp() {
               { id: 'receiving', label: t.tabReceiving, icon: ClipboardCheck },
               { id: 'addBike', label: t.tabAddBike, icon: PlusCircle },
               { id: 'inspection', label: t.tabInspection, icon: Wrench },
+              { id: 'docsEquipment', label: lang === 'ar' ? 'الوثائق والمعدات' : 'Docs & Gear', icon: FileCheck2 },
             ] as const
           ).map((tabItem) => {
             const active = activeTab === tabItem.id;
@@ -1056,6 +1059,10 @@ export default function FormsApp() {
               void loadFormsData(true);
             }}
           />
+        )}
+
+        {activeTab === 'docsEquipment' && (
+          <FormsDocEquipmentTab riders={ridersList} bikes={allBikes} />
         )}
 
         {/* ==================== 1. HANDOVER FORM ==================== */}

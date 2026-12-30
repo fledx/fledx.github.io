@@ -100,6 +100,10 @@ import {
   type FineEngineContext,
 } from './fineService.ts';
 import {
+  handleDocEquipmentAction,
+  type DocEquipmentEngineContext,
+} from './docEquipmentEngine.ts';
+import {
   BIKE_DAMAGE_SEVERITIES,
   buildBikeHistoryEntry,
   buildCompleteBikeInventory,
@@ -228,6 +232,14 @@ export interface FledxDatabase {
   Repair_History?: Array<Record<string, unknown>>;
   Parking_Transfers?: Array<Record<string, unknown>>;
   Device_Tokens?: Array<Record<string, unknown>>;
+  Rider_Documents?: Array<Record<string, unknown>>;
+  Bike_Documents?: Array<Record<string, unknown>>;
+  Helmet_Inventory?: Array<Record<string, unknown>>;
+  Box_Inventory?: Array<Record<string, unknown>>;
+  SIM_Inventory?: Array<Record<string, unknown>>;
+  Equipment_Assignments?: Array<Record<string, unknown>>;
+  Equipment_Returns?: Array<Record<string, unknown>>;
+  Document_Alerts?: Array<Record<string, unknown>>;
   Rider_Account_Audit?: Array<Record<string, unknown>>;
   Password_Reset_Requests?: Array<Record<string, unknown>>;
   Rider_Sessions?: Array<Record<string, unknown>>;
@@ -1075,6 +1087,22 @@ function loadDb(): FledxDatabase {
   if (!Array.isArray(db.Bulk_Export_History)) {
     db.Bulk_Export_History = [];
     dirty = true;
+  }
+  const docEquipTables: Array<keyof FledxDatabase> = [
+    'Rider_Documents',
+    'Bike_Documents',
+    'Helmet_Inventory',
+    'Box_Inventory',
+    'SIM_Inventory',
+    'Equipment_Assignments',
+    'Equipment_Returns',
+    'Document_Alerts',
+  ];
+  for (const tbl of docEquipTables) {
+    if (!Array.isArray(db[tbl])) {
+      (db as unknown as Record<string, unknown>)[tbl] = [];
+      dirty = true;
+    }
   }
   if (!Array.isArray(db.Report_History)) {
     db.Report_History = [];
@@ -4252,6 +4280,29 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
 
   if (sess.type === 'RIDER') {
     const riderIdUpper = String(sess.subjectId).toUpperCase();
+    const riderDocMatch = (db.Rider_Documents || []).find(
+      (rd) =>
+        isNotDeleted(rd) &&
+        (String(rd.File_ID || '').trim() === resolvedFileId ||
+          String(rd.Drive_File_ID || '').trim() === resolvedFileId ||
+          String(rd.Document_ID || '').trim() === lookupId)
+    );
+    if (riderDocMatch) {
+      return String(riderDocMatch.Rider_ID || '').trim().toUpperCase() === riderIdUpper ? buildResult() : null;
+    }
+    const bikeDocMatch = (db.Bike_Documents || []).find(
+      (bd) =>
+        isNotDeleted(bd) &&
+        (String(bd.File_ID || '').trim() === resolvedFileId ||
+          String(bd.Drive_File_ID || '').trim() === resolvedFileId ||
+          String(bd.Document_ID || '').trim() === lookupId)
+    );
+    if (bikeDocMatch) {
+      const active = getActiveBikeForRider(db, sess.subjectId);
+      return active && String(active.BikeID || '').trim().toUpperCase() === String(bikeDocMatch.Bike_ID || '').trim().toUpperCase()
+        ? buildResult()
+        : null;
+    }
     if (docRec && String(docRec.RiderID || '').trim().toUpperCase() === riderIdUpper && normalizeDocType(docRec.DocumentType) !== 'MULKIYA') {
       return buildResult();
     }
@@ -4333,6 +4384,14 @@ export function getAuthorizedFileRecord(rawFileId: string, token: string): Autho
       );
       if (hasJob) return buildResult();
     }
+    const mechBikeDoc = (db.Bike_Documents || []).find(
+      (bd) =>
+        isNotDeleted(bd) &&
+        (String(bd.File_ID || '').trim() === resolvedFileId ||
+          String(bd.Drive_File_ID || '').trim() === resolvedFileId ||
+          String(bd.Document_ID || '').trim() === lookupId)
+    );
+    if (mechBikeDoc) return buildResult();
   }
   return null;
 }
@@ -12465,6 +12524,31 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
 
         const fineResult = await handleFineAction(fineCtx, action, payload);
         if (fineResult !== null) return fineResult;
+
+        const docEquipCtx: DocEquipmentEngineContext = {
+          ...fineCtx,
+          storageRoot: STORAGE_ROOT,
+          requireMechanicOrAdmin: (db, tok) => {
+            try {
+              const { admin: adm } = requireAdmin(db as FledxDatabase, tok, ['SUPER_ADMIN', 'ADMIN']);
+              return {
+                actorType: 'ADMIN',
+                actorId: String(adm.AdminEmail || adm.AdminID),
+                actorName: String(adm.AdminName || adm.AdminEmail || 'ADMIN'),
+              };
+            } catch {
+              const { mechanic: mech } = requireMechanic(db as FledxDatabase, tok);
+              const mRole = String(mech.Role || '').toUpperCase() === 'OIL_CHANGE_MECHANIC' ? 'OIL_MECHANIC' : 'MECHANIC';
+              return {
+                actorType: mRole,
+                actorId: String(mech.MechanicID || ''),
+                actorName: String(mech.FullName || mech.MechanicID || 'MECHANIC'),
+              };
+            }
+          },
+        };
+        const docEquipResult = await handleDocEquipmentAction(docEquipCtx, action, payload);
+        if (docEquipResult !== null) return docEquipResult;
 
         return err(`Unknown API action: ${action}`);
       }

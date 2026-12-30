@@ -170,6 +170,10 @@ function setupFledxSystem(options) {
   var partsPhotosFolder = ensureFolder_(props, PROP_KEYS.PARTS_REQUEST_PHOTOS_FOLDER_ID, 'Parts_Request_Photos', rootFolder);
   var repairPhotosFolder = ensureFolder_(props, PROP_KEYS.REPAIR_REQUEST_PHOTOS_FOLDER_ID, 'Repair_Request_Photos', rootFolder);
   var emergencyFolder = ensureFolder_(props, PROP_KEYS.EMERGENCY_ALERTS_FOLDER_ID, 'Emergency_Alerts', rootFolder);
+  ensureFolder_(props, PROP_KEYS.RIDER_DOCUMENTS_FOLDER_ID, 'Rider Documents', rootFolder);
+  ensureFolder_(props, PROP_KEYS.RIDER_PERMITS_FOLDER_ID, 'Rider Permits', rootFolder);
+  ensureFolder_(props, PROP_KEYS.BIKE_DOCUMENTS_FOLDER_ID, 'Bike Documents', rootFolder);
+  ensureFolder_(props, PROP_KEYS.BIKE_PERMITS_FOLDER_ID, 'Bike Permits', rootFolder);
 
   // Ensure session secret exists
   if (!props.getProperty(PROP_KEYS.SESSION_SECRET)) {
