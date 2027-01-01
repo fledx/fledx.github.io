@@ -257,6 +257,9 @@ export default function RiderMobileApp() {
   });
   const [regPhoto, setRegPhoto] = useState<{ base64: string; mimeType: string; fileName: string; previewUrl: string } | null>(null);
   const [regMsg, setRegMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [regCompletedRiderId, setRegCompletedRiderId] = useState<string>('');
+  const [regGpsSetupState, setRegGpsSetupState] = useState<'IDLE' | 'REQUESTING' | 'GRANTED' | 'DENIED' | 'UNSUPPORTED' | 'ERROR'>('IDLE');
+  const [regGpsSetupMsg, setRegGpsSetupMsg] = useState<string>('');
   const regFormRef = useRef<HTMLFormElement | null>(null);
 
   // Profile edit state
@@ -1037,6 +1040,15 @@ export default function RiderMobileApp() {
       regFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     });
     if (res.success) {
+      const submittedId = String(basePayload.RiderID || '').trim().toUpperCase();
+      setRegCompletedRiderId(submittedId);
+      setRegGpsSetupState('IDLE');
+      setRegGpsSetupMsg('');
+      try {
+        if (submittedId) localStorage.setItem(`fledx_gps_sharing_pref_${submittedId}`, 'true');
+      } catch {
+        // ignore storage error
+      }
       setRegForm({
         FullName: '',
         RiderID: '',
@@ -1060,6 +1072,41 @@ export default function RiderMobileApp() {
       });
       setRegPhoto(null);
     }
+  };
+
+  const handlePostRegLocationSetup = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setRegGpsSetupState('UNSUPPORTED');
+      setRegGpsSetupMsg('Geolocation is not supported on this device or browser.');
+      return;
+    }
+    setRegGpsSetupState('REQUESTING');
+    setRegGpsSetupMsg('');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setRegGpsSetupState('GRANTED');
+        setRegGpsSetupMsg(
+          `Location permission enabled (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}). GPS tracking will activate automatically once your account is approved and you sign in.`
+        );
+        try {
+          if (regCompletedRiderId) {
+            localStorage.setItem(`fledx_gps_sharing_pref_${regCompletedRiderId}`, 'true');
+          }
+        } catch {
+          // ignore storage error
+        }
+      },
+      (err) => {
+        if (err.code === 1) {
+          setRegGpsSetupState('DENIED');
+          setRegGpsSetupMsg('Location permission denied. You can allow it later in browser/phone Settings -> Location.');
+        } else {
+          setRegGpsSetupState('ERROR');
+          setRegGpsSetupMsg('Could not get a GPS fix right now. Ensure device Location/GPS is turned on and retry.');
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000 }
+    );
   };
 
   const handleLogout = async () => {
@@ -1763,11 +1810,57 @@ export default function RiderMobileApp() {
                 <form ref={regFormRef} onSubmit={handleRegister} className="flex-1 overflow-y-auto p-5 space-y-3.5">
                   {regMsg && (
                     <div
-                      className={`p-3 rounded-xl text-xs font-medium border ${
+                      className={`p-3 rounded-xl text-xs font-medium border space-y-2.5 ${
                         regMsg.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-700'
                       }`}
                     >
-                      {regMsg.text}
+                      <div>{regMsg.text}</div>
+                      {regMsg.ok && (
+                        <div className="pt-2 border-t border-emerald-200/80 space-y-2" data-testid="post-reg-location-setup">
+                          <div className="font-bold text-[#102139]">
+                            Step 2: Set Up Live GPS Location Permission
+                          </div>
+                          <p className="text-[11px] text-slate-600 leading-relaxed">
+                            Grant browser/OS location access now so fleet dispatch can receive real GPS updates across both Duty ON and Duty OFF after approval. No hidden tracking is ever used.
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handlePostRegLocationSetup}
+                              disabled={regGpsSetupState === 'REQUESTING'}
+                              data-testid="post-reg-enable-gps-btn"
+                              className="h-9 px-3.5 rounded-lg bg-[#102139] hover:bg-[#193256] text-white text-[11px] font-bold inline-flex items-center gap-1.5 disabled:opacity-60"
+                            >
+                              <Navigation className="w-3.5 h-3.5 text-[#16C5AC]" />
+                              <span>
+                                {regGpsSetupState === 'REQUESTING'
+                                  ? 'Requesting Location...'
+                                  : regGpsSetupState === 'GRANTED'
+                                  ? 'Location Enabled'
+                                  : 'Allow Location Permission'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAuthScreen('login')}
+                              className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-[#102139] text-[11px] font-bold"
+                            >
+                              Back to Login
+                            </button>
+                          </div>
+                          {regGpsSetupMsg && (
+                            <div
+                              className={`text-[11px] rounded-lg px-2.5 py-1.5 border ${
+                                regGpsSetupState === 'GRANTED'
+                                  ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
+                                  : 'bg-amber-50 border-amber-300 text-amber-900'
+                              }`}
+                            >
+                              {regGpsSetupMsg}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                   {/* Profile Photo Camera & Gallery Upload */}
@@ -4010,46 +4103,59 @@ export default function RiderMobileApp() {
                         </div>
                       </div>
 
-                      {/* Live Duty & GPS Tracking Status Bar */}
+                      {/* Live Duty & GPS Tracking Status Bar (Decoupled) */}
                       <div
                         className={`rounded-2xl p-4 border transition-colors ${
-                          gpsTracker.dutyStatus === 'ON_DUTY'
+                          gpsTracker.gpsPermission === 'DENIED'
+                            ? 'bg-red-50 border-red-300'
+                            : gpsTracker.isTrackingActive
                             ? 'bg-emerald-50 border-emerald-300'
-                            : 'bg-white border-slate-200'
+                            : 'bg-amber-50/70 border-amber-200'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div
                               className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                                gpsTracker.dutyStatus === 'ON_DUTY'
+                                gpsTracker.gpsPermission === 'DENIED'
+                                  ? 'bg-red-600 text-white'
+                                  : gpsTracker.isTrackingActive
                                   ? 'bg-emerald-600 text-white'
-                                  : 'bg-slate-100 text-[#102139]'
+                                  : 'bg-amber-500 text-white'
                               }`}
                             >
                               <Navigation className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
-                              <div className="text-xs font-extrabold text-[#102139] flex items-center gap-1.5">
+                              <div className="text-xs font-extrabold text-[#102139] flex items-center gap-1.5 flex-wrap">
                                 <span
                                   className={`w-2 h-2 rounded-full ${
-                                    gpsTracker.dutyStatus === 'ON_DUTY'
+                                    gpsTracker.gpsPermission === 'DENIED'
+                                      ? 'bg-red-600'
+                                      : gpsTracker.isTrackingActive
                                       ? 'bg-emerald-600 animate-pulse'
-                                      : 'bg-slate-400'
+                                      : 'bg-amber-500'
                                   }`}
                                 />
                                 <span>
-                                  {gpsTracker.dutyStatus === 'ON_DUTY'
-                                    ? 'Duty ON · Live GPS Tracking'
-                                    : 'Duty OFF · GPS Tracking Paused'}
+                                  {gpsTracker.dutyStatus === 'ON_DUTY' ? 'Duty ON' : 'Duty OFF'} ·{' '}
+                                  {gpsTracker.isTrackingActive
+                                    ? 'Live GPS Shared'
+                                    : gpsTracker.gpsPermission === 'DENIED'
+                                    ? 'GPS Unavailable (Denied)'
+                                    : !gpsTracker.locationSharingEnabled
+                                    ? 'GPS Paused'
+                                    : 'Location Permission Needed'}
                                 </span>
                               </div>
                               <div className="text-[11px] text-slate-600 font-mono-num truncate">
-                                {gpsTracker.lastPoint
+                                {gpsTracker.lastPoint && gpsTracker.isTrackingActive
                                   ? `${gpsTracker.lastPoint.latitude.toFixed(4)}, ${gpsTracker.lastPoint.longitude.toFixed(4)} · ${gpsTracker.lastPoint.speedKmh.toFixed(0)} km/h`
                                   : gpsTracker.gpsPermission === 'DENIED'
-                                  ? 'Location permission blocked'
-                                  : 'Start duty to enable live fleet GPS'}
+                                  ? 'Enable Location in browser/phone settings'
+                                  : !gpsTracker.locationSharingEnabled
+                                  ? 'Toggle GPS sharing ON inside Details'
+                                  : 'Tap Enable GPS to allow live fleet location'}
                                 {gpsTracker.pendingOfflineCount > 0
                                   ? ` · ${gpsTracker.pendingOfflineCount} offline queued`
                                   : ''}
@@ -4057,6 +4163,15 @@ export default function RiderMobileApp() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
+                            {gpsTracker.gpsPermission !== 'GRANTED' && (
+                              <button
+                                type="button"
+                                onClick={() => void gpsTracker.requestLocationPermission()}
+                                className="h-8 px-2.5 rounded-lg bg-[#102139] text-white text-[11px] font-bold"
+                              >
+                                Enable GPS
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={gpsTracker.actionPending}

@@ -225,6 +225,7 @@ export function useRealtimeSync(
     let versionTimer: number | null = null;
     let bootSeedTimer: number | null = null;
     let cancelled = false;
+    let sseConnected = false;
     let gasVersionUnsupported = false;
     let versionCheckInFlight = false;
     let lastVersionCheckAt = 0;
@@ -249,10 +250,12 @@ export function useRealtimeSync(
       try {
         es = new EventSource('/api/events/stream');
         es.onopen = () => {
+          sseConnected = true;
           if (!cancelled) setStatus('LIVE');
         };
         es.addEventListener('fledx-init', (e: MessageEvent) => {
           if (cancelled) return;
+          sseConnected = true;
           try {
             const data = JSON.parse(e.data) as RealtimeChangePayload;
             applyServerPayload(data);
@@ -263,6 +266,7 @@ export function useRealtimeSync(
         });
         es.addEventListener('fledx-change', (e: MessageEvent) => {
           if (cancelled) return;
+          sseConnected = true;
           try {
             const data = JSON.parse(e.data) as RealtimeChangePayload;
             scheduleChange({ ...data, source: 'server' });
@@ -271,11 +275,13 @@ export function useRealtimeSync(
           }
         });
         es.onerror = () => {
+          sseConnected = false;
           if (!cancelled) {
             setStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
           }
         };
       } catch {
+        sseConnected = false;
         setStatus('RECONNECTING');
       }
     };
@@ -367,6 +373,10 @@ export function useRealtimeSync(
     }
 
     versionTimer = window.setInterval(() => {
+      // Skip HTTP version poll when Express SSE stream is actively open and connected
+      if (!isGasMode && sseConnected && es && es.readyState === EventSource.OPEN) {
+        return;
+      }
       void checkVersion(false);
     }, isGasMode ? GAS_VERSION_POLL_MS : EXPRESS_VERSION_POLL_MS);
 

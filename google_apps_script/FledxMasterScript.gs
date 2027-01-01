@@ -16818,6 +16818,44 @@ function parseTrackingMsGas_(raw) {
   return ms || 0;
 }
 
+function validateTimestampGas_(raw, nowMs, maxFutureSkewMs, maxPastAgeMs) {
+  var s = String(raw === null || raw === undefined ? '' : raw).trim();
+  if (!s) return { ok: true, timestamp: nowDubai_(), ms: nowMs };
+  var ms = parseTrackingMsGas_(raw);
+  if (!ms || !isFinite(ms) || ms <= 0) {
+    return { ok: false, error: 'Invalid location timestamp format.' };
+  }
+  if (ms > nowMs + (maxFutureSkewMs || 120000)) {
+    return { ok: false, error: 'Location timestamp is too far in the future.' };
+  }
+  if (maxPastAgeMs && ms < nowMs - maxPastAgeMs) {
+    return { ok: false, error: 'Location timestamp is older than allowed retention.' };
+  }
+  return { ok: true, timestamp: s, ms: ms };
+}
+
+function isDuplicateHistoryGas_(existingRows, riderId, lat, lng, tsStr, tsMs) {
+  var target = String(riderId || '').trim().toUpperCase();
+  if (!target || !existingRows || !existingRows.length) return false;
+  for (var i = existingRows.length - 1; i >= Math.max(0, existingRows.length - 120); i--) {
+    var h = existingRows[i];
+    if (String(h.Rider_ID || '').trim().toUpperCase() !== target) continue;
+    var hLat = Number(h.Latitude);
+    var hLng = Number(h.Longitude);
+    if (!isFinite(hLat) || !isFinite(hLng)) continue;
+    var hTs = String(h.Location_Timestamp || '').trim();
+    if (hTs === tsStr && Math.abs(hLat - lat) < 0.00001 && Math.abs(hLng - lng) < 0.00001) {
+      return true;
+    }
+    var hMs = parseTrackingMsGas_(hTs);
+    if (hMs > 0 && Math.abs(hMs - tsMs) <= 5000) {
+      var distM = haversineKmGas_(hLat, hLng, lat, lng) * 1000;
+      if (distM <= 5) return true;
+    }
+  }
+  return false;
+}
+
 function getTrackingThresholdsGas_() {
   var m = getSettingsMap_();
   var delayed = Number(m.TRACKING_DELAYED_GPS_SECONDS);
@@ -16950,11 +16988,12 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'RED',
       deviceStatus: 'MAYBE_UNINSTALLED',
-      label: 'Possible Uninstall / Unreachable',
+      label: 'Unavailable · Possible Uninstall',
       statusReason: 'Push token invalidated and heartbeat unavailable.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected: true
     };
   }
@@ -16965,24 +17004,30 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'RED',
       deviceStatus: dutyStatus === 'ON_DUTY' ? 'UNREACHABLE' : 'OFFLINE',
-      label: dutyStatus === 'ON_DUTY' ? 'App Offline / Unreachable' : 'Offline',
-      statusReason: dutyStatus === 'ON_DUTY' ? 'On duty, but rider heartbeat timed out.' : 'Rider offline or duty stopped.',
+      label: dutyStatus === 'ON_DUTY' ? 'Unavailable · Offline / Unreachable' : 'Offline · Location Unavailable',
+      statusReason: dutyStatus === 'ON_DUTY'
+        ? 'On duty, but rider phone is offline, force-stopped, or heartbeat timed out.'
+        : 'Rider phone offline, force-stopped, or app closed.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected: uninstallSuspected
     };
   }
 
-  if (gpsPerm === 'DENIED') {
+  if (gpsPerm === 'DENIED' || gpsPerm === 'UNSUPPORTED') {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: 'GPS Permission Denied',
-      statusReason: 'App online, but GPS permission is denied.',
+      label: gpsPerm === 'UNSUPPORTED' ? 'Location Unavailable (Unsupported)' : 'Location Unavailable (Permission Denied)',
+      statusReason: gpsPerm === 'UNSUPPORTED'
+        ? 'Device does not support GPS geolocation.'
+        : 'App online, but location permission was denied or revoked.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected: uninstallSuspected
     };
   }
@@ -16997,6 +17042,7 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
         gpsAgeSeconds: gpsAge,
         heartbeatAgeSeconds: hbAge,
         isUpdating: false,
+        locationAvailable: Boolean(hasCoord),
         uninstallSuspected: uninstallSuspected
       };
     }
@@ -17008,18 +17054,48 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: true,
+      locationAvailable: true,
+      uninstallSuspected: uninstallSuspected
+    };
+  }
+
+  if (hasCoord && gpsAge !== null && gpsAge <= thresholds.delayedGpsSeconds) {
+    return {
+      color: 'GREEN',
+      deviceStatus: 'ONLINE',
+      label: 'Online & Live (Off Duty)',
+      statusReason: 'App online with permission granted; live GPS active while Off Duty.',
+      gpsAgeSeconds: gpsAge,
+      heartbeatAgeSeconds: hbAge,
+      isUpdating: true,
+      locationAvailable: true,
+      uninstallSuspected: uninstallSuspected
+    };
+  }
+
+  if (gpsPerm === 'GRANTED') {
+    return {
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      label: hasCoord ? 'Off Duty · GPS Delayed' : 'Off Duty · Acquiring GPS',
+      statusReason: gpsAge === null ? 'Waiting for GPS fix.' : ('Off Duty GPS update delayed (' + gpsAge + 's ago).'),
+      gpsAgeSeconds: gpsAge,
+      heartbeatAgeSeconds: hbAge,
+      isUpdating: false,
+      locationAvailable: Boolean(hasCoord),
       uninstallSuspected: uninstallSuspected
     };
   }
 
   return {
-    color: (hasCoord && gpsAge !== null && gpsAge <= thresholds.delayedGpsSeconds) ? 'GREEN' : 'RED',
-    deviceStatus: (hasCoord && gpsAge !== null && gpsAge <= thresholds.delayedGpsSeconds) ? 'ONLINE' : 'OFFLINE',
-    label: (hasCoord && gpsAge !== null && gpsAge <= thresholds.delayedGpsSeconds) ? 'Online (Off Duty)' : 'Off Duty',
-    statusReason: 'Duty is OFF_DUTY.',
+    color: 'YELLOW',
+    deviceStatus: 'DELAYED',
+    label: 'Location Setup Pending',
+    statusReason: 'App online, awaiting rider location permission setup.',
     gpsAgeSeconds: gpsAge,
     heartbeatAgeSeconds: hbAge,
     isUpdating: false,
+    locationAvailable: Boolean(hasCoord),
     uninstallSuspected: uninstallSuspected
   };
 }
@@ -17143,29 +17219,35 @@ function handleRiderStartDuty_(payload) {
 
   var coords = sanitizeGpsCoordsGas_(payload);
   if (coords.ok) {
-    var ts = String((payload && payload.timestamp) || nowStr);
-    liveUpdates.Latitude = coords.latitude;
-    liveUpdates.Longitude = coords.longitude;
-    liveUpdates.Accuracy_M = coords.accuracyM;
-    liveUpdates.Speed = coords.speedKmh;
-    liveUpdates.Heading = coords.heading;
-    liveUpdates.Location_Timestamp = ts;
-    devUpdates.Last_GPS_Update = ts;
-    appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
-      History_ID: generateId_('TRKH'),
-      Rider_ID: riderId,
-      Bike_Number: bikeNo,
-      Latitude: coords.latitude,
-      Longitude: coords.longitude,
-      Accuracy_M: coords.accuracyM,
-      Speed: coords.speedKmh,
-      Heading: coords.heading,
-      Duty_Status: 'ON_DUTY',
-      Location_Timestamp: ts,
-      Date_Key: todayDubai_(),
-      Point_Type: 'DUTY_START',
-      Created_At: nowStr
-    });
+    var tsValStart = validateTimestampGas_(payload && payload.timestamp, Date.now(), 120000, getTrackingThresholdsGas_().retentionDays * 86400000);
+    if (tsValStart.ok) {
+      var ts = tsValStart.timestamp;
+      liveUpdates.Latitude = coords.latitude;
+      liveUpdates.Longitude = coords.longitude;
+      liveUpdates.Accuracy_M = coords.accuracyM;
+      liveUpdates.Speed = coords.speedKmh;
+      liveUpdates.Heading = coords.heading;
+      liveUpdates.Location_Timestamp = ts;
+      devUpdates.Last_GPS_Update = ts;
+      var histStart = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
+      if (!isDuplicateHistoryGas_(histStart, riderId, coords.latitude, coords.longitude, ts, tsValStart.ms)) {
+        appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+          History_ID: generateId_('TRKH'),
+          Rider_ID: riderId,
+          Bike_Number: bikeNo,
+          Latitude: coords.latitude,
+          Longitude: coords.longitude,
+          Accuracy_M: coords.accuracyM,
+          Speed: coords.speedKmh,
+          Heading: coords.heading,
+          Duty_Status: 'ON_DUTY',
+          Location_Timestamp: ts,
+          Date_Key: ts.slice(0, 10) || todayDubai_(),
+          Point_Type: 'DUTY_START',
+          Created_At: nowStr
+        });
+      }
+    }
   }
 
   var liveRow = upsertLiveRowGas_(riderId, liveUpdates);
@@ -17191,6 +17273,8 @@ function handleRiderEndDuty_(payload) {
   var bike = getActiveBikeForRider_(riderId);
   var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
   var nowStr = nowDubai_();
+  var existingDev = findRowObj_(FLEDX_SHEETS.RIDER_DEVICE_STATUS, 'Rider_ID', riderId);
+  var effectivePerm = String((payload && payload.gpsPermission) || (existingDev && existingDev.GPS_Permission_Status) || 'UNKNOWN').toUpperCase();
 
   var liveUpdates = {
     Rider_Name: String(rider.FullName || riderId),
@@ -17204,7 +17288,8 @@ function handleRiderEndDuty_(payload) {
     Rider_Name: String(rider.FullName || riderId),
     Bike_Number: bikeNo,
     Duty_Status: 'OFF_DUTY',
-    Background_Mode: 'INACTIVE',
+    GPS_Permission_Status: effectivePerm,
+    Background_Mode: String((payload && payload.backgroundMode) || (effectivePerm === 'GRANTED' ? 'BACKGROUND_OFF_DUTY_WATCH' : 'PERMISSION_PENDING')).toUpperCase(),
     Last_Heartbeat: nowStr,
     Online_Status: 'ONLINE',
     Updated_At: nowStr
@@ -17212,33 +17297,39 @@ function handleRiderEndDuty_(payload) {
 
   var coords = sanitizeGpsCoordsGas_(payload);
   if (coords.ok) {
-    var ts = String((payload && payload.timestamp) || nowStr);
-    liveUpdates.Latitude = coords.latitude;
-    liveUpdates.Longitude = coords.longitude;
-    liveUpdates.Location_Timestamp = ts;
-    devUpdates.Last_GPS_Update = ts;
-    appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
-      History_ID: generateId_('TRKH'),
-      Rider_ID: riderId,
-      Bike_Number: bikeNo,
-      Latitude: coords.latitude,
-      Longitude: coords.longitude,
-      Accuracy_M: coords.accuracyM,
-      Speed: 0,
-      Heading: coords.heading,
-      Duty_Status: 'OFF_DUTY',
-      Location_Timestamp: ts,
-      Date_Key: todayDubai_(),
-      Point_Type: 'DUTY_END',
-      Created_At: nowStr
-    });
+    var tsValEnd = validateTimestampGas_(payload && payload.timestamp, Date.now(), 120000, getTrackingThresholdsGas_().retentionDays * 86400000);
+    if (tsValEnd.ok) {
+      var ts = tsValEnd.timestamp;
+      liveUpdates.Latitude = coords.latitude;
+      liveUpdates.Longitude = coords.longitude;
+      liveUpdates.Location_Timestamp = ts;
+      devUpdates.Last_GPS_Update = ts;
+      var histEnd = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
+      if (!isDuplicateHistoryGas_(histEnd, riderId, coords.latitude, coords.longitude, ts, tsValEnd.ms)) {
+        appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+          History_ID: generateId_('TRKH'),
+          Rider_ID: riderId,
+          Bike_Number: bikeNo,
+          Latitude: coords.latitude,
+          Longitude: coords.longitude,
+          Accuracy_M: coords.accuracyM,
+          Speed: 0,
+          Heading: coords.heading,
+          Duty_Status: 'OFF_DUTY',
+          Location_Timestamp: ts,
+          Date_Key: ts.slice(0, 10) || todayDubai_(),
+          Point_Type: 'DUTY_END',
+          Created_At: nowStr
+        });
+      }
+    }
   }
 
   var liveRow = upsertLiveRowGas_(riderId, liveUpdates);
   var devRow = upsertDeviceRowGas_(riderId, devUpdates);
-  resolveAlertsGas_(riderId, ['GPS_DELAYED', 'OFFLINE_TIMEOUT', 'GPS_DISABLED'], nowStr);
-  logActivity_('RIDER', riderId, 'RIDER_END_DUTY', 'Ended duty tracking');
-  return jsonOk_('Duty ended and live GPS tracking stopped.', {
+  resolveAlertsGas_(riderId, ['GPS_DELAYED', 'OFFLINE_TIMEOUT'], nowStr);
+  logActivity_('RIDER', riderId, 'RIDER_END_DUTY', 'Ended duty; location sharing remains decoupled based on permission.');
+  return jsonOk_('Duty ended; location status remains active while permission is granted.', {
     dutyStatus: 'OFF_DUTY',
     liveLocation: liveRow,
     deviceStatus: devRow,
@@ -17253,65 +17344,81 @@ function handleRiderUpdateLiveLocation_(payload) {
   var coords = sanitizeGpsCoordsGas_(payload);
   if (!coords.ok) return jsonErr_(coords.error || 'Invalid GPS coordinates.');
 
+  var nowMs = Date.now();
+  var thresholds = getTrackingThresholdsGas_();
+  var tsCheck = validateTimestampGas_(payload && payload.timestamp, nowMs, 120000, thresholds.retentionDays * 86400000);
+  if (!tsCheck.ok) return jsonErr_(tsCheck.error || 'Invalid location timestamp.');
+
   var bike = getActiveBikeForRider_(riderId);
   var bikeId = bike ? String(bike.BikeID || '') : '';
   var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
   var nowStr = nowDubai_();
-  var locTs = String((payload && payload.timestamp) || nowStr);
-  var dutyStatus = String((payload && payload.dutyStatus) || 'ON_DUTY').toUpperCase() === 'OFF_DUTY' ? 'OFF_DUTY' : 'ON_DUTY';
+  var locTs = tsCheck.timestamp;
+  var existingLive = findRowObj_(FLEDX_SHEETS.RIDER_LIVE_LOCATIONS, 'Rider_ID', riderId);
+  var existingLiveMs = existingLive ? parseTrackingMsGas_(existingLive.Location_Timestamp) : 0;
+  var rawDuty = String((payload && payload.dutyStatus) || (existingLive && existingLive.Duty_Status) || 'OFF_DUTY').toUpperCase();
+  var dutyStatus = rawDuty === 'ON_DUTY' ? 'ON_DUTY' : 'OFF_DUTY';
 
-  var liveRow = upsertLiveRowGas_(riderId, {
+  var liveUpdates = {
     Rider_Name: String(rider.FullName || riderId),
     Bike_ID: bikeId,
     Bike_Number: bikeNo,
     Mobile_Number: String(rider.Mobile || rider.Company_Number || ''),
-    Latitude: coords.latitude,
-    Longitude: coords.longitude,
-    Accuracy_M: coords.accuracyM,
-    Speed: coords.speedKmh,
-    Heading: coords.heading,
     Duty_Status: dutyStatus,
-    Location_Timestamp: locTs,
     Device_Status: 'ONLINE',
     Last_Heartbeat: nowStr,
     Pending_Offline_Count: Number((payload && payload.pendingOfflineCount) || 0),
     Updated_At: nowStr
-  });
-  var devRow = upsertDeviceRowGas_(riderId, {
+  };
+  var devUpdates = {
     Rider_Name: String(rider.FullName || riderId),
     Bike_Number: bikeNo,
     GPS_Permission_Status: 'GRANTED',
     Online_Status: 'ONLINE',
     Device_Status: 'ONLINE',
     Duty_Status: dutyStatus,
-    Last_GPS_Update: locTs,
     Last_Heartbeat: nowStr,
     Offline_Queue_Count: Number((payload && payload.pendingOfflineCount) || 0),
     Last_Error_Message: '',
     Updated_At: nowStr
-  });
+  };
+  if (tsCheck.ms >= existingLiveMs) {
+    liveUpdates.Latitude = coords.latitude;
+    liveUpdates.Longitude = coords.longitude;
+    liveUpdates.Accuracy_M = coords.accuracyM;
+    liveUpdates.Speed = coords.speedKmh;
+    liveUpdates.Heading = coords.heading;
+    liveUpdates.Location_Timestamp = locTs;
+    devUpdates.Last_GPS_Update = locTs;
+  }
 
-  appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
-    History_ID: generateId_('TRKH'),
-    Rider_ID: riderId,
-    Bike_Number: bikeNo,
-    Latitude: coords.latitude,
-    Longitude: coords.longitude,
-    Accuracy_M: coords.accuracyM,
-    Speed: coords.speedKmh,
-    Heading: coords.heading,
-    Duty_Status: dutyStatus,
-    Location_Timestamp: locTs,
-    Date_Key: locTs.slice(0, 10) || todayDubai_(),
-    Point_Type: String((payload && payload.pointType) || 'TRACK').toUpperCase(),
-    Created_At: nowStr
-  });
+  var liveRow = upsertLiveRowGas_(riderId, liveUpdates);
+  var devRow = upsertDeviceRowGas_(riderId, devUpdates);
+
+  var histRows = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
+  if (!isDuplicateHistoryGas_(histRows, riderId, coords.latitude, coords.longitude, locTs, tsCheck.ms)) {
+    appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+      History_ID: generateId_('TRKH'),
+      Rider_ID: riderId,
+      Bike_Number: bikeNo,
+      Latitude: coords.latitude,
+      Longitude: coords.longitude,
+      Accuracy_M: coords.accuracyM,
+      Speed: coords.speedKmh,
+      Heading: coords.heading,
+      Duty_Status: dutyStatus,
+      Location_Timestamp: locTs,
+      Date_Key: locTs.slice(0, 10) || todayDubai_(),
+      Point_Type: String((payload && payload.pointType) || 'TRACK').toUpperCase(),
+      Created_At: nowStr
+    });
+  }
   resolveAlertsGas_(riderId, ['GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
 
   return jsonOk_('Live location updated.', {
     liveLocation: liveRow,
     deviceStatus: devRow,
-    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), getTrackingThresholdsGas_())
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds)
   });
 }
 
@@ -17325,6 +17432,12 @@ function handleRiderBatchSyncLocations_(payload) {
   var bike = getActiveBikeForRider_(riderId);
   var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
   var nowStr = nowDubai_();
+  var nowMs = Date.now();
+  var thresholds = getTrackingThresholdsGas_();
+  var existingLive = findRowObj_(FLEDX_SHEETS.RIDER_LIVE_LOCATIONS, 'Rider_ID', riderId);
+  var existingLiveMs = existingLive ? parseTrackingMsGas_(existingLive.Location_Timestamp) : 0;
+  var curDuty = String((existingLive && existingLive.Duty_Status) || 'OFF_DUTY').toUpperCase() === 'ON_DUTY' ? 'ON_DUTY' : 'OFF_DUTY';
+  var histRows = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
   var synced = 0;
   var latest = null;
   for (var i = 0; i < pts.length; i++) {
@@ -17337,9 +17450,11 @@ function handleRiderBatchSyncLocations_(payload) {
       speedUnit: 'kmh',
       heading: pt.heading
     });
-    if (!coords.ok) continue;
-    var ts = String(pt.timestamp || nowStr);
-    appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+    var tsCheck = validateTimestampGas_(pt.timestamp, nowMs, 120000, thresholds.retentionDays * 86400000);
+    if (!coords.ok || !tsCheck.ok) continue;
+    var ts = tsCheck.timestamp;
+    if (isDuplicateHistoryGas_(histRows, riderId, coords.latitude, coords.longitude, ts, tsCheck.ms)) continue;
+    var rec = {
       History_ID: generateId_('TRKH'),
       Rider_ID: riderId,
       Bike_Number: bikeNo,
@@ -17348,27 +17463,27 @@ function handleRiderBatchSyncLocations_(payload) {
       Accuracy_M: coords.accuracyM,
       Speed: coords.speedKmh,
       Heading: coords.heading,
-      Duty_Status: 'ON_DUTY',
+      Duty_Status: curDuty,
       Location_Timestamp: ts,
       Date_Key: ts.slice(0, 10) || todayDubai_(),
       Point_Type: pt.pointType || 'OFFLINE_SYNC',
       Created_At: nowStr
-    });
+    };
+    appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, rec);
+    histRows.push(rec);
     synced++;
-    latest = { coords: coords, ts: ts };
+    if (!latest || tsCheck.ms >= latest.ms) {
+      latest = { coords: coords, ts: ts, ms: tsCheck.ms };
+    }
   }
-  var liveRow = upsertLiveRowGas_(riderId, {
+  var liveUpd = {
     Rider_Name: String(rider.FullName || riderId),
     Bike_Number: bikeNo,
-    Latitude: latest ? latest.coords.latitude : undefined,
-    Longitude: latest ? latest.coords.longitude : undefined,
-    Speed: latest ? latest.coords.speedKmh : undefined,
-    Location_Timestamp: latest ? latest.ts : undefined,
     Pending_Offline_Count: 0,
     Last_Heartbeat: nowStr,
     Updated_At: nowStr
-  });
-  var devRow = upsertDeviceRowGas_(riderId, {
+  };
+  var devUpd = {
     Rider_Name: String(rider.FullName || riderId),
     Bike_Number: bikeNo,
     Online_Status: 'ONLINE',
@@ -17376,14 +17491,23 @@ function handleRiderBatchSyncLocations_(payload) {
     Offline_Queue_Count: 0,
     Last_Heartbeat: nowStr,
     Updated_At: nowStr
-  });
+  };
+  if (latest && latest.ms >= existingLiveMs) {
+    liveUpd.Latitude = latest.coords.latitude;
+    liveUpd.Longitude = latest.coords.longitude;
+    liveUpd.Speed = latest.coords.speedKmh;
+    liveUpd.Location_Timestamp = latest.ts;
+    devUpd.Last_GPS_Update = latest.ts;
+  }
+  var liveRow = upsertLiveRowGas_(riderId, liveUpd);
+  var devRow = upsertDeviceRowGas_(riderId, devUpd);
   resolveAlertsGas_(riderId, ['OFFLINE_TIMEOUT', 'GPS_DELAYED', 'POSSIBLE_UNINSTALL'], nowStr);
   return jsonOk_('Synced ' + synced + ' offline GPS point(s).', {
     syncedCount: synced,
     skippedCount: pts.length - synced,
     liveLocation: liveRow,
     deviceStatus: devRow,
-    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), getTrackingThresholdsGas_())
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds)
   });
 }
 
@@ -17396,6 +17520,8 @@ function handleRiderSendHeartbeat_(payload) {
   var nowStr = nowDubai_();
   var gpsPerm = String((payload && (payload.gpsPermission || payload.gpsPermissionStatus)) || 'UNKNOWN').toUpperCase();
   var pushStatus = String((payload && payload.pushTokenStatus) || 'UNKNOWN').toUpperCase();
+  var existingLive = findRowObj_(FLEDX_SHEETS.RIDER_LIVE_LOCATIONS, 'Rider_ID', riderId);
+  var dutyStatus = String((existingLive && existingLive.Duty_Status) || 'OFF_DUTY').toUpperCase();
 
   var liveRow = upsertLiveRowGas_(riderId, {
     Rider_Name: String(rider.FullName || riderId),
@@ -17409,6 +17535,7 @@ function handleRiderSendHeartbeat_(payload) {
     Bike_Number: bikeNo,
     GPS_Permission_Status: gpsPerm,
     Push_Token_Status: pushStatus,
+    Background_Mode: String((payload && payload.backgroundMode) || ''),
     Online_Status: 'ONLINE',
     Last_Heartbeat: nowStr,
     Offline_Queue_Count: Number((payload && payload.pendingOfflineCount) || 0),
@@ -17416,7 +17543,11 @@ function handleRiderSendHeartbeat_(payload) {
     Updated_At: nowStr
   });
   resolveAlertsGas_(riderId, ['OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
-  if (gpsPerm === 'GRANTED') resolveAlertsGas_(riderId, ['GPS_DISABLED'], nowStr);
+  if (gpsPerm === 'DENIED') {
+    raiseAlertGas_('GPS_DISABLED', dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM', riderId, String(rider.FullName || riderId), bikeNo, 'GPS location permission denied (' + dutyStatus + ').', todayDubai_(), nowStr);
+  } else if (gpsPerm === 'GRANTED') {
+    resolveAlertsGas_(riderId, ['GPS_DISABLED'], nowStr);
+  }
   return jsonOk_('Device heartbeat recorded.', {
     liveLocation: liveRow,
     deviceStatus: devRow,
@@ -17477,7 +17608,7 @@ function handleAdminGetLiveRiderTracking_(payload) {
   var items = [];
   for (var r = 0; r < riders.length; r++) {
     var row = riders[r];
-    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE' || String(row.Status || '').toUpperCase() !== 'APPROVED') continue;
+    if (String(row.Is_Deleted || '').toUpperCase() === 'TRUE' || String(row.Status || '').toUpperCase() === 'REJECTED') continue;
     var rid = String(row.RiderID || '').trim().toUpperCase();
     var bike = getActiveBikeForRider_(rid);
     var live = liveMap[rid] || null;
@@ -17485,9 +17616,15 @@ function handleAdminGetLiveRiderTracking_(payload) {
     var cls = classifyTrackingGas_(live, dev, nowMs, thresholds);
     var lat = live && live.Latitude !== '' ? Number(live.Latitude) : null;
     var lng = live && live.Longitude !== '' ? Number(live.Longitude) : null;
+    var validCoord = lat !== null && lng !== null && isFinite(lat) && isFinite(lng) &&
+      lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 &&
+      (Math.abs(lat) > 0.00001 || Math.abs(lng) > 0.00001);
+    var lastSeen = String((dev && dev.Last_Heartbeat) || (live && live.Last_Heartbeat) || (live && live.Location_Timestamp) || (dev && dev.Last_GPS_Update) || '');
     items.push({
       Rider_ID: rid,
       Rider_Name: String(row.FullName || rid),
+      Approval_Status: String(row.Status || 'PENDING').toUpperCase(),
+      Account_Status: String(row.Account_Status || 'Active'),
       Bike_ID: bike ? String(bike.BikeID || '') : '',
       Bike_Number: String((live && live.Bike_Number) || (bike && bike.RegistrationNumber) || row.BikeNumber || ''),
       Bike_Brand: bike ? String(bike.BikeBrand || '') : String(row.BikeBrand || ''),
@@ -17496,12 +17633,13 @@ function handleAdminGetLiveRiderTracking_(payload) {
       Personal_Number: String(row.Personal_Number || ''),
       ProfilePhotoFileID: String(row.ProfilePhotoFileID || ''),
       Profile_Photo_URL: row.ProfilePhotoFileID ? ('/api/files/' + encodeURIComponent(row.ProfilePhotoFileID)) : '',
-      Latitude: isFinite(lat) && lat !== 0 ? lat : null,
-      Longitude: isFinite(lng) && lng !== 0 ? lng : null,
+      Latitude: validCoord ? lat : null,
+      Longitude: validCoord ? lng : null,
       Speed: Number((live && live.Speed) || 0),
       Duty_Status: String((live && live.Duty_Status) || (dev && dev.Duty_Status) || 'OFF_DUTY').toUpperCase(),
       Location_Timestamp: String((live && live.Location_Timestamp) || (dev && dev.Last_GPS_Update) || ''),
       Last_Heartbeat: String((dev && dev.Last_Heartbeat) || (live && live.Last_Heartbeat) || ''),
+      Last_Seen: lastSeen,
       GPS_Permission_Status: String((dev && dev.GPS_Permission_Status) || 'UNKNOWN'),
       Push_Token_Status: String((dev && dev.Push_Token_Status) || 'UNKNOWN'),
       Device_Platform: String((dev && dev.Device_Platform) || ''),
@@ -17514,9 +17652,14 @@ function handleAdminGetLiveRiderTracking_(payload) {
   var filterMode = String((payload && payload.filterMode) || 'ALL').trim().toUpperCase();
   var filteredItems = items.filter(function (item) {
     if (filterMode === 'ON_DUTY' && item.Duty_Status !== 'ON_DUTY') return false;
+    if (filterMode === 'OFF_DUTY' && item.Duty_Status === 'ON_DUTY') return false;
     if (filterMode === 'ONLINE' && item.classification.color !== 'GREEN') return false;
     if (filterMode === 'DELAYED' && item.classification.color !== 'YELLOW') return false;
     if (filterMode === 'OFFLINE' && item.classification.color !== 'RED') return false;
+    if ((filterMode === 'UNAVAILABLE' || filterMode === 'NOT_UPDATING') &&
+      item.classification.color === 'GREEN' && item.classification.isUpdating && item.Latitude !== null && item.Longitude !== null) {
+      return false;
+    }
     if (filterMode === 'UNINSTALLED' && item.classification.deviceStatus !== 'MAYBE_UNINSTALLED') return false;
     if (searchQ) {
       var hay = [item.Rider_ID, item.Rider_Name, item.Bike_Number, item.Mobile_Number, item.Company_Number, item.Personal_Number].join(' ').toLowerCase();
@@ -17603,7 +17746,8 @@ function handleAdminGetRiderLocationHistory_(payload) {
   var targetRider = String((payload && payload.riderId) || '').trim().toUpperCase();
   var targetBike = String((payload && payload.bikeNumber) || '').trim().toUpperCase();
   var rawDate = String((payload && (payload.dateKey || payload.date)) || '').trim();
-  var dateKey = rawDate.toUpperCase() === 'TODAY' ? todayDubai_() : rawDate;
+  var upperDate = rawDate.toUpperCase();
+  var dateKey = upperDate === 'TODAY' ? todayDubai_() : (upperDate === 'ALL' ? '' : rawDate);
   var startDate = String((payload && payload.startDate) || '').trim();
   var endDate = String((payload && payload.endDate) || '').trim();
 
@@ -17619,11 +17763,27 @@ function handleAdminGetRiderLocationHistory_(payload) {
     return parseTrackingMsGas_(a.Location_Timestamp || a.Created_At) - parseTrackingMsGas_(b.Location_Timestamp || b.Created_At);
   });
 
+  var totalPoints = all.length;
+  var pageSizeRaw = Number(payload && payload.pageSize);
+  var pageSize = isFinite(pageSizeRaw) && pageSizeRaw > 0 ? Math.min(500, Math.round(pageSizeRaw)) : 100;
+  var totalPages = Math.max(1, Math.ceil(totalPoints / pageSize));
+  var pageRaw = Number(payload && payload.page);
+  var page = isFinite(pageRaw) && pageRaw >= 1 ? Math.min(totalPages, Math.round(pageRaw)) : 1;
+  var startIdx = (page - 1) * pageSize;
+  var paged = all.slice(startIdx, startIdx + pageSize);
+
   return jsonOk_('Rider location history loaded.', {
     riderId: targetRider,
     bikeNumber: targetBike,
     dateKey: dateKey,
-    points: all,
+    points: paged,
+    pagination: {
+      page: page,
+      pageSize: pageSize,
+      totalPoints: totalPoints,
+      totalPages: totalPages,
+      hasMore: page < totalPages
+    },
     summary: summarizeRouteGas_(all)
   });
 }

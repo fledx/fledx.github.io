@@ -39,7 +39,7 @@ export interface GeoPointInput {
   speedKmh?: number | null;
   heading?: number | null;
   timestamp: string;
-  pointType?: 'DUTY_START' | 'TRACK' | 'DUTY_END' | 'OFFLINE_SYNC';
+  pointType?: 'DUTY_START' | 'TRACK' | 'BACKGROUND_TRACK' | 'DUTY_END' | 'OFFLINE_SYNC';
 }
 
 export interface TrackingClassification {
@@ -50,6 +50,7 @@ export interface TrackingClassification {
   gpsAgeSeconds: number | null;
   heartbeatAgeSeconds: number | null;
   isUpdating: boolean;
+  locationAvailable?: boolean;
   uninstallSuspected: boolean;
 }
 
@@ -70,6 +71,9 @@ export type LiveTrackingFilterMode =
   | 'ONLINE'
   | 'OFFLINE'
   | 'ON_DUTY'
+  | 'OFF_DUTY'
+  | 'DELAYED'
+  | 'UNAVAILABLE'
   | 'NOT_UPDATING';
 
 const DUBAI_OFFSET_MS = 4 * 60 * 60 * 1000;
@@ -127,6 +131,56 @@ export function formatDubaiTimestamp(ms = Date.now()): string {
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
   const ss = String(d.getUTCSeconds()).padStart(2, '0');
   return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+}
+
+export function validateServerTrackingTimestamp(
+  raw: unknown,
+  nowMs = Date.now(),
+  maxFutureSkewMs = 120_000,
+  maxPastAgeMs = 30 * 24 * 60 * 60 * 1000
+): { ok: boolean; timestamp: string; ms: number; error?: string } {
+  const s = String(raw ?? '').trim();
+  if (!s) {
+    return {
+      ok: true,
+      timestamp: formatDubaiTimestamp(nowMs),
+      ms: nowMs,
+    };
+  }
+
+  const parsedMs = parseTrackingTimestampMs(raw);
+  if (parsedMs === null || !Number.isFinite(parsedMs) || parsedMs <= 0) {
+    return {
+      ok: false,
+      timestamp: '',
+      ms: 0,
+      error: 'Invalid location timestamp format.',
+    };
+  }
+
+  if (parsedMs > nowMs + maxFutureSkewMs) {
+    return {
+      ok: false,
+      timestamp: '',
+      ms: 0,
+      error: 'Location timestamp is too far in the future.',
+    };
+  }
+
+  if (parsedMs < nowMs - maxPastAgeMs) {
+    return {
+      ok: false,
+      timestamp: '',
+      ms: 0,
+      error: 'Location timestamp is older than allowed history retention.',
+    };
+  }
+
+  return {
+    ok: true,
+    timestamp: formatDubaiTimestamp(parsedMs),
+    ms: parsedMs,
+  };
 }
 
 export function sanitizeCoordinates(input: {
@@ -212,6 +266,53 @@ export function calculateRouteDistanceKm(
     if (Number.isFinite(seg) && seg >= 0) total += seg;
   }
   return Math.round(total * 100) / 100;
+}
+
+export function isDuplicateHistoryPoint(
+  existingRows: Array<Record<string, unknown>>,
+  candidate: {
+    riderId: string;
+    latitude: number;
+    longitude: number;
+    timestampMs: number;
+    timestampStr: string;
+  },
+  burstWindowMs = 5_000,
+  burstRadiusMeters = 5
+): boolean {
+  const targetRider = String(candidate.riderId || '').trim().toUpperCase();
+  if (!targetRider || !Array.isArray(existingRows) || existingRows.length === 0) return false;
+
+  for (let i = existingRows.length - 1; i >= 0; i--) {
+    const h = existingRows[i];
+    if (String(h.Rider_ID || '').trim().toUpperCase() !== targetRider) continue;
+
+    const hLat = Number(h.Latitude);
+    const hLng = Number(h.Longitude);
+    if (!Number.isFinite(hLat) || !Number.isFinite(hLng)) continue;
+
+    const hTsStr = String(h.Location_Timestamp || '').trim();
+    const hMs = parseTrackingTimestampMs(hTsStr);
+
+    if (
+      hTsStr === candidate.timestampStr &&
+      Math.abs(hLat - candidate.latitude) < 0.00001 &&
+      Math.abs(hLng - candidate.longitude) < 0.00001
+    ) {
+      return true;
+    }
+
+    if (hMs !== null && Math.abs(hMs - candidate.timestampMs) <= burstWindowMs) {
+      const distMeters = haversineDistanceKm(
+        { latitude: hLat, longitude: hLng },
+        { latitude: candidate.latitude, longitude: candidate.longitude }
+      ) * 1000;
+      if (distMeters <= burstRadiusMeters) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function summarizeRoutePoints(
@@ -379,11 +480,12 @@ export function classifyRiderTrackingStatus(
     return {
       color: 'RED',
       deviceStatus: 'MAYBE_UNINSTALLED',
-      label: 'Possible Uninstall / Unreachable',
+      label: 'Unavailable · Possible Uninstall',
       statusReason: `Push token status is ${pushStatus} and device heartbeat is unavailable.`,
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected: true,
     };
   }
@@ -398,27 +500,32 @@ export function classifyRiderTrackingStatus(
     return {
       color: 'RED',
       deviceStatus: dutyStatus === 'ON_DUTY' ? 'UNREACHABLE' : 'OFFLINE',
-      label: dutyStatus === 'ON_DUTY' ? 'App Offline / Unreachable' : 'Offline',
+      label: dutyStatus === 'ON_DUTY' ? 'Unavailable · Offline / Unreachable' : 'Offline · Location Unavailable',
       statusReason:
         dutyStatus === 'ON_DUTY'
-          ? 'On duty, but rider app heartbeat or connection timed out.'
-          : 'Rider app offline or duty not active.',
+          ? 'On duty, but rider phone is offline, force-stopped, or heartbeat timed out.'
+          : 'Rider phone offline, force-stopped, or app closed (last seen recorded if available).',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected,
     };
   }
 
-  if (gpsPerm === 'DENIED') {
+  if (gpsPerm === 'DENIED' || gpsPerm === 'UNSUPPORTED') {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: 'GPS Permission Denied',
-      statusReason: 'Rider app is reachable, but location permission is denied on the device.',
+      label: gpsPerm === 'UNSUPPORTED' ? 'Location Unavailable (Unsupported)' : 'Location Unavailable (Permission Denied)',
+      statusReason:
+        gpsPerm === 'UNSUPPORTED'
+          ? 'Rider browser/device does not support GPS geolocation.'
+          : 'Rider app is online, but location permission was denied or revoked.',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected,
     };
   }
@@ -436,6 +543,7 @@ export function classifyRiderTrackingStatus(
         gpsAgeSeconds,
         heartbeatAgeSeconds,
         isUpdating: false,
+        locationAvailable: Boolean(hasValidCoord),
         uninstallSuspected,
       };
     }
@@ -448,32 +556,52 @@ export function classifyRiderTrackingStatus(
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: true,
+      locationAvailable: true,
       uninstallSuspected,
     };
   }
 
-  // Off duty but app recently sent a heartbeat
+  // Off duty with active app heartbeat — location still updates whenever permission is granted
   if (hasValidCoord && gpsAgeSeconds !== null && gpsAgeSeconds <= thresholds.delayedGpsSeconds) {
     return {
       color: 'GREEN',
       deviceStatus: 'ONLINE',
-      label: 'Online (Off Duty)',
-      statusReason: 'App is online; duty tracking paused.',
+      label: 'Online & Live (Off Duty)',
+      statusReason: 'App is online with permission granted; live GPS active while Off Duty.',
+      gpsAgeSeconds,
+      heartbeatAgeSeconds,
+      isUpdating: true,
+      locationAvailable: true,
+      uninstallSuspected,
+    };
+  }
+
+  if (gpsPerm === 'GRANTED') {
+    return {
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      label: hasValidCoord ? 'Off Duty · GPS Delayed' : 'Off Duty · Acquiring GPS',
+      statusReason:
+        gpsAgeSeconds === null
+          ? 'App is online (Off Duty) with GPS permission granted; waiting for GPS fix.'
+          : `Off Duty GPS update delayed (${gpsAgeSeconds}s since last fix).`,
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
+      locationAvailable: Boolean(hasValidCoord),
       uninstallSuspected,
     };
   }
 
   return {
-    color: 'RED',
-    deviceStatus: 'OFFLINE',
-    label: 'Off Duty / No Live GPS',
-    statusReason: 'Duty is OFF_DUTY; live background tracking is stopped.',
+    color: 'YELLOW',
+    deviceStatus: 'DELAYED',
+    label: 'Location Setup Pending',
+    statusReason: 'App is online, awaiting rider location permission setup.',
     gpsAgeSeconds,
     heartbeatAgeSeconds,
     isUpdating: false,
+    locationAvailable: Boolean(hasValidCoord),
     uninstallSuspected,
   };
 }
@@ -512,7 +640,6 @@ export interface LiveRiderViewItem {
   classification: TrackingClassification;
   Latitude: number | null;
   Longitude: number | null;
-  [key: string]: unknown;
 }
 
 export function filterLiveRiders<T extends LiveRiderViewItem>(
@@ -543,10 +670,17 @@ export function filterLiveRiders<T extends LiveRiderViewItem>(
         return item.classification.color === 'RED';
       case 'ON_DUTY':
         return String(item.Duty_Status || '').toUpperCase() === 'ON_DUTY';
+      case 'OFF_DUTY':
+        return String(item.Duty_Status || '').toUpperCase() !== 'ON_DUTY';
+      case 'DELAYED':
+        return item.classification.color === 'YELLOW';
+      case 'UNAVAILABLE':
       case 'NOT_UPDATING':
         return (
-          item.classification.color === 'YELLOW' ||
-          (String(item.Duty_Status || '').toUpperCase() === 'ON_DUTY' && !item.classification.isUpdating)
+          item.classification.color !== 'GREEN' ||
+          !item.classification.isUpdating ||
+          item.Latitude === null ||
+          item.Longitude === null
         );
       case 'ALL':
       default:

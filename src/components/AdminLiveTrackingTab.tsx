@@ -45,6 +45,7 @@ import { callFledxApi, downloadSecureFile, getSecureFileUrl } from '../services/
 import SecureFileImage from './SecureFileImage.tsx';
 import StatusBadge from './StatusBadge.tsx';
 import {
+  filterLiveRiders,
   formatDubaiDateKey,
   type LiveTrackingFilterMode,
   type RouteSummary,
@@ -58,6 +59,8 @@ const DEFAULT_CENTER = { lat: 25.2048, lng: 55.2708 }; // Dubai Fleet Hub
 interface LiveRiderRow {
   Rider_ID: string;
   Rider_Name: string;
+  Approval_Status?: string;
+  Account_Status?: string;
   Bike_ID: string;
   Bike_Number: string;
   Bike_Brand?: string;
@@ -75,6 +78,7 @@ interface LiveRiderRow {
   Duty_Started_At?: string;
   Location_Timestamp?: string;
   Last_Heartbeat?: string;
+  Last_Seen?: string;
   GPS_Permission_Status?: string;
   Push_Token_Status?: string;
   Device_Platform?: string;
@@ -182,33 +186,47 @@ function FleetCameraController({
 }) {
   const map = useMap();
   const coreLib = useMapsLibrary('core');
+  const hasInitializedRef = useRef(false);
+  const lastTriggerRef = useRef(0);
+  const ridersRef = useRef(riders);
+  ridersRef.current = riders;
 
   useEffect(() => {
     if (!map) return;
+    const isExplicitTrigger = focusTrigger !== lastTriggerRef.current;
+    const valid = ridersRef.current.filter((r) => r.Latitude !== null && r.Longitude !== null);
+
+    // Only move camera on initial coordinate load or explicit admin action (dropdown select / Fit All / Center button).
+    // Background polling updates markers smoothly without resetting admin's manual zoom or pan.
+    if (!isExplicitTrigger && hasInitializedRef.current) return;
+    if (valid.length === 0 && !focusedRiderId) return;
+
+    lastTriggerRef.current = focusTrigger;
+
     if (focusedRiderId) {
-      const target = riders.find(
-        (r) => r.Rider_ID === focusedRiderId && r.Latitude !== null && r.Longitude !== null
-      );
+      const target = valid.find((r) => r.Rider_ID === focusedRiderId);
       if (target && target.Latitude !== null && target.Longitude !== null) {
         map.panTo({ lat: target.Latitude, lng: target.Longitude });
         const curZoom = map.getZoom() ?? 11;
         if (curZoom < 14) map.setZoom(14);
+        hasInitializedRef.current = true;
         return;
       }
     }
 
-    const valid = riders.filter((r) => r.Latitude !== null && r.Longitude !== null);
     if (valid.length === 1) {
       map.panTo({ lat: valid[0].Latitude!, lng: valid[0].Longitude! });
       map.setZoom(13);
+      hasInitializedRef.current = true;
     } else if (valid.length > 1 && coreLib) {
       const bounds = new coreLib.LatLngBounds();
       for (const r of valid) {
         bounds.extend({ lat: r.Latitude!, lng: r.Longitude! });
       }
       map.fitBounds(bounds, 56);
+      hasInitializedRef.current = true;
     }
-  }, [coreLib, focusTrigger, focusedRiderId, map, riders]);
+  }, [coreLib, focusTrigger, focusedRiderId, map, riders.length]);
 
   return null;
 }
@@ -268,14 +286,15 @@ function RiderPinBadge({
   const accent = getStatusAccent(rider.classification.color);
   return (
     <div
+      title={`${rider.Rider_Name} (#${rider.Rider_ID}) · Bike: ${rider.Bike_Number || 'Unassigned'} · ${rider.classification.label}`}
       className={`group flex flex-col items-center cursor-pointer transition-transform ${
         isSelected ? 'scale-110 z-20' : 'hover:scale-105'
       }`}
     >
       <div
-        className={`flex items-center gap-1.5 rounded-full bg-white pl-1 pr-2 py-0.5 shadow-lg border-2 ${accent.ring}`}
+        className={`flex items-center gap-1.5 rounded-full bg-white pl-1 pr-2.5 py-0.5 shadow-lg border-2 ${accent.ring}`}
       >
-        <div className="relative w-7 h-7 rounded-full overflow-hidden bg-slate-100 shrink-0">
+        <div className="relative w-8 h-8 rounded-full overflow-hidden bg-slate-100 shrink-0">
           {rider.ProfilePhotoFileID ? (
             <SecureFileImage
               fileId={rider.ProfilePhotoFileID}
@@ -293,12 +312,20 @@ function RiderPinBadge({
             className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border border-white ${accent.dot}`}
           />
         </div>
-        <div className="leading-tight pr-0.5">
-          <div className="text-[10px] font-extrabold text-[#102139] font-mono-num whitespace-nowrap">
+        <div className="leading-tight pr-0.5 max-w-[140px]">
+          <div className="text-[10px] font-extrabold text-[#102139] truncate">
+            {rider.Rider_Name}
+          </div>
+          <div className="text-[9px] font-bold text-slate-700 font-mono-num whitespace-nowrap truncate">
             {rider.Rider_ID} {rider.Bike_Number ? `· ${rider.Bike_Number}` : ''}
           </div>
-          <div className="text-[9px] text-slate-600 font-medium whitespace-nowrap">
-            {rider.Speed > 0 ? `${rider.Speed.toFixed(0)} km/h` : rider.Duty_Status === 'ON_DUTY' ? 'Stopped' : 'Off Duty'}
+          <div className="text-[9px] text-slate-500 font-medium whitespace-nowrap">
+            {rider.Speed > 0
+              ? `${rider.Speed.toFixed(0)} km/h`
+              : rider.Duty_Status === 'ON_DUTY'
+              ? 'On Duty'
+              : 'Off Duty'}{' '}
+            · {rider.classification.color === 'GREEN' ? 'Live' : rider.classification.color === 'YELLOW' ? 'Delayed' : 'Offline'}
           </div>
         </div>
       </div>
@@ -496,7 +523,7 @@ export function AdminLiveTrackingTab({
   realtimeVersion?: number;
 }) {
   const [subTab, setSubTab] = useState<'live' | 'history' | 'alerts'>('live');
-  const [riders, setRiders] = useState<LiveRiderRow[]>([]);
+  const [allRiders, setAllRiders] = useState<LiveRiderRow[]>([]);
   const [summary, setSummary] = useState<LiveTrackingSummary>({
     totalRiders: 0,
     onDutyCount: 0,
@@ -519,6 +546,7 @@ export function AdminLiveTrackingTab({
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loadingLive, setLoadingLive] = useState(false);
+  const [liveError, setLiveError] = useState('');
   const [generatedAt, setGeneratedAt] = useState('');
 
   // Maps Quota / Key availability
@@ -530,12 +558,21 @@ export function AdminLiveTrackingTab({
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [profileError, setProfileError] = useState('');
 
-  // Route History & Playback
+  // Route History & Playback (paginated)
   const [historyQuery, setHistoryQuery] = useState('');
   const [historyDate, setHistoryDate] = useState<string>(() => formatDubaiDateKey());
   const [historyPoints, setHistoryPoints] = useState<HistoryPointRow[]>([]);
   const [historySummary, setHistorySummary] = useState<RouteSummary | null>(null);
   const [historyMeta, setHistoryMeta] = useState<{ riderId: string; riderName: string; bikeNumber: string } | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(100);
+  const [historyPagination, setHistoryPagination] = useState({
+    page: 1,
+    pageSize: 100,
+    totalPoints: 0,
+    totalPages: 1,
+    hasMore: false,
+  });
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [playbackIdx, setPlaybackIdx] = useState(0);
@@ -548,6 +585,13 @@ export function AdminLiveTrackingTab({
   const [policyForm, setPolicyForm] = useState({ retentionDays: 30, delayedGpsSeconds: 120, offlineHeartbeatSeconds: 300 });
   const [policyFeedback, setPolicyFeedback] = useState('');
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const liveInFlightRef = useRef(false);
+
+  // Instant client-side search & status filtering across full registered fleet snapshot
+  const riders = useMemo(
+    () => filterLiveRiders(allRiders, searchQuery, filterMode),
+    [allRiders, searchQuery, filterMode]
+  );
 
   useEffect(() => {
     const onQuota = () => setMapsUnavailable(true);
@@ -555,8 +599,11 @@ export function AdminLiveTrackingTab({
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
-  const loadLiveTracking = useCallback(async () => {
+  const loadLiveTracking = useCallback(async (forceFresh = true) => {
+    if (liveInFlightRef.current) return;
+    liveInFlightRef.current = true;
     setLoadingLive(true);
+    setLiveError('');
     try {
       const res = await callFledxApi<{
         riders?: LiveRiderRow[];
@@ -565,23 +612,28 @@ export function AdminLiveTrackingTab({
         generatedAt?: string;
       }>(
         'adminGetLiveRiderTracking',
-        { search: searchQuery, filterMode },
+        {},
         'admin',
-        { bypassCache: true }
+        { bypassCache: forceFresh }
       );
       if (res.success && res.data) {
-        setRiders(Array.isArray(res.data.riders) ? res.data.riders : []);
+        setAllRiders(Array.isArray(res.data.riders) ? res.data.riders : []);
         if (res.data.summary) setSummary(res.data.summary);
         if (res.data.thresholds) {
           setThresholds(res.data.thresholds);
           setPolicyForm(res.data.thresholds);
         }
         if (res.data.generatedAt) setGeneratedAt(res.data.generatedAt);
+      } else {
+        setLiveError(res.message || 'Unable to load live rider tracking data.');
       }
+    } catch (e) {
+      setLiveError(e instanceof Error ? e.message : 'Network error loading live tracking map.');
     } finally {
+      liveInFlightRef.current = false;
       setLoadingLive(false);
     }
-  }, [filterMode, searchQuery]);
+  }, []);
 
   const loadAlerts = useCallback(async () => {
     setLoadingAlerts(true);
@@ -626,9 +678,11 @@ export function AdminLiveTrackingTab({
   }, []);
 
   const loadRouteHistory = useCallback(
-    async (explicitQuery?: string, explicitDate?: string) => {
+    async (explicitQuery?: string, explicitDate?: string, explicitPage = 1, explicitPageSize?: number) => {
       const q = String(explicitQuery ?? historyQuery).trim();
       const dt = String(explicitDate ?? historyDate).trim();
+      const pg = Math.max(1, Math.round(explicitPage));
+      const ps = explicitPageSize ?? historyPageSize;
       if (!q) {
         setHistoryError('Enter a Rider ID (e.g. 1001) or Bike Number to load route history.');
         return;
@@ -644,46 +698,72 @@ export function AdminLiveTrackingTab({
           riderName?: string;
           bikeNumber?: string;
           points?: HistoryPointRow[];
+          pagination?: {
+            page: number;
+            pageSize: number;
+            totalPoints: number;
+            totalPages: number;
+            hasMore: boolean;
+          };
           summary?: RouteSummary;
         }>(
           'adminGetRiderLocationHistory',
-          looksLikeBike ? { bikeNumber: q, riderId: q, dateKey: dt } : { riderId: q, dateKey: dt },
+          {
+            ...(looksLikeBike ? { bikeNumber: q, riderId: q } : { riderId: q }),
+            dateKey: dt,
+            page: pg,
+            pageSize: ps,
+          },
           'admin',
           { bypassCache: true }
         );
         if (res.success && res.data) {
-          setHistoryPoints(Array.isArray(res.data.points) ? res.data.points : []);
+          const pts = Array.isArray(res.data.points) ? res.data.points : [];
+          setHistoryPoints(pts);
           setHistorySummary(res.data.summary || null);
           setHistoryMeta({
             riderId: res.data.riderId || q,
             riderName: res.data.riderName || '',
             bikeNumber: res.data.bikeNumber || '',
           });
+          const pInfo = res.data.pagination || {
+            page: pg,
+            pageSize: ps,
+            totalPoints: pts.length,
+            totalPages: 1,
+            hasMore: false,
+          };
+          setHistoryPage(pInfo.page);
+          setHistoryPageSize(pInfo.pageSize);
+          setHistoryPagination(pInfo);
         } else {
           setHistoryError(res.message || 'No history found.');
         }
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : 'Unable to load route history.');
       } finally {
         setLoadingHistory(false);
       }
     },
-    [historyDate, historyQuery]
+    [historyDate, historyPageSize, historyQuery]
   );
 
-  // Initial & reactive loads
+  // Initial & reactive loads (only reloads when realtimeVersion ticks)
   useEffect(() => {
-    void loadLiveTracking();
+    void loadLiveTracking(true);
   }, [loadLiveTracking, realtimeVersion]);
 
   useEffect(() => {
     if (subTab === 'alerts') void loadAlerts();
   }, [loadAlerts, subTab, realtimeVersion]);
 
-  // Auto refresh live fleet map every 10s when active
+  // Efficient auto-refresh every 15s only when live tab is active and browser tab is visible
   useEffect(() => {
     if (!autoRefresh || subTab !== 'live') return;
     const t = window.setInterval(() => {
-      void loadLiveTracking();
-    }, 10_000);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadLiveTracking(true);
+    }, 15_000);
     return () => window.clearInterval(t);
   }, [autoRefresh, loadLiveTracking, subTab]);
 
@@ -817,7 +897,7 @@ export function AdminLiveTrackingTab({
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
-          { label: 'Approved Fleet', value: summary.totalRiders, tone: 'text-[#102139] bg-white border-slate-200' },
+          { label: 'Registered Fleet', value: summary.totalRiders, tone: 'text-[#102139] bg-white border-slate-200' },
           { label: 'On Duty Now', value: summary.onDutyCount, tone: 'text-teal-900 bg-teal-50 border-teal-200' },
           { label: 'Green · Live GPS', value: summary.onlineGreenCount, tone: 'text-emerald-900 bg-emerald-50 border-emerald-200' },
           { label: 'Yellow · Delayed', value: summary.delayedYellowCount, tone: 'text-amber-900 bg-amber-50 border-amber-200' },
@@ -854,7 +934,9 @@ export function AdminLiveTrackingTab({
                     { id: 'ALL', label: 'All' },
                     { id: 'ONLINE', label: 'Online' },
                     { id: 'ON_DUTY', label: 'On Duty' },
-                    { id: 'NOT_UPDATING', label: 'Not Updating' },
+                    { id: 'OFF_DUTY', label: 'Off Duty' },
+                    { id: 'DELAYED', label: 'Delayed' },
+                    { id: 'UNAVAILABLE', label: 'Unavailable' },
                     { id: 'OFFLINE', label: 'Offline' },
                   ] as const
                 ).map((f) => (
@@ -885,7 +967,7 @@ export function AdminLiveTrackingTab({
                 className="h-9 px-2.5 rounded-xl border border-slate-200 text-xs bg-white text-[#102139]"
               >
                 <option value="">Fit All Riders ({summary.withCoordinatesCount})</option>
-                {riders.map((r) => (
+                {allRiders.map((r) => (
                   <option key={r.Rider_ID} value={r.Rider_ID}>
                     {r.Rider_ID} · {r.Rider_Name} ({r.Bike_Number || 'No Bike'})
                   </option>
@@ -901,12 +983,12 @@ export function AdminLiveTrackingTab({
                     : 'bg-slate-50 text-slate-600 border-slate-200'
                 }`}
               >
-                Auto 10s: {autoRefresh ? 'ON' : 'OFF'}
+                Auto 15s: {autoRefresh ? 'ON' : 'OFF'}
               </button>
 
               <button
                 type="button"
-                onClick={() => void loadLiveTracking()}
+                onClick={() => void loadLiveTracking(true)}
                 disabled={loadingLive}
                 className="h-9 px-3 rounded-xl bg-[#16C5AC] hover:bg-[#13b099] text-[#102139] text-xs font-bold flex items-center gap-1.5"
               >
@@ -915,6 +997,22 @@ export function AdminLiveTrackingTab({
               </button>
             </div>
           </div>
+
+          {liveError && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{liveError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadLiveTracking(true)}
+                className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {/* Map + Fleet List Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1055,6 +1153,11 @@ export function AdminLiveTrackingTab({
                                 <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${acc.badge}`}>
                                   {r.classification.label}
                                 </span>
+                                {r.Approval_Status && r.Approval_Status !== 'APPROVED' && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-slate-100 text-slate-700 border-slate-300">
+                                    {r.Approval_Status}
+                                  </span>
+                                )}
                                 <span className="text-[10px] font-mono-num text-slate-600">
                                   {r.Duty_Status}
                                 </span>
@@ -1065,7 +1168,7 @@ export function AdminLiveTrackingTab({
                                 )}
                               </div>
                               <div className="text-[10px] text-slate-400 font-mono-num mt-0.5 truncate">
-                                GPS: {r.Location_Timestamp || 'None'} · HB: {r.Last_Heartbeat || 'None'}
+                                GPS: {r.Location_Timestamp || 'Unavailable'} · Last Seen: {r.Last_Seen || r.Last_Heartbeat || 'Never'}
                               </div>
                             </div>
                           </button>
@@ -1313,6 +1416,49 @@ export function AdminLiveTrackingTab({
                 </div>
               )}
             </div>
+
+            {/* Paginated History Controls */}
+            {historyPagination.totalPoints > 0 && (
+              <div className="bg-slate-50 rounded-xl border border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="text-slate-600 font-mono-num">
+                  Showing <span className="font-bold text-[#102139]">{historyPoints.length}</span> of{' '}
+                  <span className="font-bold text-[#102139]">{historyPagination.totalPoints}</span> recorded GPS points · Page{' '}
+                  <span className="font-bold text-[#102139]">{historyPagination.page}</span> / {historyPagination.totalPages}
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={historyPageSize}
+                    onChange={(e) => {
+                      const nextSize = Number(e.target.value);
+                      setHistoryPageSize(nextSize);
+                      void loadRouteHistory(historyQuery, historyDate, 1, nextSize);
+                    }}
+                    aria-label="History points per page"
+                    className="h-8 px-2 rounded-lg border border-slate-300 bg-white text-[11px] font-mono-num"
+                  >
+                    <option value={50}>50 / page</option>
+                    <option value={100}>100 / page</option>
+                    <option value={250}>250 / page</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={loadingHistory || historyPage <= 1}
+                    onClick={() => void loadRouteHistory(historyQuery, historyDate, historyPage - 1, historyPageSize)}
+                    className="h-8 px-3 rounded-lg border border-slate-300 bg-white text-[#102139] font-bold text-[11px] disabled:opacity-40"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingHistory || !historyPagination.hasMore}
+                    onClick={() => void loadRouteHistory(historyQuery, historyDate, historyPage + 1, historyPageSize)}
+                    className="h-8 px-3 rounded-lg border border-slate-300 bg-white text-[#102139] font-bold text-[11px] disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

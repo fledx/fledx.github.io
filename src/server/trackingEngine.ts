@@ -6,11 +6,13 @@ import {
   filterLiveRiders,
   formatDubaiDateKey,
   formatDubaiTimestamp,
+  isDuplicateHistoryPoint,
   isPushTokenRevokedOrInvalid,
   parseTrackingTimestampMs,
   pruneLocationHistoryByRetention,
   sanitizeCoordinates,
   summarizeRoutePoints,
+  validateServerTrackingTimestamp,
   type GeoPointInput,
   type LiveTrackingFilterMode,
   type TrackingThresholds,
@@ -248,18 +250,19 @@ function appendHistoryPoint(
     heading: number | null;
     dutyStatus: string;
     timestamp: string;
+    timestampMs?: number;
     pointType: string;
     createdAt: string;
   }
 ): { added: boolean; row?: Record<string, any> } {
-  // Deduplicate exact same timestamp + near-identical coords for offline batch sync safety
-  const dup = db.Rider_Location_History.some(
-    (h: Record<string, unknown>) =>
-      String(h.Rider_ID || '').toUpperCase() === params.riderId.toUpperCase() &&
-      String(h.Location_Timestamp || '') === params.timestamp &&
-      Math.abs(Number(h.Latitude) - params.latitude) < 0.00001 &&
-      Math.abs(Number(h.Longitude) - params.longitude) < 0.00001
-  );
+  const tsMs = params.timestampMs ?? parseTrackingTimestampMs(params.timestamp) ?? Date.now();
+  const dup = isDuplicateHistoryPoint(db.Rider_Location_History, {
+    riderId: params.riderId,
+    latitude: params.latitude,
+    longitude: params.longitude,
+    timestampMs: tsMs,
+    timestampStr: params.timestamp,
+  });
   if (dup) return { added: false };
 
   const row = {
@@ -377,16 +380,16 @@ export function runTrackingHealthSweep(
         changed = true;
       }
     } else if (
-      dutyStatus === 'ON_DUTY' &&
-      String(deviceRow.GPS_Permission_Status || '').toUpperCase() === 'DENIED'
+      String(deviceRow.GPS_Permission_Status || '').toUpperCase() === 'DENIED' &&
+      (dutyStatus === 'ON_DUTY' || String(deviceRow.Online_Status || '').toUpperCase() === 'ONLINE')
     ) {
       const created = createOrKeepAlert(db, generateId, addNotification, {
         alertType: 'GPS_DISABLED',
-        severity: 'HIGH',
+        severity: dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM',
         riderId,
         riderName,
         bikeNumber,
-        message: `${riderName} (${riderId}) is ON_DUTY with GPS location permission denied.`,
+        message: `${riderName} (${riderId}) GPS location permission is denied (${dutyStatus}).`,
         scopeToken: todayKey,
         nowStr,
         notifyRider: true,
@@ -471,15 +474,18 @@ export async function handleTrackingAction(
             speedUnit: payload.speedUnit === 'kmh' ? 'kmh' : 'mps',
             heading: payload.heading,
           });
-          if (coord.ok) {
-            const locTs = String(payload.timestamp || nowStr).trim();
-            liveRow.Latitude = coord.latitude;
-            liveRow.Longitude = coord.longitude;
-            liveRow.Accuracy_M = coord.accuracyM ?? '';
-            liveRow.Speed = coord.speedKmh;
-            liveRow.Heading = coord.heading ?? '';
-            liveRow.Location_Timestamp = locTs;
-            deviceRow.Last_GPS_Update = locTs;
+          const tsCheck = validateServerTrackingTimestamp(payload?.timestamp, nowMs, 120_000, thresholds.retentionDays * 86_400_000);
+          if (coord.ok && tsCheck.ok) {
+            const existingLiveMs = parseTrackingTimestampMs(liveRow.Location_Timestamp) ?? 0;
+            if (tsCheck.ms >= existingLiveMs) {
+              liveRow.Latitude = coord.latitude;
+              liveRow.Longitude = coord.longitude;
+              liveRow.Accuracy_M = coord.accuracyM ?? '';
+              liveRow.Speed = coord.speedKmh;
+              liveRow.Heading = coord.heading ?? '';
+              liveRow.Location_Timestamp = tsCheck.timestamp;
+              deviceRow.Last_GPS_Update = tsCheck.timestamp;
+            }
             appendHistoryPoint(db, ctx.generateId, {
               riderId: info.riderId,
               bikeNumber: info.bikeNumber,
@@ -489,7 +495,8 @@ export async function handleTrackingAction(
               speedKmh: coord.speedKmh,
               heading: coord.heading,
               dutyStatus: 'ON_DUTY',
-              timestamp: locTs,
+              timestamp: tsCheck.timestamp,
+              timestampMs: tsCheck.ms,
               pointType: 'DUTY_START',
               createdAt: nowStr,
             });
@@ -547,13 +554,16 @@ export async function handleTrackingAction(
             speedUnit: 'kmh',
             heading: payload.heading,
           });
-          if (coord.ok) {
-            const locTs = String(payload.timestamp || nowStr).trim();
-            liveRow.Latitude = coord.latitude;
-            liveRow.Longitude = coord.longitude;
-            liveRow.Accuracy_M = coord.accuracyM ?? '';
-            liveRow.Location_Timestamp = locTs;
-            deviceRow.Last_GPS_Update = locTs;
+          const tsCheck = validateServerTrackingTimestamp(payload?.timestamp, nowMs, 120_000, thresholds.retentionDays * 86_400_000);
+          if (coord.ok && tsCheck.ok) {
+            const existingLiveMs = parseTrackingTimestampMs(liveRow.Location_Timestamp) ?? 0;
+            if (tsCheck.ms >= existingLiveMs) {
+              liveRow.Latitude = coord.latitude;
+              liveRow.Longitude = coord.longitude;
+              liveRow.Accuracy_M = coord.accuracyM ?? '';
+              liveRow.Location_Timestamp = tsCheck.timestamp;
+              deviceRow.Last_GPS_Update = tsCheck.timestamp;
+            }
             appendHistoryPoint(db, ctx.generateId, {
               riderId: info.riderId,
               bikeNumber: info.bikeNumber,
@@ -563,13 +573,15 @@ export async function handleTrackingAction(
               speedKmh: 0,
               heading: coord.heading,
               dutyStatus: 'OFF_DUTY',
-              timestamp: locTs,
+              timestamp: tsCheck.timestamp,
+              timestampMs: tsCheck.ms,
               pointType: 'DUTY_END',
               createdAt: nowStr,
             });
           }
         }
 
+        const effectivePerm = String(payload?.gpsPermission || deviceRow.GPS_Permission_Status || 'UNKNOWN').toUpperCase();
         liveRow.Rider_Name = info.riderName;
         liveRow.Bike_ID = info.bikeId;
         liveRow.Bike_Number = info.bikeNumber;
@@ -582,17 +594,27 @@ export async function handleTrackingAction(
         deviceRow.Rider_Name = info.riderName;
         deviceRow.Bike_Number = info.bikeNumber;
         deviceRow.Duty_Status = 'OFF_DUTY';
-        deviceRow.Background_Mode = 'INACTIVE';
+        deviceRow.GPS_Permission_Status = effectivePerm;
+        deviceRow.Background_Mode = String(
+          payload?.backgroundMode ||
+            (effectivePerm === 'GRANTED' ? 'BACKGROUND_OFF_DUTY_WATCH' : 'PERMISSION_PENDING')
+        ).toUpperCase();
         deviceRow.Last_Heartbeat = nowStr;
         deviceRow.Online_Status = 'ONLINE';
         deviceRow.Updated_At = nowStr;
 
-        resolveAlertsForRider(db, info.riderId, ['GPS_DELAYED', 'OFFLINE_TIMEOUT', 'GPS_DISABLED'], nowStr);
+        resolveAlertsForRider(db, info.riderId, ['GPS_DELAYED', 'OFFLINE_TIMEOUT'], nowStr);
         const classification = syncClassificationIntoRows(liveRow, deviceRow, nowMs, thresholds);
-        ctx.logActivity(db, 'RIDER', info.riderId, 'RIDER_END_DUTY', 'Duty ended; live GPS tracking stopped.');
+        ctx.logActivity(
+          db,
+          'RIDER',
+          info.riderId,
+          'RIDER_END_DUTY',
+          'Duty ended; location sharing remains decoupled based on permission.'
+        );
         ctx.saveDb(db);
 
-        return ctx.ok('Duty ended and live GPS tracking stopped.', {
+        return ctx.ok('Duty ended; location status remains active while permission is granted.', {
           dutyStatus: 'OFF_DUTY',
           liveLocation: liveRow,
           deviceStatus: deviceRow,
@@ -622,35 +644,49 @@ export async function handleTrackingAction(
         const nowStr = ctx.nowDubai();
         const nowMs = Date.now();
         const thresholds = getTrackingThresholds(db);
+        const tsCheck = validateServerTrackingTimestamp(
+          payload?.timestamp,
+          nowMs,
+          120_000,
+          thresholds.retentionDays * 86_400_000
+        );
+        if (!tsCheck.ok) {
+          return ctx.err(tsCheck.error || 'Invalid location timestamp.');
+        }
+
         const liveRow = getOrCreateLiveRow(db, info.riderId);
         const deviceRow = getOrCreateDeviceRow(db, info.riderId);
 
-        const dutyStatus = String(payload?.dutyStatus || liveRow.Duty_Status || 'ON_DUTY').toUpperCase() === 'OFF_DUTY'
-          ? 'OFF_DUTY'
-          : 'ON_DUTY';
-        const locTs = String(payload?.timestamp || nowStr).trim();
+        const rawDuty = String(payload?.dutyStatus ?? liveRow.Duty_Status ?? deviceRow.Duty_Status ?? 'OFF_DUTY')
+          .trim()
+          .toUpperCase();
+        const dutyStatus = rawDuty === 'ON_DUTY' ? 'ON_DUTY' : 'OFF_DUTY';
+        const existingLiveMs = parseTrackingTimestampMs(liveRow.Location_Timestamp) ?? 0;
 
         liveRow.Rider_Name = info.riderName;
         liveRow.Bike_ID = info.bikeId;
         liveRow.Bike_Number = info.bikeNumber;
         liveRow.Mobile_Number = info.mobile;
-        liveRow.Latitude = coord.latitude;
-        liveRow.Longitude = coord.longitude;
-        liveRow.Accuracy_M = coord.accuracyM ?? '';
-        liveRow.Speed = coord.speedKmh;
-        liveRow.Heading = coord.heading ?? '';
         liveRow.Duty_Status = dutyStatus;
-        liveRow.Location_Timestamp = locTs;
         liveRow.Last_Heartbeat = nowStr;
         liveRow.Pending_Offline_Count = Number(payload?.pendingOfflineCount || 0);
         liveRow.Updated_At = nowStr;
+
+        if (tsCheck.ms >= existingLiveMs) {
+          liveRow.Latitude = coord.latitude;
+          liveRow.Longitude = coord.longitude;
+          liveRow.Accuracy_M = coord.accuracyM ?? '';
+          liveRow.Speed = coord.speedKmh;
+          liveRow.Heading = coord.heading ?? '';
+          liveRow.Location_Timestamp = tsCheck.timestamp;
+          deviceRow.Last_GPS_Update = tsCheck.timestamp;
+        }
 
         deviceRow.Rider_Name = info.riderName;
         deviceRow.Bike_Number = info.bikeNumber;
         deviceRow.GPS_Permission_Status = 'GRANTED';
         deviceRow.Online_Status = 'ONLINE';
         deviceRow.Duty_Status = dutyStatus;
-        deviceRow.Last_GPS_Update = locTs;
         deviceRow.Last_Heartbeat = nowStr;
         deviceRow.Offline_Queue_Count = Number(payload?.pendingOfflineCount || 0);
         if (payload?.backgroundMode) deviceRow.Background_Mode = String(payload.backgroundMode).toUpperCase();
@@ -658,7 +694,7 @@ export async function handleTrackingAction(
         deviceRow.Last_Error_Message = '';
         deviceRow.Updated_At = nowStr;
 
-        appendHistoryPoint(db, ctx.generateId, {
+        const histRes = appendHistoryPoint(db, ctx.generateId, {
           riderId: info.riderId,
           bikeNumber: info.bikeNumber,
           latitude: coord.latitude,
@@ -667,7 +703,8 @@ export async function handleTrackingAction(
           speedKmh: coord.speedKmh,
           heading: coord.heading,
           dutyStatus,
-          timestamp: locTs,
+          timestamp: tsCheck.timestamp,
+          timestampMs: tsCheck.ms,
           pointType: String(payload?.pointType || 'TRACK').toUpperCase(),
           createdAt: nowStr,
         });
@@ -685,6 +722,7 @@ export async function handleTrackingAction(
           liveLocation: liveRow,
           deviceStatus: deviceRow,
           classification,
+          historyAdded: histRes.added,
         });
       });
     }
@@ -705,6 +743,9 @@ export async function handleTrackingAction(
         const thresholds = getTrackingThresholds(db);
         const liveRow = getOrCreateLiveRow(db, info.riderId);
         const deviceRow = getOrCreateDeviceRow(db, info.riderId);
+        const currentDuty = String(liveRow.Duty_Status || deviceRow.Duty_Status || 'OFF_DUTY').toUpperCase() === 'ON_DUTY'
+          ? 'ON_DUTY'
+          : 'OFF_DUTY';
 
         let syncedCount = 0;
         let skippedCount = 0;
@@ -727,11 +768,16 @@ export async function handleTrackingAction(
             speedUnit: 'kmh',
             heading: pt.heading,
           });
-          if (!coord.ok) {
+          const tsCheck = validateServerTrackingTimestamp(
+            pt.timestamp,
+            nowMs,
+            120_000,
+            thresholds.retentionDays * 86_400_000
+          );
+          if (!coord.ok || !tsCheck.ok) {
             skippedCount += 1;
             continue;
           }
-          const ts = String(pt.timestamp || nowStr).trim();
           const res = appendHistoryPoint(db, ctx.generateId, {
             riderId: info.riderId,
             bikeNumber: info.bikeNumber,
@@ -740,24 +786,24 @@ export async function handleTrackingAction(
             accuracyM: coord.accuracyM,
             speedKmh: coord.speedKmh,
             heading: coord.heading,
-            dutyStatus: String(liveRow.Duty_Status || 'ON_DUTY'),
-            timestamp: ts,
+            dutyStatus: currentDuty,
+            timestamp: tsCheck.timestamp,
+            timestampMs: tsCheck.ms,
             pointType: pt.pointType || 'OFFLINE_SYNC',
             createdAt: nowStr,
           });
           if (res.added) syncedCount += 1;
           else skippedCount += 1;
 
-          const ms = parseTrackingTimestampMs(ts) ?? nowMs;
-          if (!latestPoint || ms >= latestPoint.ms) {
+          if (!latestPoint || tsCheck.ms >= latestPoint.ms) {
             latestPoint = {
               latitude: coord.latitude,
               longitude: coord.longitude,
               accuracyM: coord.accuracyM,
               speedKmh: coord.speedKmh,
               heading: coord.heading,
-              timestamp: ts,
-              ms,
+              timestamp: tsCheck.timestamp,
+              ms: tsCheck.ms,
             };
           }
         }
@@ -849,14 +895,14 @@ export async function handleTrackingAction(
         if (!isPushTokenRevokedOrInvalid(pushStatus)) {
           resolveAlertsForRider(db, info.riderId, ['OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
         }
-        if (gpsPerm === 'DENIED' && dutyStatus === 'ON_DUTY') {
+        if (gpsPerm === 'DENIED') {
           createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
             alertType: 'GPS_DISABLED',
-            severity: 'HIGH',
+            severity: dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM',
             riderId: info.riderId,
             riderName: info.riderName,
             bikeNumber: info.bikeNumber,
-            message: `${info.riderName} (${info.riderId}) has GPS permission denied while ON_DUTY.`,
+            message: `${info.riderName} (${info.riderId}) has GPS location permission denied (${dutyStatus}).`,
             scopeToken: todayKey,
             nowStr,
             notifyRider: true,
@@ -942,7 +988,7 @@ export async function handleTrackingAction(
       }
 
       const allItems = ((db.Riders || []) as Array<Record<string, any>>)
-        .filter((r) => isNotDeleted(r) && String(r.Status || '').toUpperCase() === 'APPROVED')
+        .filter((r) => isNotDeleted(r) && String(r.Status || '').toUpperCase() !== 'REJECTED')
         .map((r) => {
           const info = findRiderBikeInfo(ctx, db, r);
           const liveRow = liveByRider.get(info.riderId) || null;
@@ -950,11 +996,26 @@ export async function handleTrackingAction(
           const classification = classifyRiderTrackingStatus(liveRow, devRow, nowMs, thresholds);
           const latNum = liveRow && liveRow.Latitude !== '' && liveRow.Latitude !== null ? Number(liveRow.Latitude) : null;
           const lngNum = liveRow && liveRow.Longitude !== '' && liveRow.Longitude !== null ? Number(liveRow.Longitude) : null;
+          const hasValidLatLng =
+            latNum !== null &&
+            lngNum !== null &&
+            Number.isFinite(latNum) &&
+            Number.isFinite(lngNum) &&
+            latNum >= -90 &&
+            latNum <= 90 &&
+            lngNum >= -180 &&
+            lngNum <= 180 &&
+            (Math.abs(latNum) > 0.00001 || Math.abs(lngNum) > 0.00001);
           const photoId = String(r.ProfilePhotoFileID || '').trim();
+          const lastSeen = String(
+            devRow?.Last_Heartbeat || liveRow?.Last_Heartbeat || liveRow?.Location_Timestamp || devRow?.Last_GPS_Update || liveRow?.Updated_At || ''
+          );
 
           return {
             Rider_ID: info.riderId,
             Rider_Name: info.riderName,
+            Approval_Status: String(r.Status || 'PENDING').trim().toUpperCase(),
+            Account_Status: String(r.Account_Status || 'Active').trim(),
             Bike_ID: info.bikeId,
             Bike_Number: String(liveRow?.Bike_Number || info.bikeNumber || '').trim(),
             Bike_Brand: String(info.activeBike?.BikeBrand || r.BikeBrand || '').trim(),
@@ -963,8 +1024,8 @@ export async function handleTrackingAction(
             Personal_Number: String(r.Personal_Number || '').trim(),
             ProfilePhotoFileID: photoId,
             Profile_Photo_URL: photoId ? `/api/files/${encodeURIComponent(photoId)}` : '',
-            Latitude: Number.isFinite(latNum) && latNum !== 0 ? latNum : null,
-            Longitude: Number.isFinite(lngNum) && lngNum !== 0 ? lngNum : null,
+            Latitude: hasValidLatLng ? latNum : null,
+            Longitude: hasValidLatLng ? lngNum : null,
             Accuracy_M: liveRow?.Accuracy_M ?? null,
             Speed: Number(liveRow?.Speed || 0),
             Heading: liveRow?.Heading ?? null,
@@ -972,6 +1033,7 @@ export async function handleTrackingAction(
             Duty_Started_At: String(liveRow?.Duty_Started_At || ''),
             Location_Timestamp: String(liveRow?.Location_Timestamp || devRow?.Last_GPS_Update || ''),
             Last_Heartbeat: String(devRow?.Last_Heartbeat || liveRow?.Last_Heartbeat || ''),
+            Last_Seen: lastSeen,
             GPS_Permission_Status: String(devRow?.GPS_Permission_Status || 'UNKNOWN'),
             Push_Token_Status: String(devRow?.Push_Token_Status || 'UNKNOWN'),
             Device_Platform: String(devRow?.Device_Platform || ''),
@@ -1131,7 +1193,8 @@ export async function handleTrackingAction(
       const targetRider = String(payload?.riderId || '').trim().toUpperCase();
       const targetBike = String(payload?.bikeNumber || '').trim().toUpperCase();
       const rawDate = String(payload?.dateKey || payload?.date || '').trim();
-      const dateKey = rawDate.toUpperCase() === 'TODAY' ? formatDubaiDateKey() : rawDate;
+      const upperDate = rawDate.toUpperCase();
+      const dateKey = upperDate === 'TODAY' ? formatDubaiDateKey() : upperDate === 'ALL' ? '' : rawDate;
       const startDate = String(payload?.startDate || '').trim();
       const endDate = String(payload?.endDate || '').trim();
 
@@ -1166,13 +1229,34 @@ export async function handleTrackingAction(
       );
 
       const summary = summarizeRoutePoints(points);
+      const totalPoints = points.length;
+      const pageSizeRaw = Number(payload?.pageSize);
+      const pageSize =
+        Number.isFinite(pageSizeRaw) && pageSizeRaw > 0
+          ? Math.min(500, Math.round(pageSizeRaw))
+          : 100;
+      const totalPages = Math.max(1, Math.ceil(totalPoints / pageSize));
+      const pageRaw = Number(payload?.page);
+      const page =
+        Number.isFinite(pageRaw) && pageRaw >= 1
+          ? Math.min(totalPages, Math.round(pageRaw))
+          : 1;
+      const startIdx = (page - 1) * pageSize;
+      const pagedPoints = points.slice(startIdx, startIdx + pageSize);
 
       return ctx.ok('Rider location history loaded.', {
         riderId: resolvedRiderId,
         riderName: matchedRider ? String(matchedRider.FullName || '') : '',
         bikeNumber: targetBike || (matchedRider ? findRiderBikeInfo(ctx, db, matchedRider).bikeNumber : ''),
         dateKey,
-        points,
+        points: pagedPoints,
+        pagination: {
+          page,
+          pageSize,
+          totalPoints,
+          totalPages,
+          hasMore: page < totalPages,
+        },
         summary,
       });
     }

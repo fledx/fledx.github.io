@@ -1643,11 +1643,17 @@ export default function AdminPanel() {
       return;
     }
     const evtModuleLower = evtModule.toLowerCase();
+    const isTrackingEvent =
+      evtModuleLower === 'tracking' ||
+      /^(riderStartDuty|riderEndDuty|riderUpdateLiveLocation|riderBatchSyncLocations|riderSendHeartbeat|adminAcknowledgeTrackingAlert|adminUpdateTrackingRetentionPolicy|adminRunTrackingHealthSweep|TRACKING_HEALTH_SWEEP)$/i.test(
+        evtAction
+      );
     const isRiderLifecycleEvent =
-      evtModuleLower === 'riders' ||
-      evtModuleLower === 'handover' ||
-      evtModuleLower === 'receiving' ||
-      /rider/i.test(evtAction);
+      !isTrackingEvent &&
+      (evtModuleLower === 'riders' ||
+        evtModuleLower === 'handover' ||
+        evtModuleLower === 'receiving' ||
+        /^(registerRider|approveRider|rejectRider|updateRider|deleteRider|admin.*Rider)/i.test(evtAction));
 
     // Skip reloading the active tab when a realtime event clearly belongs to a different module
     if (evtModule && evtModuleLower !== 'general' && evtModuleLower !== 'system') {
@@ -1961,8 +1967,15 @@ export default function AdminPanel() {
     }
   };
 
+  const bootedAdminKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!admin) return;
+    if (!admin) {
+      bootedAdminKeyRef.current = '';
+      return;
+    }
+    const adminKey = `${String(admin.AdminID || admin.AdminEmail || '')}:${getAdminToken()}`;
+    if (bootedAdminKeyRef.current === adminKey) return;
+    bootedAdminKeyRef.current = adminKey;
     const isStaticOrGas =
       (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
       isUsingAppsScriptBackend();
@@ -2036,12 +2049,30 @@ export default function AdminPanel() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  const prevTabLoadRef = useRef<string>('');
   useEffect(() => {
-    if (!admin) return;
+    if (!admin) {
+      prevTabLoadRef.current = '';
+      return;
+    }
+    const tabKey = `${String(admin.AdminID || admin.AdminEmail || '')}::${activeTab}::${ddCategory}`;
+    const isFirstMountForAdmin = prevTabLoadRef.current === '';
+    prevTabLoadRef.current = tabKey;
+
+    // On initial login/boot, loadAllAdminData() already loads core + activeTab once; avoid duplicate parallel fetches.
+    if (isFirstMountForAdmin) {
+      if (activeTab === 'dropdowns') loadDropdownCategory(ddCategory);
+      if (activeTab === 'admins') loadAdminSessionAudit();
+      return;
+    }
+
+    const lastTabLoad = tabLoadedAtRef.current[activeTab] || 0;
     const shouldBypassOnSwitch =
       (activeTab === 'riders' || activeTab === 'rider_accounts' || activeTab === 'dashboard') &&
-      Date.now() - (tabLoadedAtRef.current[activeTab] || 0) >= 2_000;
-    loadTabModuleData(activeTab, shouldBypassOnSwitch).catch(() => {});
+      Date.now() - lastTabLoad >= 10_000;
+    if (Date.now() - lastTabLoad >= 1_500 || shouldBypassOnSwitch) {
+      loadTabModuleData(activeTab, shouldBypassOnSwitch).catch(() => {});
+    }
     if ((activeTab === 'dashboard' || activeTab === 'riders') && shouldBypassOnSwitch) {
       loadCoreAdminData(true, loadSeqRef.current, undefined, false).catch(() => {});
     }

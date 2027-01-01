@@ -348,3 +348,121 @@ test('Admin live map, complete tracker profile, route history, retention policy,
   assert.equal(policyRes.success, true);
   assert.equal(policyRes.data.prunedCount, 1);
 });
+
+test('Chronological guard, server timestamp validation, off-duty tracking, PENDING riders and pagination work', async () => {
+  const { ctx, db } = createTestContext();
+  db.Riders.push({
+    RiderID: '1003',
+    FullName: 'Pending Rider',
+    Mobile: '+971509998877',
+    Status: 'PENDING',
+    Account_Status: 'Pending Approval',
+  });
+
+  // Reject malformed and far-future timestamps
+  const badTs = await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.2,
+    longitude: 55.27,
+    timestamp: 'not-a-date',
+  });
+  assert.equal(badTs.success, false);
+  assert.match(badTs.message, /Invalid/i);
+
+  const futureTs = await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.2,
+    longitude: 55.27,
+    timestamp: formatDubaiTimestamp(Date.now() + 15 * 60_000),
+  });
+  assert.equal(futureTs.success, false);
+  assert.match(futureTs.message, /future/i);
+
+  // Off-duty rider sends valid newer GPS fix -> becomes GREEN online & live (off-duty)
+  const nowMs = Date.now();
+  const newerTs = formatDubaiTimestamp(nowMs - 5_000);
+  const olderTs = formatDubaiTimestamp(nowMs - 60_000);
+  const offDutyUpdate = await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.215,
+    longitude: 55.285,
+    accuracy: 7,
+    speed: 4,
+    speedUnit: 'mps',
+    gpsPermission: 'GRANTED',
+    timestamp: newerTs,
+  });
+  assert.equal(offDutyUpdate.success, true);
+  assert.equal(offDutyUpdate.data.liveLocation.Duty_Status, 'OFF_DUTY');
+  assert.equal(offDutyUpdate.data.classification.color, 'GREEN');
+
+  // Older timestamp point goes to history but MUST NOT overwrite newer Rider_Live_Locations
+  const staleRes = await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.18,
+    longitude: 55.25,
+    accuracy: 9,
+    speed: 2,
+    speedUnit: 'mps',
+    timestamp: olderTs,
+  });
+  assert.equal(staleRes.success, true);
+  assert.equal(db.Rider_Live_Locations[0].Latitude, 25.215);
+  assert.equal(db.Rider_Live_Locations[0].Location_Timestamp, newerTs);
+  assert.equal(db.Rider_Location_History.length, 2);
+
+  // Burst duplicate within 5s & <=5m is suppressed from history
+  const dupTs = formatDubaiTimestamp(nowMs - 3_000);
+  await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.21501,
+    longitude: 55.28501,
+    timestamp: dupTs,
+  });
+  assert.equal(db.Rider_Location_History.length, 2);
+
+  // Admin live tracking includes APPROVED and PENDING non-rejected riders
+  const liveAll = await handleTrackingAction(ctx, 'adminGetLiveRiderTracking', {
+    token: 'admin-tok',
+  });
+  assert.equal(liveAll.success, true);
+  assert.equal(liveAll.data.riders.length, 3);
+  const pendingRow = liveAll.data.riders.find((r: any) => r.Rider_ID === '1003');
+  assert.ok(pendingRow);
+  assert.equal(pendingRow.Approval_Status, 'PENDING');
+  assert.ok('Last_Seen' in pendingRow);
+
+  // Add a 3rd history point >20s later and verify pagination
+  const thirdTs = formatDubaiTimestamp(nowMs - 2_000);
+  await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.225,
+    longitude: 55.295,
+    timestamp: thirdTs,
+  });
+
+  const page1 = await handleTrackingAction(ctx, 'adminGetRiderLocationHistory', {
+    token: 'admin-tok',
+    riderId: '1001',
+    dateKey: 'ALL',
+    page: 1,
+    pageSize: 2,
+  });
+  assert.equal(page1.success, true);
+  assert.equal(page1.data.points.length, 2);
+  assert.equal(page1.data.pagination.totalPoints, 3);
+  assert.equal(page1.data.pagination.totalPages, 2);
+  assert.equal(page1.data.pagination.hasMore, true);
+
+  const page2 = await handleTrackingAction(ctx, 'adminGetRiderLocationHistory', {
+    token: 'admin-tok',
+    riderId: '1001',
+    dateKey: 'ALL',
+    page: 2,
+    pageSize: 2,
+  });
+  assert.equal(page2.success, true);
+  assert.equal(page2.data.points.length, 1);
+  assert.equal(page2.data.pagination.hasMore, false);
+});
+

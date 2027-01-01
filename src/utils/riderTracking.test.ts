@@ -8,11 +8,13 @@ import {
   filterLiveRiders,
   formatDubaiTimestamp,
   haversineDistanceKm,
+  isDuplicateHistoryPoint,
   mergeAndDeduplicateOfflineQueue,
   pruneLocationHistoryByRetention,
   sanitizeCoordinates,
   shouldMoveTriggerUpdate,
   summarizeRoutePoints,
+  validateServerTrackingTimestamp,
   type LiveRiderViewItem,
 } from './riderTracking';
 
@@ -225,6 +227,141 @@ test('filterLiveRiders searches by Rider Name, ID, Bike Number, Mobile and appli
   assert.equal(filterLiveRiders(riders, '', 'ONLINE').length, 1);
   assert.equal(filterLiveRiders(riders, '', 'OFFLINE').length, 1);
   assert.equal(filterLiveRiders(riders, '', 'ON_DUTY').length, 2);
-  assert.equal(filterLiveRiders(riders, '', 'NOT_UPDATING').length, 1);
+  assert.equal(filterLiveRiders(riders, '', 'OFF_DUTY').length, 1);
+  assert.equal(filterLiveRiders(riders, '', 'DELAYED').length, 1);
+  assert.equal(filterLiveRiders(riders, '', 'UNAVAILABLE').length, 2);
+  assert.equal(filterLiveRiders(riders, '', 'NOT_UPDATING').length, 2);
   assert.equal(buildTrackingAlertKey('DEVICE_OFFLINE', 'rid1001', '2027-01-01'), 'DEVICE_OFFLINE:RID1001:2027-01-01');
+});
+
+test('validateServerTrackingTimestamp handles empty, valid, malformed, far-future and expired timestamps', () => {
+  const now = Date.UTC(2027, 0, 1, 10, 0, 0);
+
+  const emptyRes = validateServerTrackingTimestamp('', now);
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.ms, now);
+
+  const validRes = validateServerTrackingTimestamp(formatDubaiTimestamp(now - 10_000), now);
+  assert.equal(validRes.ok, true);
+  assert.equal(validRes.ms, now - 10_000);
+
+  const malformed = validateServerTrackingTimestamp('not-a-timestamp', now);
+  assert.equal(malformed.ok, false);
+  assert.match(malformed.error || '', /Invalid/i);
+
+  const farFuture = validateServerTrackingTimestamp(formatDubaiTimestamp(now + 10 * 60_000), now);
+  assert.equal(farFuture.ok, false);
+  assert.match(farFuture.error || '', /future/i);
+
+  const tooOld = validateServerTrackingTimestamp(formatDubaiTimestamp(now - 40 * 86_400_000), now);
+  assert.equal(tooOld.ok, false);
+  assert.match(tooOld.error || '', /older/i);
+});
+
+test('isDuplicateHistoryPoint blocks exact and short-burst duplicates while allowing movement >5m', () => {
+  const baseMs = Date.UTC(2027, 0, 1, 10, 0, 0);
+  const baseTs = formatDubaiTimestamp(baseMs);
+  const existing = [
+    {
+      Rider_ID: '1001',
+      Latitude: 25.2048,
+      Longitude: 55.2708,
+      Location_Timestamp: baseTs,
+    },
+  ];
+
+  // Exact match
+  assert.equal(
+    isDuplicateHistoryPoint(existing, {
+      riderId: '1001',
+      latitude: 25.2048,
+      longitude: 55.2708,
+      timestampMs: baseMs,
+      timestampStr: baseTs,
+    }),
+    true
+  );
+
+  // Within 5s and <5m burst duplicate
+  assert.equal(
+    isDuplicateHistoryPoint(existing, {
+      riderId: '1001',
+      latitude: 25.20481,
+      longitude: 55.27081,
+      timestampMs: baseMs + 3_000,
+      timestampStr: formatDubaiTimestamp(baseMs + 3_000),
+    }),
+    true
+  );
+
+  // Within 5s but moved >5m (~110m north) -> allowed
+  assert.equal(
+    isDuplicateHistoryPoint(existing, {
+      riderId: '1001',
+      latitude: 25.2058,
+      longitude: 55.2708,
+      timestampMs: baseMs + 3_000,
+      timestampStr: formatDubaiTimestamp(baseMs + 3_000),
+    }),
+    false
+  );
+
+  // Different rider -> allowed
+  assert.equal(
+    isDuplicateHistoryPoint(existing, {
+      riderId: '1002',
+      latitude: 25.2048,
+      longitude: 55.2708,
+      timestampMs: baseMs,
+      timestampStr: baseTs,
+    }),
+    false
+  );
+});
+
+test('classifyRiderTrackingStatus tracks OFF_DUTY riders with granted permission and flags denied/unsupported as unavailable', () => {
+  const now = Date.UTC(2027, 0, 1, 10, 0, 0);
+  const freshTs = formatDubaiTimestamp(now - 15_000);
+  const staleTs = formatDubaiTimestamp(now - 180_000);
+
+  const offDutyLive = classifyRiderTrackingStatus(
+    { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: freshTs },
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'ONLINE', GPS_Permission_Status: 'GRANTED', Last_Heartbeat: freshTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(offDutyLive.color, 'GREEN');
+  assert.equal(offDutyLive.isUpdating, true);
+  assert.equal(offDutyLive.locationAvailable, true);
+  assert.match(offDutyLive.label, /Off Duty/i);
+
+  const denied = classifyRiderTrackingStatus(
+    { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: freshTs },
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'ONLINE', GPS_Permission_Status: 'DENIED', Last_Heartbeat: freshTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(denied.color, 'YELLOW');
+  assert.equal(denied.locationAvailable, false);
+  assert.match(denied.label, /Unavailable/i);
+
+  const offDutyStale = classifyRiderTrackingStatus(
+    { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: staleTs },
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'ONLINE', GPS_Permission_Status: 'GRANTED', Last_Heartbeat: freshTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(offDutyStale.color, 'YELLOW');
+  assert.equal(offDutyStale.isUpdating, false);
+  assert.match(offDutyStale.label, /Delayed/i);
+
+  const pendingSetup = classifyRiderTrackingStatus(
+    null,
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'ONLINE', GPS_Permission_Status: 'PROMPT', Last_Heartbeat: freshTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(pendingSetup.color, 'YELLOW');
+  assert.equal(pendingSetup.locationAvailable, false);
+  assert.match(pendingSetup.label, /Setup Pending/i);
 });
