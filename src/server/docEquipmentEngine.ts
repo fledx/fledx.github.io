@@ -21,6 +21,13 @@ import {
   validateBulkDocumentPayload,
   type EquipmentType,
 } from '../utils/docEquipmentHelpers.ts';
+import {
+  extractExpiryDateFromFileName,
+  findBestDriveFileForRecord,
+  findMatchingEntityForDriveFile,
+  inferScopeAndCategoryFromDriveMeta,
+  type DriveFileCandidate,
+} from '../utils/driveMatchHelpers.ts';
 
 export interface DocEquipmentEngineContext extends EngineContext {
   storageRoot: string;
@@ -344,6 +351,7 @@ export async function handleDocEquipmentAction(
         let mimeType = String(existingDoc?.Mime_Type || payload.Mime_Type || '').trim();
 
         const base64Data = String(payload.Base64Data || '').trim();
+        let autoMatchedFromDrive = false;
         if (base64Data) {
           fileName = String(payload.File_Name || `${riderId}_${category}.pdf`).trim();
           mimeType = inferDocMime(payload.Mime_Type, fileName);
@@ -368,8 +376,30 @@ export async function handleDocEquipmentAction(
           fileId = uploaded.fileId;
           driveFileId = uploaded.driveFileId || uploaded.fileId;
           fileUrl = uploaded.driveViewLink || `/api/files/${encodeURIComponent(uploaded.fileId)}`;
-        } else if (!existingDoc && payload.RequireFile !== false && !payload.Expiry_Date) {
-          return ctx.err('Upload a PDF/JPG/PNG file or provide document expiry details.');
+        } else if (!fileId && !payload.SkipDriveAutoMatch) {
+          const candidates = collectLocalDriveCandidates(db);
+          const usedIds = collectLocalLinkedFileIds(db);
+          const match = findBestDriveFileForRecord({
+            scope: 'RIDER',
+            entityId: riderId,
+            entityName: riderName,
+            permitNumber: String(payload.Permit_Number || '').trim(),
+            documentNumber: String(payload.Document_Number || payload.Permit_Number || '').trim(),
+            category,
+            candidates,
+            alreadyUsedFileIds: usedIds,
+          });
+          if (match) {
+            fileId = match.candidate.fileId;
+            driveFileId = match.candidate.fileId;
+            fileUrl = match.candidate.fileUrl || `/api/files/${encodeURIComponent(match.candidate.fileId)}`;
+            fileName = fileName || match.candidate.fileName || '';
+            mimeType = mimeType || match.candidate.mimeType || '';
+            autoMatchedFromDrive = true;
+          }
+        }
+        if (!base64Data && !existingDoc && !fileId && payload.RequireFile !== false && !payload.Expiry_Date && !payload.Permit_Number && !payload.Document_Number) {
+          return ctx.err('Upload a PDF/JPG/PNG file, or enter a Permit Number / Expiry Date to auto-link from Drive.');
         }
 
         const now = ctx.nowDubai();
@@ -424,8 +454,12 @@ export async function handleDocEquipmentAction(
         ctx.saveDb(db);
         ctx.triggerSync();
         return ctx.ok(
-          existingDoc ? 'Rider document replaced and old version archived.' : 'Rider document saved.',
-          decorateRiderDoc(record)
+          existingDoc
+            ? 'Rider document replaced and old version archived.'
+            : autoMatchedFromDrive
+            ? `Rider document saved and auto-linked from Drive (${fileName}).`
+            : 'Rider document saved.',
+          { ...decorateRiderDoc(record), autoMatchedFromDrive }
         );
       });
     }
@@ -524,6 +558,7 @@ export async function handleDocEquipmentAction(
         let mimeType = String(existingDoc?.Mime_Type || payload.Mime_Type || '').trim();
 
         const base64Data = String(payload.Base64Data || '').trim();
+        let autoMatchedFromDrive = false;
         if (base64Data) {
           fileName = String(payload.File_Name || `${bikeNum}_${category}.pdf`).trim();
           mimeType = inferDocMime(payload.Mime_Type, fileName);
@@ -548,8 +583,29 @@ export async function handleDocEquipmentAction(
           fileId = uploaded.fileId;
           driveFileId = uploaded.driveFileId || uploaded.fileId;
           fileUrl = uploaded.driveViewLink || `/api/files/${encodeURIComponent(uploaded.fileId)}`;
-        } else if (!existingDoc && !payload.Expiry_Date) {
-          return ctx.err('Upload a PDF/JPG/PNG file or provide document expiry details.');
+        } else if (!fileId && !payload.SkipDriveAutoMatch) {
+          const candidates = collectLocalDriveCandidates(db);
+          const usedIds = collectLocalLinkedFileIds(db);
+          const match = findBestDriveFileForRecord({
+            scope: 'BIKE',
+            entityId: bikeId,
+            bikeNumber: bikeNum,
+            documentNumber: String(payload.Document_Number || '').trim(),
+            category,
+            candidates,
+            alreadyUsedFileIds: usedIds,
+          });
+          if (match) {
+            fileId = match.candidate.fileId;
+            driveFileId = match.candidate.fileId;
+            fileUrl = match.candidate.fileUrl || `/api/files/${encodeURIComponent(match.candidate.fileId)}`;
+            fileName = fileName || match.candidate.fileName || '';
+            mimeType = mimeType || match.candidate.mimeType || '';
+            autoMatchedFromDrive = true;
+          }
+        }
+        if (!base64Data && !existingDoc && !fileId && !payload.Expiry_Date && !payload.Document_Number) {
+          return ctx.err('Upload a PDF/JPG/PNG file, or enter a Document Number / Expiry Date to auto-link from Drive.');
         }
 
         const now = ctx.nowDubai();
@@ -613,8 +669,12 @@ export async function handleDocEquipmentAction(
         ctx.saveDb(db);
         ctx.triggerSync();
         return ctx.ok(
-          existingDoc ? 'Bike document replaced and history preserved.' : 'Bike document saved.',
-          decorateBikeDoc(record)
+          existingDoc
+            ? 'Bike document replaced and history preserved.'
+            : autoMatchedFromDrive
+            ? `Bike document saved and auto-linked from Drive (${fileName}).`
+            : 'Bike document saved.',
+          { ...decorateBikeDoc(record), autoMatchedFromDrive }
         );
       });
     }
@@ -1360,7 +1420,429 @@ export async function handleDocEquipmentAction(
       });
     }
 
+    case 'syncDriveDocuments': {
+      return ctx.withLock(() => {
+        const db = ctx.loadDb();
+        const { admin } = ctx.requireAdmin(db, token, ['SUPER_ADMIN', 'ADMIN']);
+        ensureArrays(db);
+        const actorLabel = String(admin.AdminEmail || admin.AdminID || 'ADMIN');
+        const requestedScope = String(payload.scope || 'ALL').trim().toUpperCase();
+        const syncScope: 'ALL' | 'RIDER' | 'BIKE' =
+          requestedScope === 'RIDER' || requestedScope === 'BIKE' ? requestedScope : 'ALL';
+        const summary = runScopedDriveSync(db, ctx, {
+          actorLabel,
+          scope: syncScope,
+          hideUnmatched: false,
+        });
+        if (summary.linkedCount > 0 || summary.importedCount > 0) {
+          runExpiryAlertsScan(db, ctx);
+          ctx.saveDb(db);
+          ctx.triggerSync();
+        }
+        const msg = `Drive sync complete: ${summary.linkedCount} linked, ${summary.importedCount} imported${summary.unmatchedCount > 0 ? ` (${summary.unmatchedCount} unmatched).` : '.'}`;
+        return ctx.ok(msg, summary);
+      });
+    }
+
+    case 'mechanicSyncBikeDriveDocuments': {
+      return ctx.withLock(() => {
+        const db = ctx.loadDb();
+        let actorLabel = '';
+        if (ctx.requireMechanicOrAdmin) {
+          const mech = ctx.requireMechanicOrAdmin(db, token);
+          actorLabel = `${mech.actorType}:${mech.actorId}`;
+        } else {
+          const { admin } = ctx.requireAdmin(db, token, ['SUPER_ADMIN', 'ADMIN']);
+          actorLabel = String(admin.AdminEmail || admin.AdminID || 'ADMIN');
+        }
+        ensureArrays(db);
+        const summary = runScopedDriveSync(db, ctx, {
+          actorLabel,
+          scope: 'BIKE',
+          hideUnmatched: true,
+        });
+        if (summary.linkedCount > 0 || summary.importedCount > 0) {
+          runExpiryAlertsScan(db, ctx);
+          ctx.saveDb(db);
+          ctx.triggerSync();
+        }
+        const msg = `Bike Drive sync complete: ${summary.linkedCount} linked, ${summary.importedCount} imported.`;
+        return ctx.ok(msg, summary);
+      });
+    }
+
+    case 'riderSyncMyDriveDocuments': {
+      return ctx.withLock(() => {
+        const db = ctx.loadDb();
+        const { rider } = ctx.requireRider(db, token);
+        ensureArrays(db);
+        const riderId = String(rider.RiderID || '').trim().toUpperCase();
+        const activeBike = findActiveBikeForRider(db, riderId);
+        const activeBikeId = activeBike ? String(activeBike.BikeID || '').trim().toUpperCase() : '';
+        const summary = runScopedDriveSync(db, ctx, {
+          actorLabel: `RIDER:${riderId}`,
+          scope: 'ALL',
+          onlyRiderId: riderId,
+          onlyBikeId: activeBikeId,
+          hideUnmatched: true,
+        });
+        if (summary.linkedCount > 0 || summary.importedCount > 0) {
+          runExpiryAlertsScan(db, ctx);
+          ctx.saveDb(db);
+          ctx.triggerSync();
+        }
+        const msg =
+          summary.linkedCount > 0 || summary.importedCount > 0
+            ? `Your Drive sync complete: ${summary.linkedCount} linked, ${summary.importedCount} imported.`
+            : 'No new matching Drive files found for your Rider ID or assigned Bike.';
+        return ctx.ok(msg, summary);
+      });
+    }
+
     default:
       return null;
   }
+}
+
+function runScopedDriveSync(
+  db: Record<string, any>,
+  ctx: DocEquipmentEngineContext,
+  opts: {
+    actorLabel: string;
+    scope: 'ALL' | 'RIDER' | 'BIKE';
+    onlyRiderId?: string;
+    onlyBikeId?: string;
+    hideUnmatched?: boolean;
+  }
+) {
+  const actorLabel = opts.actorLabel;
+  const scope = opts.scope;
+  const onlyRiderId = String(opts.onlyRiderId || '').trim().toUpperCase();
+  const onlyBikeId = String(opts.onlyBikeId || '').trim().toUpperCase();
+  const isSelfScoped = Boolean(onlyRiderId);
+
+  const ridersPool = (db.Riders || []).filter((r: Record<string, unknown>) => {
+    if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') return false;
+    if (isSelfScoped) return String(r.RiderID || '').trim().toUpperCase() === onlyRiderId;
+    return scope === 'ALL' || scope === 'RIDER';
+  });
+  const bikesPool = (db.Bikes || []).filter((b: Record<string, unknown>) => {
+    if (String(b.Is_Deleted || '').toUpperCase() === 'TRUE') return false;
+    if (isSelfScoped) return Boolean(onlyBikeId) && String(b.BikeID || '').trim().toUpperCase() === onlyBikeId;
+    return scope === 'ALL' || scope === 'BIKE';
+  });
+
+  const candidates = collectLocalDriveCandidates(db);
+  const usedFileIds = collectLocalLinkedFileIds(db);
+  const now = ctx.nowDubai();
+  const linkedItems: Array<Record<string, unknown>> = [];
+  const importedItems: Array<Record<string, unknown>> = [];
+  const unmatchedFiles: Array<Record<string, unknown>> = [];
+
+  // Pass 1: Link missing files on existing Rider_Documents
+  if (scope === 'ALL' || scope === 'RIDER') {
+    for (const rd of db.Rider_Documents) {
+      if (!isRowActive(rd)) continue;
+      const rId = String(rd.Rider_ID || '').trim().toUpperCase();
+      if (isSelfScoped && rId !== onlyRiderId) continue;
+      if (!String(rd.Document_ID || '').trim()) {
+        rd.Document_ID = ctx.generateId('RDOC');
+      }
+      if (rId && !String(rd.Rider_Name || '').trim()) {
+        const rr = (db.Riders || []).find((x: Record<string, unknown>) => String(x.RiderID || '').trim().toUpperCase() === rId);
+        if (rr) rd.Rider_Name = String(rr.FullName || rId).trim();
+      }
+      if (!String(rd.Drive_File_ID || rd.File_ID || '').trim()) {
+        const m = findBestDriveFileForRecord({
+          scope: 'RIDER',
+          entityId: rId,
+          entityName: String(rd.Rider_Name || '').trim(),
+          permitNumber: String(rd.Permit_Number || '').trim(),
+          documentNumber: String(rd.Document_Number || '').trim(),
+          category: String(rd.Document_Category || 'RIDER_PERMIT'),
+          candidates,
+          alreadyUsedFileIds: usedFileIds,
+        });
+        if (m) {
+          rd.File_ID = m.candidate.fileId;
+          rd.Drive_File_ID = m.candidate.fileId;
+          rd.File_URL = m.candidate.fileUrl || `/api/files/${encodeURIComponent(m.candidate.fileId)}`;
+          rd.File_Name = String(rd.File_Name || m.candidate.fileName || '');
+          rd.Mime_Type = String(rd.Mime_Type || m.candidate.mimeType || '');
+          rd.Updated_At = now;
+          usedFileIds.add(m.candidate.fileId);
+          linkedItems.push({ scope: 'RIDER', docId: rd.Document_ID, entityId: rId, fileName: m.candidate.fileName, reason: m.reason });
+        }
+      }
+    }
+  }
+
+  // Pass 1b: Link missing files on existing Bike_Documents
+  if (scope === 'ALL' || scope === 'BIKE') {
+    for (const bd of db.Bike_Documents) {
+      if (!isRowActive(bd)) continue;
+      let bId = String(bd.Bike_ID || '').trim().toUpperCase();
+      let bNum = String(bd.Bike_Number || '').trim();
+      const bRow = (db.Bikes || []).find(
+        (b: Record<string, unknown>) =>
+          String(b.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+          ((bId && String(b.BikeID || '').trim().toUpperCase() === bId) ||
+            (bNum && normalizePlateKey(b.RegistrationNumber) === normalizePlateKey(bNum)))
+      );
+      if (isSelfScoped) {
+        const matchBid = String(bRow?.BikeID || bId).trim().toUpperCase();
+        if (!onlyBikeId || matchBid !== onlyBikeId) continue;
+      }
+      if (!String(bd.Document_ID || '').trim()) {
+        bd.Document_ID = ctx.generateId('BDOC');
+      }
+      if (bRow) {
+        if (!bId) { bId = String(bRow.BikeID || '').trim().toUpperCase(); bd.Bike_ID = bId; }
+        if (!bNum) { bNum = String(bRow.RegistrationNumber || bId).trim(); bd.Bike_Number = bNum; }
+      }
+      const bCat = normalizeBikeDocCategory(bd.Document_Category || bd.Document_Type);
+      if (!String(bd.Drive_File_ID || bd.File_ID || '').trim()) {
+        const m = findBestDriveFileForRecord({
+          scope: 'BIKE',
+          entityId: bId,
+          bikeNumber: bNum,
+          documentNumber: String(bd.Document_Number || '').trim(),
+          category: bCat,
+          candidates,
+          alreadyUsedFileIds: usedFileIds,
+        });
+        if (m) {
+          bd.File_ID = m.candidate.fileId;
+          bd.Drive_File_ID = m.candidate.fileId;
+          bd.File_URL = m.candidate.fileUrl || `/api/files/${encodeURIComponent(m.candidate.fileId)}`;
+          bd.File_Name = String(bd.File_Name || m.candidate.fileName || '');
+          bd.Mime_Type = String(bd.Mime_Type || m.candidate.mimeType || '');
+          bd.Updated_At = now;
+          usedFileIds.add(m.candidate.fileId);
+          if (bCat === 'BIKE_REGISTRATION' && bRow) {
+            bRow.MulkiyaFileID = m.candidate.fileId;
+            bRow.Mulkiya_Drive_File_ID = m.candidate.fileId;
+            bRow.UpdatedAt = now;
+          }
+          linkedItems.push({ scope: 'BIKE', docId: bd.Document_ID, entityId: bId || bNum, fileName: m.candidate.fileName, reason: m.reason });
+        }
+      }
+    }
+  }
+
+  // Pass 1c: Link missing files on legacy Documents rows (Emirates ID, Driving Licence, Mulkiya)
+  for (const ld of db.Documents || []) {
+    if (String(ld.Is_Deleted || '').toUpperCase() === 'TRUE' || String(ld.IsReplaced || '').toUpperCase() === 'TRUE') continue;
+    const existingFid = String(ld.DriveFileID || ld.DRIVE_FILE_ID || ld.File_ID || '').trim();
+    if (existingFid) continue;
+    const ldType = String(ld.DocumentType || '').trim().toUpperCase();
+    const isMulkiya = ldType === 'MULKIYA' || Boolean(ld.BikeID && !ld.RiderID);
+    if (isMulkiya && scope === 'RIDER') continue;
+    if (!isMulkiya && scope === 'BIKE') continue;
+
+    const ldRid = String(ld.RiderID || '').trim().toUpperCase();
+    const ldBid = String(ld.BikeID || '').trim().toUpperCase();
+    if (isSelfScoped) {
+      if (isMulkiya ? (!onlyBikeId || ldBid !== onlyBikeId) : ldRid !== onlyRiderId) continue;
+    }
+
+    const rRow = !isMulkiya ? ridersPool.find((r: Record<string, unknown>) => String(r.RiderID || '').trim().toUpperCase() === ldRid) : null;
+    const bRow = isMulkiya ? bikesPool.find((b: Record<string, unknown>) => String(b.BikeID || '').trim().toUpperCase() === ldBid) : null;
+    if (!isMulkiya && !ldRid) continue;
+    if (isMulkiya && !ldBid) continue;
+
+    const m = findBestDriveFileForRecord({
+      scope: isMulkiya ? 'BIKE' : 'RIDER',
+      entityId: isMulkiya ? ldBid : ldRid,
+      entityName: rRow ? String(rRow.FullName || '') : '',
+      bikeNumber: bRow ? String(bRow.RegistrationNumber || '') : '',
+      category: isMulkiya ? 'BIKE_REGISTRATION' : ldType || 'OTHER_DOCUMENTS',
+      candidates,
+      alreadyUsedFileIds: usedFileIds,
+    });
+    if (m) {
+      ld.DriveFileID = m.candidate.fileId;
+      ld.File_ID = m.candidate.fileId;
+      ld.FileName = String(ld.FileName || m.candidate.fileName || '');
+      usedFileIds.add(m.candidate.fileId);
+      if (isMulkiya && bRow) {
+        bRow.MulkiyaFileID = m.candidate.fileId;
+        bRow.Mulkiya_Drive_File_ID = m.candidate.fileId;
+        bRow.UpdatedAt = now;
+      }
+      linkedItems.push({ scope: isMulkiya ? 'BIKE' : 'RIDER', docId: String(ld.DocumentID || ''), entityId: isMulkiya ? ldBid : ldRid, fileName: m.candidate.fileName, reason: m.reason });
+    }
+  }
+
+  // Pass 2: Import unlinked Drive/Registry files matching allowed Riders / Bikes
+  for (const cand of candidates) {
+    if (!cand.fileId || usedFileIds.has(cand.fileId)) continue;
+    const entity = findMatchingEntityForDriveFile({
+      candidate: cand,
+      riders: ridersPool,
+      bikes: bikesPool,
+    });
+    if (!entity) {
+      if (!opts.hideUnmatched && unmatchedFiles.length < 50) {
+        unmatchedFiles.push({ fileId: cand.fileId, fileName: cand.fileName, folderName: cand.folderName });
+      }
+      continue;
+    }
+    const inferred = inferScopeAndCategoryFromDriveMeta({
+      fileName: cand.fileName,
+      folderName: cand.folderName,
+      fileType: cand.fileType,
+      preferredScope: entity.scope,
+    });
+    const expFromName = extractExpiryDateFromFileName(cand.fileName);
+    const ev = evaluateDocumentExpiry(expFromName);
+
+    if (entity.scope === 'RIDER' && (scope === 'ALL' || scope === 'RIDER')) {
+      const docId = ctx.generateId('RDOC');
+      const rCat = inferred.scope === 'RIDER' ? normalizeRiderDocCategory(inferred.category) : 'OTHER_DOCUMENTS';
+      db.Rider_Documents.push({
+        Document_ID: docId,
+        Rider_ID: entity.entityId,
+        Rider_Name: entity.entityName,
+        Document_Category: rCat,
+        Permit_Number: '',
+        Permit_Type: '',
+        Permit_Country: 'UAE',
+        Document_Number: '',
+        Issue_Date: '',
+        Expiry_Date: expFromName,
+        Permit_Status: ev.status,
+        Document_Status: ev.status,
+        File_ID: cand.fileId,
+        Drive_File_ID: cand.fileId,
+        File_URL: cand.fileUrl || `/api/files/${encodeURIComponent(cand.fileId)}`,
+        File_Name: cand.fileName,
+        Mime_Type: cand.mimeType || '',
+        Notes: `Auto-imported from Drive (${cand.folderName || 'Drive'} · ${entity.matchReason}).`,
+        Is_Replaced: 'FALSE',
+        Previous_Document_ID: '',
+        Replaced_By_Doc_ID: '',
+        Uploaded_By: actorLabel,
+        Created_At: now,
+        Updated_At: now,
+        Is_Deleted: 'FALSE',
+      });
+      usedFileIds.add(cand.fileId);
+      importedItems.push({ scope: 'RIDER', docId, entityId: entity.entityId, category: rCat, fileName: cand.fileName, matchReason: entity.matchReason });
+    } else if (entity.scope === 'BIKE' && (scope === 'ALL' || scope === 'BIKE')) {
+      const docId = ctx.generateId('BDOC');
+      const bCat = inferred.scope === 'BIKE' ? normalizeBikeDocCategory(inferred.category) : 'OTHER_DOCUMENTS';
+      db.Bike_Documents.push({
+        Document_ID: docId,
+        Bike_ID: entity.entityId,
+        Bike_Number: entity.bikeNumber || entity.entityName,
+        Document_Category: bCat,
+        Document_Type: bCat,
+        Document_Number: '',
+        Issue_Date: '',
+        Expiry_Date: expFromName,
+        Status: ev.status,
+        File_ID: cand.fileId,
+        Drive_File_ID: cand.fileId,
+        File_URL: cand.fileUrl || `/api/files/${encodeURIComponent(cand.fileId)}`,
+        File_Name: cand.fileName,
+        Mime_Type: cand.mimeType || '',
+        Notes: `Auto-imported from Drive (${cand.folderName || 'Drive'} · ${entity.matchReason}).`,
+        Is_Replaced: 'FALSE',
+        Previous_Document_ID: '',
+        Replaced_By_Doc_ID: '',
+        Uploaded_By: actorLabel,
+        Created_At: now,
+        Updated_At: now,
+        Is_Deleted: 'FALSE',
+      });
+      if (bCat === 'BIKE_REGISTRATION') {
+        const bRow = (db.Bikes || []).find((b: Record<string, unknown>) => String(b.BikeID || '').trim().toUpperCase() === entity.entityId);
+        if (bRow) {
+          bRow.MulkiyaFileID = cand.fileId;
+          bRow.Mulkiya_Drive_File_ID = cand.fileId;
+          if (expFromName) {
+            bRow.MulkiyaExpiry = expFromName;
+            bRow.Mulkiya_Expiry_Date = expFromName;
+          }
+          bRow.UpdatedAt = now;
+        }
+      }
+      usedFileIds.add(cand.fileId);
+      importedItems.push({ scope: 'BIKE', docId, entityId: entity.entityId, category: bCat, fileName: cand.fileName, matchReason: entity.matchReason });
+    }
+  }
+
+  return {
+    scannedFilesCount: opts.hideUnmatched ? linkedItems.length + importedItems.length : candidates.length,
+    linkedCount: linkedItems.length,
+    importedCount: importedItems.length,
+    unmatchedCount: opts.hideUnmatched ? 0 : unmatchedFiles.length,
+    linkedItems,
+    importedItems,
+    unmatchedFiles: opts.hideUnmatched ? [] : unmatchedFiles,
+  };
+}
+
+function collectLocalLinkedFileIds(db: Record<string, any>): Set<string> {
+  const used = new Set<string>();
+  for (const r of db.Rider_Documents || []) {
+    if (String(r.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    const fid = String(r.Drive_File_ID || r.File_ID || '').trim();
+    if (fid) used.add(fid);
+  }
+  for (const b of db.Bike_Documents || []) {
+    if (String(b.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    const fid = String(b.Drive_File_ID || b.File_ID || '').trim();
+    if (fid) used.add(fid);
+  }
+  for (const bike of db.Bikes || []) {
+    if (String(bike.Is_Deleted || '').toUpperCase() === 'TRUE') continue;
+    const fid = String(bike.Mulkiya_Drive_File_ID || bike.MulkiyaFileID || '').trim();
+    if (fid) used.add(fid);
+  }
+  for (const ld of db.Documents || []) {
+    if (String(ld.Is_Deleted || '').toUpperCase() === 'TRUE' || String(ld.IsReplaced || '').toUpperCase() === 'TRUE') continue;
+    const fid = String(ld.DriveFileID || ld.DRIVE_FILE_ID || ld.File_ID || '').trim();
+    if (fid) used.add(fid);
+  }
+  return used;
+}
+
+function collectLocalDriveCandidates(db: Record<string, any>): DriveFileCandidate[] {
+  const byId = new Set<string>();
+  const out: DriveFileCandidate[] = [];
+  for (const reg of db.File_Registry || []) {
+    const fid = String(reg.DRIVE_FILE_ID || reg.Drive_File_ID || reg.File_ID || '').trim();
+    if (!fid || byId.has(fid)) continue;
+    byId.add(fid);
+    const meta = db.Files?.[String(reg.File_ID || '')] || db.Files?.[fid];
+    out.push({
+      fileId: fid,
+      fileName: String(reg.File_Name || reg.FILE_NAME || meta?.fileName || '').trim(),
+      mimeType: String(meta?.mimeType || '').trim(),
+      folderName: String(reg.FILE_TYPE || reg.File_Type || '').trim(),
+      fileUrl: String(reg.FILE_URL || reg.Drive_View_Link || '').trim(),
+      relatedRiderId: String(reg.RIDER_ID || reg.Related_Rider_ID || '').trim(),
+      relatedBikeId: String(reg.Related_Bike_ID || '').trim(),
+      fileType: String(reg.FILE_TYPE || reg.File_Type || '').trim(),
+    });
+  }
+  if (db.Files && typeof db.Files === 'object') {
+    for (const [fid, fmeta] of Object.entries<any>(db.Files)) {
+      if (!fid || byId.has(fid)) continue;
+      byId.add(fid);
+      out.push({
+        fileId: fid,
+        fileName: String(fmeta?.fileName || '').trim(),
+        mimeType: String(fmeta?.mimeType || '').trim(),
+        folderName: String(fmeta?.ownerType || '').trim(),
+        fileUrl: `/api/files/${encodeURIComponent(fid)}`,
+        relatedRiderId: String(fmeta?.ownerType === 'RIDER' ? fmeta?.ownerId || '' : '').trim(),
+        relatedBikeId: String(fmeta?.ownerType === 'BIKE' ? fmeta?.ownerId || '' : '').trim(),
+        fileType: String(fmeta?.ownerType || '').trim(),
+      });
+    }
+  }
+  return out;
 }

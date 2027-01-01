@@ -104,6 +104,12 @@ import {
   type DocEquipmentEngineContext,
 } from './docEquipmentEngine.ts';
 import {
+  ensureTrackingTables,
+  handleTrackingAction,
+  runTrackingHealthSweep,
+  type TrackingEngineContext,
+} from './trackingEngine.ts';
+import {
   BIKE_DAMAGE_SEVERITIES,
   buildBikeHistoryEntry,
   buildCompleteBikeInventory,
@@ -240,6 +246,10 @@ export interface FledxDatabase {
   Equipment_Assignments?: Array<Record<string, unknown>>;
   Equipment_Returns?: Array<Record<string, unknown>>;
   Document_Alerts?: Array<Record<string, unknown>>;
+  Rider_Live_Locations?: Array<Record<string, unknown>>;
+  Rider_Location_History?: Array<Record<string, unknown>>;
+  Rider_Device_Status?: Array<Record<string, unknown>>;
+  Rider_Tracking_Alerts?: Array<Record<string, unknown>>;
   Rider_Account_Audit?: Array<Record<string, unknown>>;
   Password_Reset_Requests?: Array<Record<string, unknown>>;
   Rider_Sessions?: Array<Record<string, unknown>>;
@@ -749,6 +759,7 @@ function seedDatabase(): FledxDatabase {
   ensureAdminSessionCollections(db);
   ensureAdminPins(db, hashSecret);
   ensureSyncEngineCollections(db);
+  ensureTrackingTables(db);
   writeJsonAtomic(DB_PATH, db);
   lastEntitySnapshotMap = buildEntityHashMap(db);
   return db;
@@ -1097,6 +1108,10 @@ function loadDb(): FledxDatabase {
     'Equipment_Assignments',
     'Equipment_Returns',
     'Document_Alerts',
+    'Rider_Live_Locations',
+    'Rider_Location_History',
+    'Rider_Device_Status',
+    'Rider_Tracking_Alerts',
   ];
   for (const tbl of docEquipTables) {
     if (!Array.isArray(db[tbl])) {
@@ -1730,8 +1745,13 @@ function saveDb(db: FledxDatabase) {
   updateDbStatCache(db);
   lastEntitySnapshotMap = buildEntityHashMap(db);
   if (!suppressOutboundQueueDiff) {
+    const rawAct = String(activeSyncContext.action || 'general');
+    const isTrackingEvt =
+      /^(riderStartDuty|riderEndDuty|riderUpdateLiveLocation|riderBatchSyncLocations|riderSendHeartbeat|adminAcknowledgeTrackingAlert|adminUpdateTrackingRetentionPolicy|adminRunTrackingHealthSweep|TRACKING_HEALTH_SWEEP)$/i.test(
+        rawAct
+      );
     publishRealtimeChange({
-      module: String(activeSyncContext.action || 'general').toLowerCase(),
+      module: isTrackingEvt ? 'tracking' : rawAct.toLowerCase(),
       action: activeSyncContext.action || 'DB_UPDATE',
       actor: activeSyncContext.actor || 'SYSTEM',
       sourceApp: activeSyncContext.sourceSystem || 'BACKEND_API',
@@ -7197,8 +7217,9 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           if (String(mech.Status || '').toUpperCase() !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
             return err(`Mechanic "${mechId}" is not active.`);
           }
-          if (String(mech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
-            return err(`Mechanic "${mechId}" does not have the OIL_CHANGE_MECHANIC role.`);
+          const mechRole = String(mech.Role || 'WORKSHOP_MECHANIC').trim().toUpperCase();
+          if (mechRole && !['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].includes(mechRole)) {
+            return err(`Mechanic "${mechId}" has an unsupported role (${mechRole}).`);
           }
 
           const ts = nowDubai();
@@ -7280,8 +7301,9 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
               ) {
                 return err(`Mechanic "${requestedMechId}" is not active.`);
               }
-              if (String(assignedMech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
-                return err(`Mechanic "${requestedMechId}" does not have the OIL_CHANGE_MECHANIC role.`);
+              const assignedRole = String(assignedMech.Role || 'WORKSHOP_MECHANIC').trim().toUpperCase();
+              if (assignedRole && !['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].includes(assignedRole)) {
+                return err(`Mechanic "${requestedMechId}" has an unsupported role (${assignedRole}).`);
               }
             }
 
@@ -9732,6 +9754,30 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
           logActivity(db, 'ADMIN', String(admin.AdminID), 'TOGGLE_MECHANIC_STATUS', `${mechId} -> ${nextStatus}`);
           saveDb(db);
           return ok(`Mechanic ${mechId} ${activate ? 'activated' : 'deactivated'}.`, sanitizeMechanic(mech));
+        });
+      }
+
+      case 'adminUpdateMechanicRole': {
+        return await withLock(() => {
+          const db = loadDb();
+          const { admin } = requireAdmin(db, payload.token, ['SUPER_ADMIN', 'ADMIN']);
+          const mechId = String(payload.MechanicID || '').trim().toUpperCase();
+          const role = String(payload.Role || '').trim().toUpperCase();
+          if (!mechId) return err('MechanicID is required.');
+          if (!['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].includes(role)) {
+            return err('Role must be OIL_CHANGE_MECHANIC or WORKSHOP_MECHANIC.');
+          }
+          const mech = (db.Mechanics || []).find((m) => String(m.MechanicID).toUpperCase() === mechId);
+          if (!mech) return err('Mechanic not found.');
+
+          mech.Role = role;
+          if (!String(mech.Specialization || '').trim() || ['Engine Oil Service', 'General Repair'].includes(String(mech.Specialization || '').trim())) {
+            mech.Specialization = role === 'OIL_CHANGE_MECHANIC' ? 'Engine Oil Service' : 'General Repair';
+          }
+          mech.UpdatedAt = nowDubai();
+          logActivity(db, 'ADMIN', String(admin.AdminID), 'UPDATE_MECHANIC_ROLE', `${mechId} -> ${role}`);
+          saveDb(db);
+          return ok(`Mechanic ${mechId} role updated to ${role}.`, sanitizeMechanic(mech));
         });
       }
 
@@ -12592,6 +12638,13 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
         const docEquipResult = await handleDocEquipmentAction(docEquipCtx, action, payload);
         if (docEquipResult !== null) return docEquipResult;
 
+        const trackingCtx: TrackingEngineContext = {
+          ...engineCtx,
+          getActiveBikeForRider: (db, riderId) => getActiveBikeForRider(db as FledxDatabase, riderId),
+        };
+        const trackingResult = await handleTrackingAction(trackingCtx, action, payload);
+        if (trackingResult !== null) return trackingResult;
+
         return err(`Unknown API action: ${action}`);
       }
     }
@@ -12658,5 +12711,32 @@ export async function buildFineInvoicePdfForRequest(
     buffer,
     fileName: `${vm.invoiceNumber.replace(/[^A-Za-z0-9_-]/g, '_')}.pdf`,
   };
+}
+
+export async function runScheduledTrackingSweep(): Promise<{
+  changed: boolean;
+  alertsCreated: number;
+  prunedHistoryCount: number;
+}> {
+  return withLock(() => {
+    const prevSyncCtx = activeSyncContext;
+    activeSyncContext = {
+      actor: 'SYSTEM_SWEEP',
+      sourceSystem: 'BACKEND_CRON',
+      action: 'TRACKING_HEALTH_SWEEP',
+    };
+    try {
+      const db = loadDb();
+      const sweep = runTrackingHealthSweep(db, Date.now(), generateId, (d, rId, title, msg, type, dedupeKey) =>
+        addNotification(d as FledxDatabase, rId, title, msg, type, dedupeKey)
+      );
+      if (sweep.changed) {
+        saveDb(db);
+      }
+      return sweep;
+    } finally {
+      activeSyncContext = prevSyncCtx;
+    }
+  });
 }
 

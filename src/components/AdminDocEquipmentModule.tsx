@@ -144,6 +144,7 @@ export default function AdminDocEquipmentModule({
 }: Props) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'warning' | 'info'; message: string } | null>(null);
 
   const [riderDocs, setRiderDocs] = useState<Array<Record<string, unknown>>>([]);
@@ -400,6 +401,7 @@ export default function AdminDocEquipmentModule({
     try {
       const filesToSend = docFiles.length > 0 ? docFiles : [null];
       let savedCount = 0;
+      let autoLinkedMsg = '';
       const errors: string[] = [];
 
       for (const f of filesToSend) {
@@ -441,14 +443,25 @@ export default function AdminDocEquipmentModule({
                 };
               })();
         const res = await callFledxApi<Record<string, unknown>>(action, body, 'admin');
-        if (res.success) savedCount++;
-        else errors.push(res.message || 'Upload failed');
+        if (res.success) {
+          savedCount++;
+          if (res.data && (res.data as Record<string, unknown>).autoMatchedFromDrive) {
+            autoLinkedMsg = res.message || `Auto-linked from Google Drive (${String((res.data as Record<string, unknown>).File_Name || '')}).`;
+          }
+        } else {
+          errors.push(res.message || 'Upload failed');
+        }
       }
 
       if (errors.length > 0) {
         showMsg('warning', `Saved ${savedCount} document(s). Errors: ${errors.join('; ')}`);
       } else {
-        showMsg('success', `${savedCount} document(s) saved securely to Google Sheets & Drive vault.`);
+        showMsg(
+          'success',
+          autoLinkedMsg && savedCount === 1
+            ? autoLinkedMsg
+            : `${savedCount} document(s) saved securely to Google Sheets & Drive vault.`
+        );
         setDocModal(null);
       }
       await loadAll();
@@ -691,6 +704,31 @@ export default function AdminDocEquipmentModule({
     }
   };
 
+  const handleSyncFromDrive = async () => {
+    setSyncingDrive(true);
+    try {
+      const res = await callFledxApi<{
+        scannedFilesCount?: number;
+        linkedCount?: number;
+        importedCount?: number;
+        unmatchedCount?: number;
+      }>('syncDriveDocuments', {}, 'admin', { bypassCache: true });
+      if (res.success) {
+        const d = res.data;
+        const type = d && (d.unmatchedCount || 0) > 0 && (d.linkedCount || 0) === 0 && (d.importedCount || 0) === 0 ? 'warning' : 'success';
+        showMsg(type, res.message || 'Drive sync completed.');
+        await loadAll();
+        onDashboardChanged?.();
+      } else {
+        showMsg('error', res.message || 'Failed to sync documents from Google Drive.');
+      }
+    } catch (err) {
+      showMsg('error', err instanceof Error ? err.message : 'Failed to sync documents from Google Drive.');
+    } finally {
+      setSyncingDrive(false);
+    }
+  };
+
   // Helper to filter & sort docs
   const filterDocs = (rows: Array<Record<string, unknown>>, forcedCategory?: string) => {
     const q = search.trim().toLowerCase();
@@ -768,6 +806,16 @@ export default function AdminDocEquipmentModule({
           actions={
             <>
               <FledxRefreshButton loading={loading} onClick={loadAll} />
+              <button
+                type="button"
+                disabled={syncingDrive}
+                className={fledxSecondaryBtn}
+                onClick={handleSyncFromDrive}
+                title="Auto-link missing files on Sheet/Admin records and auto-import matching files from Google Drive"
+              >
+                <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+                <span>{syncingDrive ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+              </button>
               <button
                 type="button"
                 className={fledxSecondaryBtn}
@@ -1283,7 +1331,21 @@ export default function AdminDocEquipmentModule({
           title="Bulk Documents Update"
           subtitle="Select multiple riders or bikes, choose document category & expiry date, preview confirmation, and track succeeded/failed records."
           icon={<Layers className="h-5 w-5" />}
-          actions={<FledxRefreshButton loading={loading} onClick={loadAll} />}
+          actions={
+            <>
+              <FledxRefreshButton loading={loading} onClick={loadAll} />
+              <button
+                type="button"
+                disabled={syncingDrive}
+                className={fledxSecondaryBtn}
+                onClick={handleSyncFromDrive}
+                title="Auto-link missing files on Sheet/Admin records and auto-import matching files from Google Drive"
+              >
+                <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+                <span>{syncingDrive ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+              </button>
+            </>
+          }
         />
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -1702,6 +1764,16 @@ export default function AdminDocEquipmentModule({
           actions={
             <>
               <FledxRefreshButton loading={loading} onClick={loadAll} />
+              <button
+                type="button"
+                disabled={syncingDrive}
+                className={fledxSecondaryBtn}
+                onClick={handleSyncFromDrive}
+                title="Sync matching files from Google Drive before scanning expiry alerts"
+              >
+                <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+                <span>{syncingDrive ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+              </button>
               <button type="button" disabled={saving} onClick={() => void handleRunAlertCheck()} className={fledxPrimaryBtn}>
                 <AlertTriangle className="h-4 w-4" /> Run Expiry Scan
               </button>
@@ -1816,6 +1888,16 @@ export default function AdminDocEquipmentModule({
           actions={
             <>
               <FledxRefreshButton loading={loading} onClick={loadAll} />
+              <button
+                type="button"
+                disabled={syncingDrive}
+                className={fledxSecondaryBtn}
+                onClick={handleSyncFromDrive}
+                title="Auto-link and import matching documents from Google Drive"
+              >
+                <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+                <span>{syncingDrive ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+              </button>
               <button
                 type="button"
                 className={fledxPrimaryBtn}
@@ -2069,6 +2151,9 @@ export default function AdminDocEquipmentModule({
                   selectedFileName={docFiles.length > 0 ? `${docFiles.length} file(s): ${docFiles.map((f) => f.name).join(', ')}` : undefined}
                   onFileSelected={(fl) => setDocFiles(fl ? Array.from(fl) : [])}
                 />
+                <p className="mt-1.5 text-[11px] font-medium text-slate-500">
+                  Leave empty to auto-link a matching file already in Google Drive (matched by Rider ID, Bike Plate, or Permit Number).
+                </p>
               </div>
               <div>
                 <label className={fledxLabelClass}>Notes</label>

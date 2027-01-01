@@ -1,7 +1,7 @@
 export type FledxAppMode = 'rider' | 'admin' | 'forms' | 'mechanic' | 'code';
 
 export const SHARED_CLOUD_RUN_ORIGIN =
-  'https://ais-dev-ujix2lx3n3dkskc3ltnd7u-1008582889432.europe-west2.run.app';
+  'https://ais-dev-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app';
 
 export const PUBLIC_APPS_SCRIPT_ENDPOINT =
   'https://script.google.com/macros/s/AKfycbwltUiC965itXwiTvRmnIvX5Yk9SAa84qPEL1zCUxKsJYNfM-GNcNQBNJo4LPWyO7Cg/exec';

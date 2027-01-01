@@ -30,7 +30,12 @@ function onEditTrigger_(e) {
     if (idIdx === -1) return;
     var rowValues = sheet.getRange(row, 1, 1, headers.length).getValues()[0];
     var recordId = String(rowValues[idIdx] || '').trim();
-    if (!recordId) return;
+    if (!recordId) {
+      if (typeof autoLinkSingleDocRowFromDrive_ === 'function' && (sheetName === FLEDX_SHEETS.RIDER_DOCUMENTS || sheetName === FLEDX_SHEETS.BIKE_DOCUMENTS)) {
+        autoLinkSingleDocRowFromDrive_(sheetName, row);
+      }
+      return;
+    }
 
     var rowObj = {};
     for (var c = 0; c < headers.length; c++) {
@@ -59,6 +64,10 @@ function onEditTrigger_(e) {
     enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);
     appendSyncAuditGas_(sheetName, recordId, 'SHEET_ON_EDIT', 'GOOGLE_SHEET', Session.getActiveUser().getEmail() || 'SHEET_EDITOR', 'QUEUED', 'Column ' + editedCol + ' edited on row ' + row);
 
+    if (typeof autoLinkSingleDocRowFromDrive_ === 'function' && (sheetName === FLEDX_SHEETS.RIDER_DOCUMENTS || sheetName === FLEDX_SHEETS.BIKE_DOCUMENTS)) {
+      autoLinkSingleDocRowFromDrive_(sheetName, row);
+    }
+
     notifyCloudSyncWebhook_({
       source: 'APPS_SCRIPT_ON_EDIT',
       tab: sheetName,
@@ -86,6 +95,9 @@ function onChangeTrigger_(e) {
 
 function scheduledSyncReconciliationTrigger_() {
   try {
+    if (typeof syncDriveDocumentsCore_ === 'function') {
+      syncDriveDocumentsCore_({ actorLabel: 'TIME_TRIGGER_DRIVE_SYNC' });
+    }
     notifyCloudSyncWebhook_({
       source: 'APPS_SCRIPT_SCHEDULED_RECONCILIATION'
     });

@@ -10,9 +10,13 @@ export default defineConfig(() => {
       tailwindcss(),
     ],
     resolve: {
+      dedupe: ['react', 'react-dom', 'react-is'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: ['react', 'react-dom', 'react-is', '@vis.gl/react-google-maps'],
     },
     build: {
       chunkSizeWarningLimit: 900,

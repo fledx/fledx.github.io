@@ -148,6 +148,7 @@ function doPost(e) {
       case 'adminGetAllMechanics': return handleAdminGetAllMechanics_(payload);
       case 'adminCreateMechanic': return handleAdminCreateMechanic_(payload);
       case 'adminToggleMechanicStatus': return handleAdminToggleMechanicStatus_(payload);
+      case 'adminUpdateMechanicRole': return handleAdminUpdateMechanicRole_(payload);
       case 'adminResetMechanicPassword': return handleAdminResetMechanicPassword_(payload);
       case 'adminApproveMechanic': return handleAdminApproveMechanic_(payload);
       case 'adminAssignOilMechanic': return handleAdminAssignOilMechanic_(payload);
@@ -295,6 +296,24 @@ function doPost(e) {
       case 'runDocumentExpiryAlertsCheck': return handleRunDocumentExpiryAlertsCheck_(payload);
       case 'acknowledgeDocumentAlert': return handleAcknowledgeDocumentAlert_(payload);
       case 'riderGetMyDocsAndEquipment': return handleRiderGetMyDocsAndEquipment_(payload);
+      case 'syncDriveDocuments': return handleSyncDriveDocuments_(payload);
+      case 'riderSyncMyDriveDocuments': return handleRiderSyncMyDriveDocuments_(payload);
+      case 'mechanicSyncBikeDriveDocuments': return handleMechanicSyncBikeDriveDocuments_(payload);
+
+      // Live GPS Rider Tracking System
+      case 'riderStartDuty': return handleRiderStartDuty_(payload);
+      case 'riderEndDuty': return handleRiderEndDuty_(payload);
+      case 'riderUpdateLiveLocation': return handleRiderUpdateLiveLocation_(payload);
+      case 'riderBatchSyncLocations': return handleRiderBatchSyncLocations_(payload);
+      case 'riderSendHeartbeat': return handleRiderSendHeartbeat_(payload);
+      case 'riderGetMyTrackingState': return handleRiderGetMyTrackingState_(payload);
+      case 'adminGetLiveRiderTracking': return handleAdminGetLiveRiderTracking_(payload);
+      case 'adminGetRiderTrackerProfile': return handleAdminGetRiderTrackerProfile_(payload);
+      case 'adminGetRiderLocationHistory': return handleAdminGetRiderLocationHistory_(payload);
+      case 'adminGetTrackingAlerts': return handleAdminGetTrackingAlerts_(payload);
+      case 'adminAcknowledgeTrackingAlert': return handleAdminAcknowledgeTrackingAlert_(payload);
+      case 'adminUpdateTrackingRetentionPolicy': return handleAdminUpdateTrackingRetentionPolicy_(payload);
+      case 'adminRunTrackingHealthSweep': return handleAdminRunTrackingHealthSweep_(payload);
 
       default:
         return jsonErr_('Unknown API action: ' + action);

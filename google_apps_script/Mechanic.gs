@@ -828,6 +828,31 @@ function handleAdminToggleMechanicStatus_(payload) {
   });
 }
 
+function handleAdminUpdateMechanicRole_(payload) {
+  var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
+  return withLock_(function () {
+    var mechId = String(payload.MechanicID || '').trim().toUpperCase();
+    var role = String(payload.Role || '').trim().toUpperCase();
+    if (!mechId) return jsonErr_('MechanicID is required.');
+    if (['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].indexOf(role) === -1) {
+      return jsonErr_('Role must be OIL_CHANGE_MECHANIC or WORKSHOP_MECHANIC.');
+    }
+    var mech = findMechanicById_(mechId);
+    if (!mech) return jsonErr_('Mechanic not found.');
+    var upd = {
+      Role: role,
+      UpdatedAt: nowDubai_()
+    };
+    var spec = String(mech.Specialization || '').trim();
+    if (!spec || spec === 'Engine Oil Service' || spec === 'General Repair') {
+      upd.Specialization = role === 'OIL_CHANGE_MECHANIC' ? 'Engine Oil Service' : 'General Repair';
+    }
+    updateRowObj_(FLEDX_SHEETS.MECHANICS, mech._rowIndex, upd);
+    logActivity_('ADMIN', ctx.admin.AdminID, 'UPDATE_MECHANIC_ROLE', mechId + ' -> ' + role);
+    return jsonOk_('Mechanic ' + mechId + ' role updated to ' + role + '.', sanitizeMechanic_(findMechanicById_(mechId)));
+  });
+}
+
 function handleAdminResetMechanicPassword_(payload) {
   var ctx = requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
   return withLock_(function () {

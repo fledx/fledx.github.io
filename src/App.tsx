@@ -1,10 +1,12 @@
 import React, { Component, Suspense, lazy, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bike,
   ClipboardList,
   Code2,
   Shield,
   Wrench,
+  X,
 } from 'lucide-react';
 import { resolveStandaloneApp, withBasePath, type FledxAppMode } from './utils/appRouting.ts';
 import { StartupShell } from './components/StartupShell.tsx';
@@ -112,6 +114,13 @@ export default function App() {
     resolveStandaloneApp(window.location.pathname, window.location.hash, window.location.search)
   );
   const currentApp = resolved.app;
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   useEffect(() => {
     const handleUrlChange = () => {
@@ -167,6 +176,32 @@ export default function App() {
   return (
     <FledxLanguageProvider>
       <div className="relative min-h-screen bg-[#F5F7FA] text-[#102139] overflow-x-clip">
+        {gmpQuotaExceeded && (
+          <div className="sticky top-0 z-[100] bg-amber-50 border-b border-amber-300 px-4 py-2 text-xs text-amber-950 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="truncate">
+                Google Maps daily demo quota or key check reached — interactive fleet map fallback remains active.{' '}
+                <a
+                  href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-bold underline"
+                >
+                  Upgrade or resolve quota
+                </a>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGmpQuotaExceeded(false)}
+              className="p-1 rounded hover:bg-amber-200/70 text-amber-900 shrink-0"
+              aria-label="Dismiss Google Maps notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {/* Strictly Isolated 4-App Container (Rider, Admin, Forms, Unified Mechanic) */}
         <AppErrorBoundary appLabel={activeMeta.label} appIconSrc={activeMeta.logo}>
           <Suspense

@@ -150,7 +150,7 @@ test('static GitHub Pages and AI Studio hosts resolve API URLs to live Apps Scri
   );
   assert.equal(
     SHARED_CLOUD_RUN_ORIGIN,
-    'https://ais-dev-ujix2lx3n3dkskc3ltnd7u-1008582889432.europe-west2.run.app'
+    'https://ais-dev-gfbejxfum4f7x6coxtsskp-1008582889432.europe-west2.run.app'
   );
   assert.equal(
     resolveServerApiUrl('/api/google/status', 'abdulrehman.github.io'),

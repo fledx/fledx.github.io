@@ -16,6 +16,7 @@ import {
   FileText,
   Gavel,
   Globe,
+  HardHat,
   Home,
   Image as ImageIcon,
   Loader2,
@@ -33,7 +34,6 @@ import {
   Search,
   Send,
   ShieldAlert,
-  Upload,
   User,
   Video,
   Volume2,
@@ -79,6 +79,8 @@ import { isStaticOrExternalGasBackend } from '../utils/appRouting.ts';
 import { classifyStartupFailure, type StartupFailureInfo } from '../utils/startupResilience.ts';
 import { useActivePolling } from '../hooks/useActivePolling.ts';
 import { useRealtimeSync } from '../hooks/useRealtimeSync.ts';
+import { useRiderGpsTracker } from '../hooks/useRiderGpsTracker.ts';
+import { RiderTrackingScreen } from './RiderTrackingScreen.tsx';
 import { OilInvoiceModal } from './OilInvoiceModal.tsx';
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
 import StatusBadge from './StatusBadge.tsx';
@@ -101,6 +103,7 @@ type OverlayScreen =
   | null
   | 'documents'
   | 'docsEquipment'
+  | 'equipment'
   | 'mulkiya'
   | 'oilHistory'
   | 'parts'
@@ -110,6 +113,7 @@ type OverlayScreen =
   | 'notifications'
   | 'chat'
   | 'teamContacts'
+  | 'tracking'
   | 'settings';
 
 const TRANSLATIONS: Record<Lang, Record<string, string>> = {
@@ -207,6 +211,12 @@ export default function RiderMobileApp() {
   const [unreadNotifs, setUnreadNotifs] = useState(0);
   const [unreadChat, setUnreadChat] = useState(0);
 
+  const gpsTracker = useRiderGpsTracker({
+    enabled: authScreen === 'main' && Boolean(rider?.RiderID),
+    riderId: String(rider?.RiderID || ''),
+    bikeNumber: String(assignedBike?.RegistrationNumber || rider?.BikeNumber || ''),
+  });
+
   const [dropdowns, setDropdowns] = useState<{
     projects: string[];
     bikeBrands: string[];
@@ -271,11 +281,6 @@ export default function RiderMobileApp() {
 
   // Documents state
   const [myDocs, setMyDocs] = useState<Array<Record<string, unknown>>>([]);
-  const [docUploadType, setDocUploadType] = useState<'EMIRATES_ID' | 'DRIVING_LICENCE' | null>(null);
-  const [docExpiry, setDocExpiry] = useState('');
-  const [docFile, setDocFile] = useState<File | null>(null);
-  const [docPreviewUrl, setDocPreviewUrl] = useState<string>('');
-  const [uploadingDoc, setUploadingDoc] = useState(false);
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const [viewerDoc, setViewerDoc] = useState<{
     fileId: string;
@@ -1096,51 +1101,6 @@ export default function RiderMobileApp() {
         WorkLocation: String(res.data.WorkLocation || ''),
         ...buildRiderEquipmentFormState(res.data),
       });
-    }
-  };
-
-  const handleSelectDocFile = (file: File | undefined) => {
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      showToast(false, 'File size exceeds 5 MB limit. Please select a smaller photo or PDF.');
-      return;
-    }
-    setDocFile(file);
-    if (file.type.startsWith('image/')) {
-      setDocPreviewUrl(URL.createObjectURL(file));
-    } else {
-      setDocPreviewUrl('');
-    }
-  };
-
-  const handleConfirmDocUpload = async () => {
-    if (!docFile || !docUploadType) return;
-    setUploadingDoc(true);
-    try {
-      const encoded = await fileToBase64(docFile);
-      const res = await callFledxApi(
-        'uploadDocument',
-        {
-          DocumentType: docUploadType,
-          FileName: encoded.fileName,
-          MimeType: encoded.mimeType,
-          Base64Data: encoded.base64,
-          ExpiryDate: docExpiry,
-        },
-        'rider'
-      );
-      showToast(res.success, res.message);
-      if (res.success) {
-        setDocUploadType(null);
-        setDocFile(null);
-        setDocPreviewUrl('');
-        setDocExpiry('');
-        await loadDocuments();
-      }
-    } catch (err) {
-      showToast(false, err instanceof Error ? err.message : 'Upload failed');
-    } finally {
-      setUploadingDoc(false);
     }
   };
 
@@ -2120,7 +2080,9 @@ export default function RiderMobileApp() {
                       {overlay === 'documents'
                         ? t.myDocuments
                         : overlay === 'docsEquipment'
-                        ? (lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Equipment')
+                        ? (lang === 'ar' ? 'التصريح' : 'Permit')
+                        : overlay === 'equipment'
+                        ? (lang === 'ar' ? 'الخوذة والصندوق والشريحة' : 'Helmet, Box & SIM')
                         : overlay === 'mulkiya'
                         ? t.mulkiya
                         : overlay === 'oilHistory'
@@ -2139,6 +2101,8 @@ export default function RiderMobileApp() {
                         ? t.liveChat
                         : overlay === 'teamContacts'
                         ? t.teamContacts
+                        : overlay === 'tracking'
+                        ? (lang === 'ar' ? 'تتبع الموقع والخدمة' : 'Live Duty & GPS Tracking')
                         : overlay === 'settings'
                         ? 'Settings'
                         : 'FLEDX'}
@@ -2288,6 +2252,16 @@ export default function RiderMobileApp() {
                   }
                 >
                   {/* OVERLAY SCREENS */}
+                  {overlay === 'tracking' && (
+                    <RiderTrackingScreen
+                      riderId={String(rider?.RiderID || '')}
+                      riderName={String(rider?.FullName || '')}
+                      bikeNumber={String(assignedBike?.RegistrationNumber || rider?.BikeNumber || '')}
+                      tracker={gpsTracker}
+                      lang={lang}
+                    />
+                  )}
+
                   {overlay === 'docsEquipment' && (
                     <Suspense
                       fallback={
@@ -2296,140 +2270,96 @@ export default function RiderMobileApp() {
                         </div>
                       }
                     >
-                      <RiderDocsEquipmentSection riderId={String(rider?.RiderID || '')} />
+                      <RiderDocsEquipmentSection riderId={String(rider?.RiderID || '')} mode="permit" />
+                    </Suspense>
+                  )}
+
+                  {overlay === 'equipment' && (
+                    <Suspense
+                      fallback={
+                        <div className="flex min-h-[160px] items-center justify-center rounded-2xl border border-slate-200 bg-white">
+                          <Loader2 className="h-6 w-6 animate-spin text-[#16C5AC]" />
+                        </div>
+                      }
+                    >
+                      <RiderDocsEquipmentSection riderId={String(rider?.RiderID || '')} mode="equipment" />
                     </Suspense>
                   )}
 
                   {overlay === 'documents' && (
                     <div className="space-y-4">
-                      {docUploadType ? (
-                        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-                          <div className="flex items-center justify-between">
-                            <h3 className="font-display font-bold text-[#102139]">Upload {docUploadType.replace('_', ' ')}</h3>
-                            <button type="button" onClick={() => setDocUploadType(null)} className="text-slate-500">
-                              <X className="w-5 h-5" />
-                            </button>
-                          </div>
-                          <div className="grid grid-cols-3 gap-2">
-                            <label className="cursor-pointer border border-slate-200 rounded-xl p-2.5 text-center text-xs font-medium hover:bg-slate-50 flex flex-col items-center gap-1">
-                              <Camera className="w-4 h-4 text-[#16C5AC]" />
-                              <span>Camera</span>
-                              <input
-                                type="file"
-                                accept="image/*"
-                                capture="environment"
-                                className="hidden"
-                                onChange={(e) => handleSelectDocFile(e.target.files?.[0])}
-                              />
-                            </label>
-                            <label className="cursor-pointer border border-slate-200 rounded-xl p-2.5 text-center text-xs font-medium hover:bg-slate-50 flex flex-col items-center gap-1">
-                              <ImageIcon className="w-4 h-4 text-[#16C5AC]" />
-                              <span>Gallery</span>
-                              <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) => handleSelectDocFile(e.target.files?.[0])}
-                              />
-                            </label>
-                            <label className="cursor-pointer border border-slate-200 rounded-xl p-2.5 text-center text-xs font-medium hover:bg-slate-50 flex flex-col items-center gap-1">
-                              <Upload className="w-4 h-4 text-[#16C5AC]" />
-                              <span>File</span>
-                              <input
-                                type="file"
-                                accept="image/*,.pdf"
-                                className="hidden"
-                                onChange={(e) => handleSelectDocFile(e.target.files?.[0])}
-                              />
-                            </label>
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-[#102139] mb-1">Expiry Date</label>
-                            <input
-                              type="date"
-                              value={docExpiry}
-                              onChange={(e) => setDocExpiry(e.target.value)}
-                              className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
-                            />
-                          </div>
-                          {docFile && (
-                            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                              <p className="text-xs font-medium text-[#102139] mb-2">Preview: {docFile.name}</p>
-                              {docPreviewUrl && <img src={docPreviewUrl} alt="Preview" className="max-h-40 rounded-lg mx-auto" />}
+                      {(['EMIRATES_ID', 'DRIVING_LICENCE'] as const).map((type) => {
+                        const normalizeType = (raw: unknown) => {
+                          const u = String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+                          if (u === 'DRIVING_LICENSE' || u === 'LICENSE' || u === 'LICENCE') return 'DRIVING_LICENCE';
+                          if (u === 'EMIRATESID' || u === 'EID') return 'EMIRATES_ID';
+                          return u;
+                        };
+                        const match = myDocs.find((d) => normalizeType(d.DocumentType) === type);
+                        const matchFileId = match
+                          ? String(match.DriveFileID || match.File_ID || match.DRIVE_FILE_ID || match.DocumentID || '').trim()
+                          : '';
+                        const docLabel = type === 'EMIRATES_ID' ? 'Emirates ID' : 'Driving Licence';
+                        return (
+                          <div key={type} className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <h3 className="font-display font-bold text-[#102139]">
+                                {docLabel}
+                              </h3>
+                              <StatusLabel status={String(match?.ReviewStatus || match?.Document_Status || 'NOT UPLOADED')} />
                             </div>
-                          )}
-                          <button
-                            type="button"
-                            disabled={!docFile || uploadingDoc}
-                            onClick={handleConfirmDocUpload}
-                            className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50"
-                          >
-                            {uploadingDoc && <Loader2 className="w-4 h-4 animate-spin text-[#16C5AC]" />}
-                            <span>{uploadingDoc ? 'Uploading to Private Storage...' : 'Confirm Upload'}</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          {(['EMIRATES_ID', 'DRIVING_LICENCE'] as const).map((type) => {
-                            const normalizeType = (raw: unknown) => {
-                              const u = String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
-                              if (u === 'DRIVING_LICENSE' || u === 'LICENSE' || u === 'LICENCE') return 'DRIVING_LICENCE';
-                              if (u === 'EMIRATESID' || u === 'EID') return 'EMIRATES_ID';
-                              return u;
-                            };
-                            const match = myDocs.find((d) => normalizeType(d.DocumentType) === type);
-                            const matchFileId = match
-                              ? String(match.DriveFileID || match.File_ID || match.DRIVE_FILE_ID || match.DocumentID || '').trim()
-                              : '';
-                            return (
-                              <div key={type} className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-                                <div className="flex items-center justify-between">
-                                  <h3 className="font-display font-bold text-[#102139]">
-                                    {type === 'EMIRATES_ID' ? 'Emirates ID' : 'Driving Licence'}
-                                  </h3>
-                                  <StatusLabel status={String(match?.ReviewStatus || match?.Document_Status || 'NOT UPLOADED')} />
-                                </div>
-                                {match ? (
-                                  <div className="text-xs text-slate-600 space-y-1">
-                                    <div>Uploaded: <span className="font-mono-num">{String(match.UploadDate || match.UploadedAt || '-')}</span></div>
-                                    <div>Expiry: <span className="font-mono-num">{String(match.ExpiryDate || 'Not set')}</span></div>
-                                    {Boolean(match.AdminRemarks) && <div>Remarks: {String(match.AdminRemarks)}</div>}
-                                  </div>
-                                ) : (
-                                  <p className="text-xs text-slate-500">No file uploaded yet.</p>
-                                )}
-                                <div className="flex gap-2 pt-2">
-                                  {match && matchFileId && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setViewerDoc({
-                                          fileId: matchFileId,
-                                          title: type === 'EMIRATES_ID' ? 'Emirates ID' : 'Driving Licence',
-                                          subtitle: `Uploaded ${String(match.UploadDate || match.UploadedAt || '')}`,
-                                          expiryDate: String(match.ExpiryDate || ''),
-                                          expiryStatus: String(match.Expiry_Status || match.ReviewStatus || ''),
-                                          daysRemaining:
-                                            typeof match.Days_To_Expiry === 'number' ? match.Days_To_Expiry : null,
-                                        })
-                                      }
-                                      className="flex-1 h-9 rounded-xl border border-slate-200 text-xs font-semibold text-[#102139] inline-flex items-center justify-center gap-1"
-                                    >
-                                      <Eye className="w-3.5 h-3.5" />
-                                      <span>View Document</span>
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setDocUploadType(type)}
-                                    className="flex-1 h-9 rounded-xl bg-[#102139] text-white text-xs font-semibold"
-                                  >
-                                    {match ? 'Replace Document' : 'Upload Document'}
-                                  </button>
-                                </div>
+                            {match ? (
+                              <div className="text-xs text-slate-600 space-y-1">
+                                <div>Uploaded: <span className="font-mono-num">{String(match.UploadDate || match.UploadedAt || '-')}</span></div>
+                                <div>Expiry: <span className="font-mono-num">{String(match.ExpiryDate || 'Not set')}</span></div>
+                                {Boolean(match.AdminRemarks) && <div>Remarks: {String(match.AdminRemarks)}</div>}
                               </div>
-                            );
-                          })}
+                            ) : (
+                              <p className="text-xs text-slate-500">Uploaded by Admin. Not available yet.</p>
+                            )}
+                            {match && matchFileId && (
+                              <div className="flex gap-2 pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setViewerDoc({
+                                      fileId: matchFileId,
+                                      title: docLabel,
+                                      subtitle: `Uploaded ${String(match.UploadDate || match.UploadedAt || '')}`,
+                                      expiryDate: String(match.ExpiryDate || ''),
+                                      expiryStatus: String(match.Expiry_Status || match.ReviewStatus || ''),
+                                      daysRemaining:
+                                        typeof match.Days_To_Expiry === 'number' ? match.Days_To_Expiry : null,
+                                    })
+                                  }
+                                  className="flex-1 h-9 rounded-xl border border-slate-200 text-xs font-semibold text-[#102139] inline-flex items-center justify-center gap-1"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>View</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={downloadingFileId === matchFileId}
+                                  onClick={() =>
+                                    handleDownloadSecureFile(
+                                      matchFileId,
+                                      String(match.FileName || docLabel.replace(/\s+/g, '_'))
+                                    )
+                                  }
+                                  className="flex-1 h-9 rounded-xl bg-slate-100 text-[#102139] text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                                >
+                                  {downloadingFileId === matchFileId ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{downloadingFileId === matchFileId ? 'Downloading...' : 'Download'}</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                           {myDocs
                             .filter((d) => {
                               const dt = String(d.DocumentType || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
@@ -2494,8 +2424,6 @@ export default function RiderMobileApp() {
                                 </div>
                               );
                             })}
-                        </>
-                      )}
                     </div>
                   )}
 
@@ -4082,6 +4010,84 @@ export default function RiderMobileApp() {
                         </div>
                       </div>
 
+                      {/* Live Duty & GPS Tracking Status Bar */}
+                      <div
+                        className={`rounded-2xl p-4 border transition-colors ${
+                          gpsTracker.dutyStatus === 'ON_DUTY'
+                            ? 'bg-emerald-50 border-emerald-300'
+                            : 'bg-white border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                                gpsTracker.dutyStatus === 'ON_DUTY'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-slate-100 text-[#102139]'
+                              }`}
+                            >
+                              <Navigation className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-[#102139] flex items-center gap-1.5">
+                                <span
+                                  className={`w-2 h-2 rounded-full ${
+                                    gpsTracker.dutyStatus === 'ON_DUTY'
+                                      ? 'bg-emerald-600 animate-pulse'
+                                      : 'bg-slate-400'
+                                  }`}
+                                />
+                                <span>
+                                  {gpsTracker.dutyStatus === 'ON_DUTY'
+                                    ? 'Duty ON · Live GPS Tracking'
+                                    : 'Duty OFF · GPS Tracking Paused'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600 font-mono-num truncate">
+                                {gpsTracker.lastPoint
+                                  ? `${gpsTracker.lastPoint.latitude.toFixed(4)}, ${gpsTracker.lastPoint.longitude.toFixed(4)} · ${gpsTracker.lastPoint.speedKmh.toFixed(0)} km/h`
+                                  : gpsTracker.gpsPermission === 'DENIED'
+                                  ? 'Location permission blocked'
+                                  : 'Start duty to enable live fleet GPS'}
+                                {gpsTracker.pendingOfflineCount > 0
+                                  ? ` · ${gpsTracker.pendingOfflineCount} offline queued`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={gpsTracker.actionPending}
+                              onClick={() =>
+                                void (gpsTracker.dutyStatus === 'ON_DUTY'
+                                  ? gpsTracker.endDuty()
+                                  : gpsTracker.startDuty())
+                              }
+                              className={`h-8 px-3 rounded-lg text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                                gpsTracker.dutyStatus === 'ON_DUTY'
+                                  ? 'bg-red-600 hover:bg-red-700 text-white'
+                                  : 'bg-[#16C5AC] hover:bg-[#13b099] text-[#102139]'
+                              }`}
+                            >
+                              {gpsTracker.actionPending
+                                ? '...'
+                                : gpsTracker.dutyStatus === 'ON_DUTY'
+                                ? 'End Duty'
+                                : 'Start Duty'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOverlay('tracking')}
+                              className="h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-[11px] font-bold text-[#102139] hover:bg-slate-50"
+                            >
+                              Details
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
                       {/* Assigned Bike Card */}
                       {assignedBike ? (
                         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
@@ -4228,8 +4234,8 @@ export default function RiderMobileApp() {
                                 <div className="text-xs text-[#102139] font-mono-num font-semibold">
                                   {emDoc ? `Exp: ${String(emDoc.ExpiryDate || 'Not Set')}` : 'Not Uploaded'}
                                 </div>
-                                <div className="pt-1 flex flex-wrap gap-2">
-                                  {emDoc && emFileId && (
+                                {emDoc && emFileId ? (
+                                  <div className="pt-1 flex flex-wrap gap-2">
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -4248,15 +4254,26 @@ export default function RiderMobileApp() {
                                       <Eye className="w-3 h-3" />
                                       <span>View ID</span>
                                     </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setOverlay('documents')}
-                                    className="text-[11px] font-semibold text-slate-600 hover:underline"
-                                  >
-                                    {emDoc ? 'Manage / Replace' : 'Upload Emirates ID'}
-                                  </button>
-                                </div>
+                                    <button
+                                      type="button"
+                                      disabled={downloadingFileId === emFileId}
+                                      onClick={() =>
+                                        handleDownloadSecureFile(
+                                          emFileId,
+                                          String(emDoc.FileName || 'Emirates_ID')
+                                        )
+                                      }
+                                      className="text-[11px] font-semibold text-slate-600 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                                    >
+                                      <Download className="w-3 h-3" />
+                                      <span>{downloadingFileId === emFileId ? 'Downloading...' : 'Download'}</span>
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="text-[11px] text-slate-500 pt-0.5">
+                                    Uploaded by Admin.
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -4381,7 +4398,9 @@ export default function RiderMobileApp() {
                       {/* Quick Action Cards */}
                       <div className="grid grid-cols-2 gap-3">
                         {[
-                          { label: lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Gear', icon: FileCheck2, onClick: () => setOverlay('docsEquipment') },
+                          { label: lang === 'ar' ? 'تتبع الموقع والخدمة' : 'Duty & GPS Tracking', icon: Navigation, onClick: () => setOverlay('tracking') },
+                          { label: lang === 'ar' ? 'التصريح' : 'Permit', icon: FileCheck2, onClick: () => setOverlay('docsEquipment') },
+                          { label: lang === 'ar' ? 'الخوذة والصندوق والشريحة' : 'Helmet, Box & SIM', icon: HardHat, onClick: () => setOverlay('equipment') },
                           { label: t.myDocuments, icon: FileText, onClick: () => setOverlay('documents') },
                           { label: t.myBike, icon: Bike, onClick: () => setTab('bike') },
                           { label: t.oilChange, icon: Droplets, onClick: () => setTab('oil') },
@@ -5077,8 +5096,10 @@ export default function RiderMobileApp() {
                       <div className="flex-1 overflow-y-auto py-2">
                         {[
                           { label: t.myProfile, icon: User, action: () => { setOverlay(null); setTab('profile'); } },
+                          { label: lang === 'ar' ? 'تتبع الموقع والخدمة' : 'Duty & Live GPS', icon: Navigation, action: () => setOverlay('tracking') },
                           { label: t.myBike, icon: Bike, action: () => { setOverlay(null); setTab('bike'); } },
-                          { label: lang === 'ar' ? 'التصاريح والمعدات' : 'Permits & Equipment', icon: FileCheck2, action: () => setOverlay('docsEquipment') },
+                          { label: lang === 'ar' ? 'التصريح' : 'Permit', icon: FileCheck2, action: () => setOverlay('docsEquipment') },
+                          { label: lang === 'ar' ? 'الخوذة والصندوق والشريحة' : 'Helmet, Box & SIM', icon: HardHat, action: () => setOverlay('equipment') },
                           { label: t.myDocuments, icon: FileText, action: () => setOverlay('documents') },
                           { label: t.mulkiya, icon: FileText, action: () => setOverlay('mulkiya') },
                           { label: t.oilChange, icon: Droplets, action: () => { setOverlay(null); setTab('oil'); } },

@@ -14,6 +14,11 @@ export const REALTIME_UNCACHED_ACTIONS = new Set([
   'getUnreadMessageCount',
   'getMyNotifications',
   'getMechanicNotifications',
+  'riderGetMyTrackingState',
+  'adminGetLiveRiderTracking',
+  'adminGetRiderTrackerProfile',
+  'adminGetRiderLocationHistory',
+  'adminGetTrackingAlerts',
 ]);
 
 export const LONG_LIVED_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -85,6 +90,14 @@ export const ACTION_INVALIDATION_MAP: Record<string, string[]> = {
   riderSubmitFineDispute: ['adminGetFineDashboard', 'adminGetFineDisputes', 'riderGetMyDisputes', 'riderGetMyFines'],
   adminVerifyFinePayment: ['adminGetFineDashboard', 'adminGetFines', 'adminGetFinePayments', 'riderGetMyFines', 'getRiderDashboard'],
   adminReviewFineDispute: ['adminGetFineDashboard', 'adminGetFineDisputes', 'riderGetMyDisputes', 'riderGetMyFines'],
+  // Live GPS Tracking
+  riderStartDuty: ['riderGetMyTrackingState', 'adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'adminGetTrackingAlerts'],
+  riderEndDuty: ['riderGetMyTrackingState', 'adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'adminGetTrackingAlerts'],
+  riderUpdateLiveLocation: ['riderGetMyTrackingState', 'adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'adminGetRiderLocationHistory'],
+  riderBatchSyncLocations: ['riderGetMyTrackingState', 'adminGetLiveRiderTracking', 'adminGetRiderLocationHistory', 'adminGetTrackingAlerts'],
+  riderSendHeartbeat: ['riderGetMyTrackingState', 'adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'adminGetTrackingAlerts'],
+  adminAcknowledgeTrackingAlert: ['adminGetTrackingAlerts', 'adminGetLiveRiderTracking'],
+  adminUpdateTrackingRetentionPolicy: ['adminGetTrackingAlerts', 'adminGetLiveRiderTracking', 'adminGetRiderLocationHistory'],
 };
 
 export const MODULE_INVALIDATION_MAP: Record<string, string[]> = {
@@ -118,6 +131,11 @@ export const MODULE_INVALIDATION_MAP: Record<string, string[]> = {
   Rider_Part_Requests: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
   Repair_Requests: ['adminGetPartsAndRepairRequests', 'getMyPartsAndRepairRequests', 'getAdminDashboard'],
   Projects: ['getDropdownData'],
+  Rider_Live_Locations: ['adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'riderGetMyTrackingState'],
+  Rider_Location_History: ['adminGetRiderLocationHistory', 'riderGetMyTrackingState'],
+  Rider_Device_Status: ['adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'riderGetMyTrackingState'],
+  Rider_Tracking_Alerts: ['adminGetTrackingAlerts', 'adminGetLiveRiderTracking'],
+  tracking: ['adminGetLiveRiderTracking', 'adminGetRiderTrackerProfile', 'adminGetTrackingAlerts', 'riderGetMyTrackingState'],
   Bike_Brands: ['getDropdownData'],
   Bike_Owners: ['getDropdownData'],
   Work_Locations: ['getDropdownData'],

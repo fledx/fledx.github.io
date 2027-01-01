@@ -111,6 +111,11 @@ const SAFE_READ_ACTIONS = new Set<string>([
   'getCompleteBikeInventory',
   'getDocumentSecurely',
   'getPushConfig',
+  'riderGetMyTrackingState',
+  'adminGetLiveRiderTracking',
+  'adminGetRiderTrackerProfile',
+  'adminGetRiderLocationHistory',
+  'adminGetTrackingAlerts',
 ]);
 
 export function isSafeReadAction(action: string): boolean {

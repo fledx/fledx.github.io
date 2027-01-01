@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeftRight, FileCheck2, HardHat, Upload } from 'lucide-react';
+import { ArrowLeftRight, FileCheck2, HardHat, RotateCcw, Upload } from 'lucide-react';
 import { callFledxApi } from '../services/fledxClient.ts';
 import {
   FledxFeedbackBanner,
@@ -11,6 +11,7 @@ import {
   fledxInputClass,
   fledxLabelClass,
   fledxPrimaryBtn,
+  fledxSecondaryBtn,
   fledxSelectClass,
   fledxTextareaClass,
 } from './FledxDesignPrimitives.tsx';
@@ -30,6 +31,7 @@ interface Props {
 export default function FormsDocEquipmentTab({ riders, bikes }: Props) {
   const [mode, setMode] = useState<'riderDoc' | 'bikeDoc' | 'equipment'>('riderDoc');
   const [saving, setSaving] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const [docForm, setDocForm] = useState({
@@ -118,6 +120,22 @@ export default function FormsDocEquipmentTab({ riders, bikes }: Props) {
     }
   };
 
+  const handleSyncFromDrive = async () => {
+    setSyncingDrive(true);
+    setFeedback(null);
+    try {
+      const res = await callFledxApi('syncDriveDocuments', { scope: 'ALL' }, 'admin', { bypassCache: true });
+      setFeedback({
+        type: res.success ? 'success' : 'error',
+        message: res.message || (res.success ? 'Drive sync completed.' : 'Could not sync documents from Google Drive.'),
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Drive sync failed.' });
+    } finally {
+      setSyncingDrive(false);
+    }
+  };
+
   const handleAssignEquip = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!eqForm.riderId || !eqForm.equipmentId) {
@@ -161,6 +179,18 @@ export default function FormsDocEquipmentTab({ riders, bikes }: Props) {
         title="Documents, Permits & Equipment Entry"
         subtitle="Upload Rider/Bike documents or issue Helmet, Box, and SIM directly to Google Sheets & private Drive."
         icon={<FileCheck2 className="h-5 w-5" />}
+        actions={
+          <button
+            type="button"
+            disabled={syncingDrive}
+            onClick={() => void handleSyncFromDrive()}
+            className={fledxSecondaryBtn}
+            title="Auto-link missing files on Sheet/Admin records and auto-import matching files from Google Drive"
+          >
+            <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+            <span>{syncingDrive ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+          </button>
+        }
       />
 
       {feedback && (
@@ -293,6 +323,9 @@ export default function FormsDocEquipmentTab({ riders, bikes }: Props) {
                 selectedFileName={docFile?.name}
                 onFileSelected={(fl) => setDocFile(fl && fl[0] ? fl[0] : null)}
               />
+              <p className="mt-1.5 text-[11px] font-medium text-slate-500">
+                Leave empty to auto-link a matching file already in Google Drive (matched by Rider ID, Bike Plate, or Permit Number).
+              </p>
             </div>
             <div className="sm:col-span-2">
               <label className={fledxLabelClass}>Notes</label>

@@ -4,27 +4,53 @@
 
 function handleGetAdminDashboard_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN', 'VIEWER']);
+  var safeRows_ = function (sheetName) {
+    try {
+      return getAllRows_(sheetName);
+    } catch (e) {
+      return [];
+    }
+  };
   var tombMap = typeof getActiveTombstoneMapGas_ === 'function' ? getActiveTombstoneMapGas_() : {};
-  var riders = getAllRows_(FLEDX_SHEETS.RIDERS).filter(function (r) {
+  var riders = safeRows_(FLEDX_SHEETS.RIDERS).filter(function (r) {
     return String(r.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
       (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.RIDERS, r.RiderID, tombMap, 'HARD_DELETE'));
   });
-  var bikes = getAllRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
+  var bikes = safeRows_(FLEDX_SHEETS.BIKES).filter(function (b) {
     return String(b.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
       (typeof isRecordTombstonedGas_ !== 'function' || !isRecordTombstonedGas_(FLEDX_SHEETS.BIKES, b.BikeID, tombMap, 'HARD_DELETE'));
   });
-  var handovers = getAllRows_(FLEDX_SHEETS.HANDOVER);
-  var receivings = getAllRows_(FLEDX_SHEETS.RECEIVING);
-  var penalties = getAllRows_(FLEDX_SHEETS.PENALTY_RECORDS);
-  var inspections = getAllRows_(FLEDX_SHEETS.BIKE_INSPECTIONS);
-  var maintenance = getAllRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY);
-  var assignments = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
+  var handovers = safeRows_(FLEDX_SHEETS.HANDOVER);
+  var receivings = safeRows_(FLEDX_SHEETS.RECEIVING);
+  var penalties = safeRows_(FLEDX_SHEETS.PENALTY_RECORDS);
+  var inspections = safeRows_(FLEDX_SHEETS.BIKE_INSPECTIONS);
+  var maintenance = safeRows_(FLEDX_SHEETS.MAINTENANCE_HISTORY);
+  var assignments = safeRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES).filter(function (a) {
     return String(a.AssignmentStatus || '').trim().toUpperCase() === 'ACTIVE';
   });
+  var oilRows = safeRows_(FLEDX_SHEETS.OIL_CHANGE);
+  var partReqs = safeRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS);
+  var otherPartReqs = safeRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS);
+  var repairReqs = safeRows_(FLEDX_SHEETS.REPAIR_REQUESTS);
+  var bikeDamages = safeRows_(FLEDX_SHEETS.BIKE_DAMAGE);
+  var fineDisputes = safeRows_(FLEDX_SHEETS.FINE_DISPUTES);
+  var chatMessages = safeRows_(FLEDX_SHEETS.CHAT_MESSAGES);
+  var mechanics = safeRows_(FLEDX_SHEETS.MECHANICS);
 
   var activeRiderMap = {};
   for (var x = 0; x < assignments.length; x++) {
-    activeRiderMap[String(assignments[x].RiderID || '').trim().toUpperCase()] = true;
+    var rKey = String(assignments[x].RiderID || '').trim().toUpperCase();
+    if (rKey) activeRiderMap[rKey] = true;
+  }
+
+  var openDamageBikeMap = {};
+  for (var d = 0; d < bikeDamages.length; d++) {
+    var dm = bikeDamages[d];
+    var dmSt = String(dm.Status || '').trim().toUpperCase();
+    if (String(dm.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' && dmSt !== 'RESOLVED' && dmSt !== 'CLOSED' && dmSt !== 'FIXED') {
+      var bKey = String(dm.BikeID || '').trim();
+      if (bKey) openDamageBikeMap[bKey] = true;
+    }
   }
 
   var countBy = function (arr, field, val) {
@@ -36,11 +62,37 @@ function handleGetAdminDashboard_(payload) {
   var groupBy = function (arr, field) {
     var map = {};
     for (var i = 0; i < arr.length; i++) {
-      var k = arr[i][field] || 'Unspecified';
+      var k = String(arr[i][field] || '').trim() || 'Unspecified';
       map[k] = (map[k] || 0) + 1;
     }
     return map;
   };
+
+  var mulkiyaCounts = { valid: 0, expiringSoon: 0, urgent: 0, expired: 0, notUploaded: 0 };
+  for (var bi = 0; bi < bikes.length; bi++) {
+    var bk = bikes[bi];
+    var mStatus = '';
+    if (typeof computeMulkiyaInfo_ === 'function') {
+      try {
+        mStatus = String(computeMulkiyaInfo_(bk.MulkiyaExpiry || bk.Mulkiya_Expiry_Date, bk.MulkiyaFileID || bk.Mulkiya_Drive_File_ID).Mulkiya_Status || '').toUpperCase();
+      } catch (e) {
+        mStatus = String(bk.Mulkiya_Status || '').toUpperCase();
+      }
+    } else {
+      mStatus = String(bk.Mulkiya_Status || '').toUpperCase();
+    }
+    if (mStatus === 'VALID') mulkiyaCounts.valid++;
+    else if (mStatus === 'EXPIRING_SOON') mulkiyaCounts.expiringSoon++;
+    else if (mStatus === 'URGENT') mulkiyaCounts.urgent++;
+    else if (mStatus === 'EXPIRED') mulkiyaCounts.expired++;
+    else mulkiyaCounts.notUploaded++;
+  }
+
+  var parkingBikes = bikes.filter(function (b) {
+    return String(b.BikeStatus || '').trim().toUpperCase() === 'PARKING';
+  });
+
+  var damagedCount = countBy(bikes, 'BikeStatus', 'DAMAGED') || Object.keys(openDamageBikeMap).length;
 
   return jsonOk_('Admin dashboard loaded.', {
     riderStats: {
@@ -55,28 +107,48 @@ function handleGetAdminDashboard_(payload) {
       total: bikes.length,
       assigned: countBy(bikes, 'BikeStatus', 'ASSIGNED'),
       available: countBy(bikes, 'BikeStatus', 'AVAILABLE'),
-      parking: countBy(bikes, 'BikeStatus', 'PARKING'),
-      maintenance: countBy(bikes, 'BikeStatus', 'MAINTENANCE')
+      parking: parkingBikes.length,
+      maintenance: countBy(bikes, 'BikeStatus', 'MAINTENANCE'),
+      damaged: damagedCount
     },
+    mulkiyaStats: mulkiyaCounts,
+    mulkiyaAlerts: [],
     operationsStats: {
       totalHandovers: handovers.length,
       totalReceivings: receivings.length,
-      pendingPenalties: countBy(penalties, 'ApprovalStatus', 'PENDING'),
+      pendingPenalties: penalties.filter(function (p) {
+        var st = String(p.ApprovalStatus || '').trim().toUpperCase();
+        return String(p.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' && (st === 'PENDING' || st === 'PENDING_ADMIN_APPROVAL');
+      }).length,
       openMaintenance: countBy(maintenance, 'Status', 'OPEN'),
       totalInspections: inspections.length,
-      pendingOilRequests: getAllRows_(FLEDX_SHEETS.OIL_CHANGE).filter(function (o) {
+      pendingOilRequests: oilRows.filter(function (o) {
         var st = String(o.Workflow_Status || o.RequestStatus || '').toUpperCase();
         return st === 'PENDING_ADMIN_APPROVAL' || st === 'COMPLETED_PENDING_ADMIN_VERIFICATION';
       }).length,
       pendingPartsRequests:
-        getAllRows_(FLEDX_SHEETS.RIDER_PART_REQUESTS).filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length +
-        getAllRows_(FLEDX_SHEETS.OTHER_PART_REQUESTS).filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length +
-        getAllRows_(FLEDX_SHEETS.REPAIR_REQUESTS).filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length
+        partReqs.filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length +
+        otherPartReqs.filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length +
+        repairReqs.filter(function (r) { return String(r.Workflow_Status) === 'PENDING_ADMIN_APPROVAL'; }).length,
+      openDisputes: fineDisputes.filter(function (fd) {
+        var st = String(fd.Status || 'Pending').trim().toUpperCase();
+        return String(fd.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' && (st === 'PENDING' || st === 'UNDER REVIEW');
+      }).length,
+      unreadMessages: chatMessages.filter(function (m) {
+        return String(m.SenderType || '').trim().toUpperCase() === 'RIDER' && String(m.IsRead || '').trim().toUpperCase() !== 'TRUE';
+      }).length,
+      activeMechanics: mechanics.filter(function (m) {
+        return String(m.Is_Deleted || '').trim().toUpperCase() !== 'TRUE' &&
+          String(m.Status || '').trim().toUpperCase() === 'APPROVED' &&
+          String(m.IsActive || 'TRUE').trim().toUpperCase() === 'TRUE';
+      }).length
     },
     reports: {
       ridersByProject: groupBy(riders, 'Project'),
       bikesByBrand: groupBy(bikes, 'BikeBrand'),
       ridersByLocation: groupBy(riders, 'WorkLocation'),
+      bikesByLocation: groupBy(bikes, 'WorkLocation'),
+      bikesByParking: groupBy(parkingBikes, 'ParkingLocation'),
       activeAssignmentsCount: assignments.length
     },
     currentAssignments: assignments
@@ -1526,8 +1598,9 @@ function handleAdminAssignOilMechanic_(payload) {
     if (String(mech.Status || '').toUpperCase() !== 'APPROVED' || String(mech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
       return jsonErr_('Mechanic "' + mechId + '" is not active.');
     }
-    if (String(mech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
-      return jsonErr_('Mechanic "' + mechId + '" does not have the OIL_CHANGE_MECHANIC role.');
+    var mechRole = String(mech.Role || 'WORKSHOP_MECHANIC').trim().toUpperCase();
+    if (mechRole && ['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].indexOf(mechRole) === -1) {
+      return jsonErr_('Mechanic "' + mechId + '" has an unsupported role (' + mechRole + ').');
     }
 
     var now = nowDubai_();
@@ -1582,8 +1655,9 @@ function handleAdminReviewOilRequest_(payload) {
         if (String(assignedMech.Status || '').toUpperCase() !== 'APPROVED' || String(assignedMech.IsActive || 'TRUE').toUpperCase() === 'FALSE') {
           return jsonErr_('Mechanic "' + requestedMechId + '" is not active.');
         }
-        if (String(assignedMech.Role || '').toUpperCase() !== 'OIL_CHANGE_MECHANIC') {
-          return jsonErr_('Mechanic "' + requestedMechId + '" does not have the OIL_CHANGE_MECHANIC role.');
+        var assignedRole = String(assignedMech.Role || 'WORKSHOP_MECHANIC').trim().toUpperCase();
+        if (assignedRole && ['OIL_CHANGE_MECHANIC', 'WORKSHOP_MECHANIC'].indexOf(assignedRole) === -1) {
+          return jsonErr_('Mechanic "' + requestedMechId + '" has an unsupported role (' + assignedRole + ').');
         }
       }
 

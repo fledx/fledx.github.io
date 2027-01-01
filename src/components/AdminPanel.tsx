@@ -96,6 +96,9 @@ const FirebaseMigrationPanel = lazy(() => import('./FirebaseMigrationPanel.tsx')
 import { FirestoreStatusPill } from './FirestoreStatusPill.tsx';
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
 const AdminDocEquipmentModule = lazy(() => import('./AdminDocEquipmentModule.tsx'));
+const AdminLiveTrackingTab = lazy(() =>
+  import('./AdminLiveTrackingTab.tsx').then((m) => ({ default: m.AdminLiveTrackingTab }))
+);
 import { DOC_EQUIP_TAB_IDS, type DocEquipmentTabId } from './AdminDocEquipmentModule.tsx';
 import { OilInvoiceModal } from './OilInvoiceModal.tsx';
 import type { BulkImportModule } from './BulkDataImportModal.tsx';
@@ -105,6 +108,11 @@ import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { PushAlertButton } from './PushAlertButton.tsx';
 import { StartupShell } from './StartupShell.tsx';
 import { classifyStartupFailure, type StartupFailureInfo } from '../utils/startupResilience.ts';
+import {
+  buildDashboardFallbackSummary,
+  hasFallbackFleetData,
+  normalizeDashboardSummary,
+} from '../utils/adminDashboardHelpers.ts';
 import { setSavedPollingSeconds, useActivePolling } from '../hooks/useActivePolling.ts';
 import { useRealtimeSync } from '../hooks/useRealtimeSync.ts';
 import { AdminGoogleSignInButton } from './AdminGoogleSignInButton.tsx';
@@ -149,6 +157,7 @@ import {
 
 type AdminTab =
   | 'dashboard'
+  | 'live_tracking'
   | 'riders'
   | 'bikes'
   | 'handovers'
@@ -191,6 +200,7 @@ type AdminTab =
 
 const VALID_ADMIN_TABS: AdminTab[] = [
   'dashboard',
+  'live_tracking',
   'riders',
   'bikes',
   'handovers',
@@ -359,6 +369,10 @@ export default function AdminPanel() {
   const [pinResetTarget, setPinResetTarget] = useState<{ AdminID: string; AdminName: string; PIN: string } | null>(null);
 
   const [dashboard, setDashboard] = useState<Record<string, unknown> | null>(null);
+  const dashboardRef = useRef<Record<string, unknown> | null>(null);
+  useEffect(() => {
+    dashboardRef.current = dashboard;
+  }, [dashboard]);
   const [docEquipDash, setDocEquipDash] = useState<Record<string, any> | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState<boolean>(false);
   const [dashboardLoadError, setDashboardLoadError] = useState<string>('');
@@ -628,6 +642,27 @@ export default function AdminPanel() {
         await loadAllAdminData();
       } else {
         notify(false, res.message || 'Failed to update mechanic status.');
+      }
+    } finally {
+      setProcessingApprovalId(null);
+    }
+  };
+
+  const handleUpdateMechanicRole = async (mechanicId: string, nextRole: string) => {
+    const lockKey = `role-mech-${mechanicId}`;
+    if (processingApprovalId) return;
+    setProcessingApprovalId(lockKey);
+    try {
+      const res = await callFledxApi(
+        'adminUpdateMechanicRole',
+        { MechanicID: mechanicId, Role: nextRole },
+        'admin'
+      );
+      if (res.success) {
+        notify(true, res.message || `Mechanic ${mechanicId} role updated to ${nextRole}.`);
+        await loadAllAdminData();
+      } else {
+        notify(false, res.message || 'Failed to update mechanic role.');
       }
     } finally {
       setProcessingApprovalId(null);
@@ -1226,19 +1261,48 @@ export default function AdminPanel() {
     const opts = bypassCache ? { bypassCache: true } : undefined;
     const ddOpts = forceDropdownRefresh ? { bypassCache: true } : undefined;
 
-    await Promise.allSettled([
-      callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', opts).then((dashRes) => {
+    const isGasHost =
+      (typeof window !== 'undefined' && isStaticOrExternalGasBackend(window.location.hostname)) ||
+      isUsingAppsScriptBackend();
+
+    const loadDashboardSummary = async () => {
+      let dashRes = await callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', opts);
+      if (
+        (!dashRes?.success || !dashRes.data) &&
+        !String(dashRes?.message || '').toUpperCase().includes('UNAUTHORIZED') &&
+        reqSeq === loadSeqRef.current
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
         if (reqSeq !== loadSeqRef.current) return;
-        if (dashRes?.success && dashRes.data) {
-          setDashboard(dashRes.data);
-          setDashboardLoadError('');
-        } else if (!dashboard) {
-          setDashboardLoadError(
-            dashRes?.message || 'Could not load dashboard metrics yet. Tap Retry to refresh.'
-          );
-        }
-        onDashSettled?.();
-      }),
+        dashRes = await callFledxApi<Record<string, unknown>>('getAdminDashboard', {}, 'admin', { bypassCache: true });
+      }
+      if (reqSeq !== loadSeqRef.current) return;
+      if (dashRes?.success && dashRes.data && typeof dashRes.data === 'object') {
+        const normalized = normalizeDashboardSummary(dashRes.data);
+        dashboardRef.current = normalized;
+        setDashboard(normalized);
+        setDashboardLoadError('');
+      } else if (!dashboardRef.current) {
+        setDashboardLoadError(
+          dashRes?.message || 'Could not load dashboard metrics yet. Tap Retry to refresh.'
+        );
+      }
+      onDashSettled?.();
+    };
+
+    const loadDocEquipDelayed = async () => {
+      if (isGasHost) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        if (reqSeq !== loadSeqRef.current) return;
+      }
+      const deRes = await callFledxApi<Record<string, any>>('getDocEquipmentDashboard', {}, 'admin', opts);
+      if (reqSeq === loadSeqRef.current && deRes?.success && deRes.data) {
+        setDocEquipDash(deRes.data);
+      }
+    };
+
+    await Promise.allSettled([
+      loadDashboardSummary(),
       callFledxApi<Array<Record<string, unknown>>>('getAllRiders', {}, 'admin', opts).then((ridersRes) => {
         if (reqSeq === loadSeqRef.current && ridersRes?.success && Array.isArray(ridersRes.data)) {
           setRiders(ridersRes.data);
@@ -1259,11 +1323,7 @@ export default function AdminPanel() {
           setDropdowns(ddRes.data);
         }
       }),
-      callFledxApi<Record<string, any>>('getDocEquipmentDashboard', {}, 'admin', opts).then((deRes) => {
-        if (reqSeq === loadSeqRef.current && deRes?.success && deRes.data) {
-          setDocEquipDash(deRes.data);
-        }
-      }),
+      loadDocEquipDelayed(),
     ]);
   };
 
@@ -1592,6 +1652,15 @@ export default function AdminPanel() {
     // Skip reloading the active tab when a realtime event clearly belongs to a different module
     if (evtModule && evtModuleLower !== 'general' && evtModuleLower !== 'system') {
       const relevantByTab: Partial<Record<AdminTab, string[]>> = {
+        live_tracking: [
+          'tracking',
+          'Rider_Live_Locations',
+          'Rider_Location_History',
+          'Rider_Device_Status',
+          'Rider_Tracking_Alerts',
+          'Riders',
+          'Bikes',
+        ],
         riders: ['Riders', 'Handover', 'Receiving', 'Live_Assigned_Bikes'],
         rider_accounts: ['Riders', 'Rider_Account_Audit', 'Password_Reset_Requests', 'Handover', 'Receiving'],
         bikes: ['Bikes', 'Handover', 'Receiving', 'Live_Assigned_Bikes', 'Bike_Inspections', 'Maintenance_History', 'Parking_Transfers', 'Bike_Damage'],
@@ -2318,6 +2387,7 @@ export default function AdminPanel() {
 
   const navItems: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'live_tracking', label: 'Live GPS Tracking', icon: Navigation },
     { id: 'riders', label: 'Riders & Profiles', icon: Users },
     { id: 'bikes', label: 'Bikes & Search', icon: Bike },
     { id: 'handovers', label: 'Handover & Receiving', icon: ArrowLeftRight },
@@ -2602,31 +2672,59 @@ export default function AdminPanel() {
         )}
 
         {/* A. DASHBOARD */}
-        {activeTab === 'dashboard' && !dashboard && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <RefreshCw className={`w-5 h-5 text-[#16C5AC] shrink-0 mt-0.5 ${loadingDashboard ? 'animate-spin' : ''}`} />
-              <div>
-                <h2 className="font-display text-base font-bold text-[#102139]">
-                  {loadingDashboard ? 'Loading Live Fleet Dashboard...' : 'Dashboard Summary Unavailable'}
-                </h2>
-                <p className="text-xs text-slate-600 mt-1">
-                  {dashboardLoadError || 'Syncing fleet metrics from Google Sheets. This usually takes a few seconds.'}
-                </p>
+        {activeTab === 'dashboard' && (() => {
+          const effectiveDashboard = dashboard
+            ? normalizeDashboardSummary(dashboard)
+            : hasFallbackFleetData({ riders, bikes, assignmentsData })
+            ? buildDashboardFallbackSummary({ riders, bikes, assignmentsData })
+            : null;
+          const isFallbackDashboard = !dashboard && Boolean(effectiveDashboard);
+
+          if (!effectiveDashboard) {
+            return (
+              <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <RefreshCw className={`w-5 h-5 text-[#16C5AC] shrink-0 mt-0.5 ${loadingDashboard ? 'animate-spin' : ''}`} />
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#102139]">
+                      {loadingDashboard ? 'Loading Live Fleet Dashboard...' : 'Dashboard Summary Unavailable'}
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-1">
+                      {dashboardLoadError || 'Syncing fleet metrics from Google Sheets. This usually takes a few seconds.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadAllAdminData(true)}
+                  disabled={loadingDashboard}
+                  className="px-4 py-2 rounded-xl bg-[#102139] text-white text-xs font-semibold hover:bg-[#193256] disabled:opacity-50 shrink-0"
+                >
+                  {loadingDashboard ? 'Loading...' : 'Retry'}
+                </button>
               </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => loadAllAdminData(true)}
-              disabled={loadingDashboard}
-              className="px-4 py-2 rounded-xl bg-[#102139] text-white text-xs font-semibold hover:bg-[#193256] disabled:opacity-50 shrink-0"
-            >
-              {loadingDashboard ? 'Loading...' : 'Retry'}
-            </button>
-          </div>
-        )}
-        {activeTab === 'dashboard' && dashboard && (
+            );
+          }
+
+          return (
           <div className="space-y-6">
+            {isFallbackDashboard && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                <span>
+                  {dashboardLoadError
+                    ? `Showing live fleet counts from loaded records while full summary refreshes (${dashboardLoadError}).`
+                    : 'Showing live fleet counts from loaded records while full summary loads from Google Sheets.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => loadAllAdminData(true)}
+                  disabled={loadingDashboard}
+                  className="px-3 h-7 rounded-lg bg-[#102139] text-white font-semibold hover:bg-[#193256] disabled:opacity-50 shrink-0"
+                >
+                  {loadingDashboard ? 'Refreshing...' : 'Retry Summary'}
+                </button>
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h1 className="font-display text-xl sm:text-2xl font-bold text-[#102139]">Fleet Operations Dashboard</h1>
@@ -2676,19 +2774,13 @@ export default function AdminPanel() {
             </div>
 
             {(() => {
-              const rs = dashboard.riderStats as Record<string, number>;
-              const bs = dashboard.bikeStats as Record<string, number>;
-              const ms = (dashboard.mulkiyaStats || {}) as Record<string, number>;
-              const mulkiyaAlerts = (dashboard.mulkiyaAlerts || []) as Array<Record<string, unknown>>;
-              const ops = (dashboard.operationsStats || {}) as Record<string, number>;
-              const reports = dashboard.reports as {
-                ridersByProject: Record<string, number>;
-                bikesByBrand: Record<string, number>;
-                ridersByLocation: Record<string, number>;
-                bikesByLocation?: Record<string, number>;
-                bikesByParking?: Record<string, number>;
-              };
-              const currAsn = (dashboard.currentAssignments || []) as Array<Record<string, unknown>>;
+              const rs = effectiveDashboard.riderStats;
+              const bs = effectiveDashboard.bikeStats;
+              const ms = effectiveDashboard.mulkiyaStats;
+              const mulkiyaAlerts = effectiveDashboard.mulkiyaAlerts;
+              const ops = effectiveDashboard.operationsStats;
+              const reports = effectiveDashboard.reports;
+              const currAsn = effectiveDashboard.currentAssignments;
 
               const pendingRidersList = riders
                 .filter((r) => String(r.Status || '').trim().toUpperCase() === 'PENDING')
@@ -3288,7 +3380,8 @@ export default function AdminPanel() {
               );
             })()}
           </div>
-        )}
+          );
+        })()}
 
         {/* B. RIDER MANAGEMENT */}
         {activeTab === 'riders' && (
@@ -4932,6 +5025,25 @@ export default function AdminPanel() {
                     </button>
                     <button
                       type="button"
+                      disabled={syncingDriveFiles}
+                      onClick={async () => {
+                        setSyncingDriveFiles(true);
+                        try {
+                          const res = await callFledxApi('syncDriveDocuments', { scope: 'BIKE' }, 'admin', { bypassCache: true });
+                          notify(res.success, res.message || 'Bike Drive sync finished.');
+                          await loadAllAdminData();
+                        } finally {
+                          setSyncingDriveFiles(false);
+                        }
+                      }}
+                      className="px-3.5 h-10 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-1.5 hover:bg-slate-50 shadow-xs disabled:opacity-50"
+                      title="Auto-link and import matching Mulkiya, Bike Permits & Bike Documents from Google Drive"
+                    >
+                      <RefreshCw className={`w-4 h-4 text-[#16C5AC] ${syncingDriveFiles ? 'animate-spin' : ''}`} />
+                      <span>{syncingDriveFiles ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setShowAddBike(!showAddBike)}
                       className="px-4 h-10 rounded-xl bg-[#102139] text-white text-sm font-semibold flex items-center gap-2"
                     >
@@ -6196,6 +6308,27 @@ export default function AdminPanel() {
                         <span>Bulk Upload Documents</span>
                       </button>
                     </>
+                  )}
+                  {!isReadOnly && (
+                    <button
+                      type="button"
+                      disabled={syncingDriveFiles}
+                      onClick={async () => {
+                        setSyncingDriveFiles(true);
+                        try {
+                          const res = await callFledxApi('syncDriveDocuments', { scope: 'ALL' }, 'admin', { bypassCache: true });
+                          notify(res.success, res.message || 'Drive sync finished.');
+                          await loadAllAdminData();
+                        } finally {
+                          setSyncingDriveFiles(false);
+                        }
+                      }}
+                      className="px-3.5 h-9 rounded-xl border border-slate-300 bg-white text-[#102139] text-xs font-bold flex items-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
+                      title="Auto-link missing files on Sheet/Admin records and auto-import matching files from Google Drive"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 text-[#16C5AC] ${syncingDriveFiles ? 'animate-spin' : ''}`} />
+                      <span>{syncingDriveFiles ? 'Syncing Drive...' : 'Sync from Drive'}</span>
+                    </button>
                   )}
                   {!isReadOnly && docsViewMode === 'drive_registry' && (
                     <button
@@ -9447,6 +9580,12 @@ export default function AdminPanel() {
           </div>
         )}
 
+        {activeTab === 'live_tracking' && (
+          <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500">Loading Live GPS Tracking...</div>}>
+            <AdminLiveTrackingTab realtimeVersion={adminRealtime.version} />
+          </Suspense>
+        )}
+
         {/* EMERGENCY ALERTS & ADMIN BROADCAST TAB */}
         {activeTab === 'emergency' && (
           <div className="space-y-6">
@@ -10234,13 +10373,30 @@ export default function AdminPanel() {
                             )}
                           </td>
                           <td className="p-3">
-                            <span
-                              className={`px-2 py-0.5 rounded font-bold text-[10px] ${
-                                isOilRole ? 'bg-teal-100 text-teal-800' : 'bg-indigo-100 text-indigo-800'
-                              }`}
-                            >
-                              {role}
-                            </span>
+                            {isReadOnly ? (
+                              <span
+                                className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                                  isOilRole ? 'bg-teal-100 text-teal-800' : 'bg-indigo-100 text-indigo-800'
+                                }`}
+                              >
+                                {role}
+                              </span>
+                            ) : (
+                              <select
+                                aria-label={`Role for ${mechId}`}
+                                disabled={Boolean(processingApprovalId) || isBusy}
+                                value={isOilRole ? 'OIL_CHANGE_MECHANIC' : 'WORKSHOP_MECHANIC'}
+                                onChange={(e) => void handleUpdateMechanicRole(mechId, e.target.value)}
+                                className={`h-7 px-2 rounded-lg font-bold text-[10px] border cursor-pointer disabled:opacity-50 ${
+                                  isOilRole
+                                    ? 'bg-teal-50 border-teal-200 text-teal-800'
+                                    : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                }`}
+                              >
+                                <option value="OIL_CHANGE_MECHANIC">OIL_CHANGE_MECHANIC</option>
+                                <option value="WORKSHOP_MECHANIC">WORKSHOP_MECHANIC</option>
+                              </select>
+                            )}
                           </td>
                           <td className="p-3">{String(m.Mobile)}</td>
                           <td className="p-3 font-sans">

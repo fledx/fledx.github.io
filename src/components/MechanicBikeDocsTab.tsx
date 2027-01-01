@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bike, Upload } from 'lucide-react';
+import { Bike, RotateCcw, Upload } from 'lucide-react';
 import { callFledxApi } from '../services/fledxClient.ts';
 import {
   FledxFeedbackBanner,
@@ -10,6 +10,7 @@ import {
   fledxInputClass,
   fledxLabelClass,
   fledxPrimaryBtn,
+  fledxSecondaryBtn,
   fledxSelectClass,
   fledxTextareaClass,
 } from './FledxDesignPrimitives.tsx';
@@ -21,6 +22,7 @@ interface Props {
 
 export default function MechanicBikeDocsTab({ authScope = 'mechanic' }: Props) {
   const [saving, setSaving] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [form, setForm] = useState({
     bikeId: '',
@@ -74,6 +76,22 @@ export default function MechanicBikeDocsTab({ authScope = 'mechanic' }: Props) {
     }
   };
 
+  const handleSyncBikeDrive = async () => {
+    setSyncingDrive(true);
+    setFeedback(null);
+    try {
+      const res = await callFledxApi('mechanicSyncBikeDriveDocuments', {}, authScope, { bypassCache: true });
+      setFeedback({
+        type: res.success ? 'success' : 'error',
+        message: res.message || (res.success ? 'Bike Drive sync completed.' : 'Could not sync bike documents from Drive.'),
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Drive sync failed.' });
+    } finally {
+      setSyncingDrive(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <FledxPageHeader
@@ -81,6 +99,18 @@ export default function MechanicBikeDocsTab({ authScope = 'mechanic' }: Props) {
         title="Bike Permits & Inspection Documents"
         subtitle="Upload bike inspection reports, permits, insurance, or registration documents linked directly to Bike ID."
         icon={<Bike className="h-5 w-5" />}
+        actions={
+          <button
+            type="button"
+            disabled={syncingDrive}
+            onClick={() => void handleSyncBikeDrive()}
+            className={fledxSecondaryBtn}
+            title="Auto-link and import matching Bike Permits, Mulkiya & Inspection files from Google Drive"
+          >
+            <RotateCcw className={`h-4 w-4 ${syncingDrive ? 'animate-spin' : ''}`} />
+            <span>{syncingDrive ? 'Syncing Drive...' : 'Sync Bike Docs from Drive'}</span>
+          </button>
+        }
       />
 
       {feedback && (
@@ -134,6 +164,9 @@ export default function MechanicBikeDocsTab({ authScope = 'mechanic' }: Props) {
               selectedFileName={file?.name}
               onFileSelected={(fl) => setFile(fl && fl[0] ? fl[0] : null)}
             />
+            <p className="mt-1.5 text-[11px] font-medium text-slate-500">
+              Leave empty to auto-link a matching file already in Google Drive (matched by Bike ID, Plate Number, or Document Number).
+            </p>
           </div>
           <div className="sm:col-span-2">
             <label className={fledxLabelClass}>Workshop Notes</label>

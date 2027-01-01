@@ -63,7 +63,11 @@ var SYNC_TAB_ID_COL_ = {
   SIM_Inventory: 'SIM_ID',
   Equipment_Assignments: 'Assignment_ID',
   Equipment_Returns: 'Return_ID',
-  Document_Alerts: 'Alert_ID'
+  Document_Alerts: 'Alert_ID',
+  Rider_Live_Locations: 'Rider_ID',
+  Rider_Location_History: 'History_ID',
+  Rider_Device_Status: 'Rider_ID',
+  Rider_Tracking_Alerts: 'Alert_ID'
 };
 
 function authenticateSyncPayload_(payload) {

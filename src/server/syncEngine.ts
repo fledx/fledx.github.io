@@ -443,6 +443,38 @@ export const SYNC_ENTITY_CONFIG: SyncEntityConfig[] = [
     protectedFields: ['Token_ID', 'User_ID', 'Device_Token'],
     sheetEditableFields: ['Is_Active'],
   },
+  {
+    tableKey: 'Rider_Live_Locations',
+    sheetTab: 'Rider_Live_Locations',
+    idField: 'Rider_ID',
+    deletionPolicy: 'ARCHIVABLE',
+    protectedFields: ['Rider_ID'],
+    sheetEditableFields: ['Duty_Status', 'Device_Status'],
+  },
+  {
+    tableKey: 'Rider_Location_History',
+    sheetTab: 'Rider_Location_History',
+    idField: 'History_ID',
+    deletionPolicy: 'APPEND_ONLY',
+    protectedFields: ['History_ID', 'Rider_ID'],
+    sheetEditableFields: [],
+  },
+  {
+    tableKey: 'Rider_Device_Status',
+    sheetTab: 'Rider_Device_Status',
+    idField: 'Rider_ID',
+    deletionPolicy: 'ARCHIVABLE',
+    protectedFields: ['Rider_ID'],
+    sheetEditableFields: ['Device_Status', 'Online_Status'],
+  },
+  {
+    tableKey: 'Rider_Tracking_Alerts',
+    sheetTab: 'Rider_Tracking_Alerts',
+    idField: 'Alert_ID',
+    deletionPolicy: 'ARCHIVABLE',
+    protectedFields: ['Alert_ID', 'Alert_Key', 'Rider_ID'],
+    sheetEditableFields: ['Alert_Status', 'Acknowledged_By', 'Acknowledged_At', 'Resolved_At'],
+  },
 ];
 
 const CONFIG_BY_TABLE = new Map<string, SyncEntityConfig>();

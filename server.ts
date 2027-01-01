@@ -159,6 +159,11 @@ const MUTATING_ACTIONS = new Set([
   'adminRetryFailedSyncEvents',
   'adminResolveSyncConflict',
   'adminRunDataReconciliation',
+  'riderStartDuty',
+  'riderEndDuty',
+  'riderBatchSyncLocations',
+  'adminAcknowledgeTrackingAlert',
+  'adminUpdateTrackingRetentionPolicy',
 ]);
 
 const APPROVAL_ACTIONS = new Set([
@@ -1576,6 +1581,15 @@ self.addEventListener('notificationclick', (event) => {
       )
       .catch(() => {});
   }, 20000);
+
+  const trackingSweepTimer = setInterval(() => {
+    getEngine()
+      .then((engine) => engine.runScheduledTrackingSweep())
+      .catch(() => {});
+  }, 60_000);
+  if (typeof trackingSweepTimer.unref === 'function') {
+    trackingSweepTimer.unref();
+  }
 }
 
 startServer();

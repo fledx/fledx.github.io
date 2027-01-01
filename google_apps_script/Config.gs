@@ -77,7 +77,11 @@ var FLEDX_SHEETS = {
   SIM_INVENTORY: 'SIM_Inventory',
   EQUIPMENT_ASSIGNMENTS: 'Equipment_Assignments',
   EQUIPMENT_RETURNS: 'Equipment_Returns',
-  DOCUMENT_ALERTS: 'Document_Alerts'
+  DOCUMENT_ALERTS: 'Document_Alerts',
+  RIDER_LIVE_LOCATIONS: 'Rider_Live_Locations',
+  RIDER_LOCATION_HISTORY: 'Rider_Location_History',
+  RIDER_DEVICE_STATUS: 'Rider_Device_Status',
+  RIDER_TRACKING_ALERTS: 'Rider_Tracking_Alerts'
 };
 
 var FLEDX_HEADERS = {
@@ -436,6 +440,29 @@ var FLEDX_HEADERS = {
     'Expiry_Date', 'Days_To_Expiry', 'Milestone', 'Severity', 'Message',
     'Alert_Status', 'Acknowledged_By', 'Acknowledged_At', 'Created_At',
     'Updated_At', 'Is_Deleted'
+  ],
+  Rider_Live_Locations: [
+    'Rider_ID', 'Rider_Name', 'Bike_ID', 'Bike_Number', 'Mobile_Number',
+    'Latitude', 'Longitude', 'Accuracy_M', 'Speed', 'Heading',
+    'Duty_Status', 'Duty_Started_At', 'Location_Timestamp', 'Device_Status',
+    'Last_Heartbeat', 'Tracking_Mode', 'Pending_Offline_Count', 'Status_Reason', 'Updated_At'
+  ],
+  Rider_Location_History: [
+    'History_ID', 'Rider_ID', 'Bike_Number', 'Latitude', 'Longitude',
+    'Accuracy_M', 'Speed', 'Heading', 'Duty_Status', 'Location_Timestamp',
+    'Date_Key', 'Point_Type', 'Created_At'
+  ],
+  Rider_Device_Status: [
+    'Rider_ID', 'Rider_Name', 'Bike_Number', 'Device_ID', 'Device_Platform',
+    'App_Version', 'Push_Token_Status', 'GPS_Permission_Status', 'Wake_Lock_Supported',
+    'Background_Mode', 'Online_Status', 'Device_Status', 'Duty_Status',
+    'Last_GPS_Update', 'Last_Heartbeat', 'Offline_Queue_Count',
+    'Last_Error_Message', 'Uninstall_Suspected', 'Status_Reason', 'Updated_At'
+  ],
+  Rider_Tracking_Alerts: [
+    'Alert_ID', 'Alert_Key', 'Alert_Type', 'Severity', 'Rider_ID',
+    'Rider_Name', 'Bike_Number', 'Message', 'Alert_Status',
+    'Acknowledged_By', 'Acknowledged_At', 'Resolved_At', 'Created_At', 'Updated_At'
   ]
 };
 

@@ -6,7 +6,22 @@ import { normalizeBasePath, resolveStandaloneApp, withBasePath } from './utils/a
 declare global {
   interface Window {
     __fledxSwStatus?: { ok: boolean; scope?: string; error?: string };
+    gm_authFailure?: () => void;
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.gm_authFailure = () => {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  };
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    const joined = args.map((a) => String(a)).join(' ');
+    if (/OverQuotaMapError|QuotaExceededError/i.test(joined)) {
+      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+    }
+    origConsoleError.apply(console, args);
+  };
 }
 
 async function initServiceWorker() {
