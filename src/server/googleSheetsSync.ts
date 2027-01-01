@@ -2157,8 +2157,11 @@ export async function saveAppsScriptBridge(
   appsScriptUrl: string,
   adminEmail: string,
   adminPassword: string,
-  db: FledxDatabase
+  dbOrGetter: FledxDatabase | (() => FledxDatabase),
+  mergeFn?: (snapshot: Record<string, Array<Array<unknown>>>) => { updatedCount: number; changes: string[] }
 ): Promise<SaveAppsScriptBridgeResult> {
+  const getDb = typeof dbOrGetter === 'function' ? dbOrGetter : () => dbOrGetter;
+  const initialDb = getDb();
   const urlCheck = validateAppsScriptUrl(appsScriptUrl);
   if (!urlCheck.valid) {
     throw new Error(urlCheck.error || 'Invalid Google Apps Script Web App URL.');
@@ -2208,10 +2211,43 @@ export async function saveAppsScriptBridge(
   isSyncInFlight = true;
   lastPushAttemptAt = Date.now();
   try {
-    let result: { spreadsheetUrl?: string; message?: string };
+    let result: { spreadsheetUrl?: string; message?: string } = { spreadsheetUrl: baseConfig.spreadsheetUrl };
     try {
-      result = await pushSnapshotToAppsScript(cleanUrl, effectiveEmail, effectivePassword, db);
+      // ALWAYS pull & merge existing Sheet records FIRST when connecting so a fresh local container never overwrites live Sheet data
+      let sheetHadExistingRows = false;
+      try {
+        const pulled = await pullSnapshotFromAppsScript(cleanUrl, effectiveEmail, effectivePassword);
+        const sheetRidersCount = Math.max(0, (pulled.Riders?.length || 1) - 1);
+        const sheetBikesCount = Math.max(0, (pulled.Bikes?.length || 1) - 1);
+        sheetHadExistingRows = sheetRidersCount > 0 || sheetBikesCount > 0;
+        if (mergeFn) {
+          mergeFn(pulled);
+          updateSyncCacheFromSnapshot(pulled);
+        }
+      } catch (pullErr) {
+        // If Sheet isn't provisioned yet, fall through to pushSnapshotToAppsScript; otherwise rethrow auth errors
+        const pullMsg = pullErr instanceof Error ? pullErr.message : '';
+        if (/invalid apps script admin email or password|unauthorized|forbidden/i.test(pullMsg)) {
+          throw pullErr;
+        }
+      }
+
+      const dbAfterPull = getDb();
+      const localEmptyWhileSheetHasData =
+        sheetHadExistingRows &&
+        (dbAfterPull.Riders?.length || 0) === 0 &&
+        (dbAfterPull.Bikes?.length || 0) === 0;
+
+      if (!localEmptyWhileSheetHasData) {
+        result = await pushSnapshotToAppsScript(cleanUrl, effectiveEmail, effectivePassword, dbAfterPull);
+      } else {
+        result = {
+          spreadsheetUrl: baseConfig.spreadsheetUrl,
+          message: 'Pulled existing Sheet records safely without overwriting.',
+        };
+      }
     } catch (firstErr) {
+      const db = initialDb;
       const msg = firstErr instanceof Error ? firstErr.message : 'Apps Script initial sync error';
       const targetSheetId = baseConfig.spreadsheetId || CENTRAL_SPREADSHEET_ID;
       if (
@@ -2234,7 +2270,7 @@ export async function saveAppsScriptBridge(
                 }),
               }
             );
-            result = await pushSnapshotToAppsScript(cleanUrl, effectiveEmail, effectivePassword, db);
+            result = await pushSnapshotToAppsScript(cleanUrl, effectiveEmail, effectivePassword, getDb());
           } else {
             throw firstErr;
           }

@@ -21,6 +21,78 @@ function getTrackingThresholdsGas_() {
   };
 }
 
+function haversineKmGas_(lat1, lon1, lat2, lon2) {
+  var toRad = function (deg) { return (deg * Math.PI) / 180; };
+  var dLat = toRad(lat2 - lat1);
+  var dLon = toRad(lon2 - lon1);
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return 6371 * c;
+}
+
+function summarizeRouteGas_(rawPoints) {
+  var pts = (rawPoints || [])
+    .map(function (p) {
+      var lat = Number(p.Latitude);
+      var lng = Number(p.Longitude);
+      var ms = parseTrackingMsGas_(p.Location_Timestamp || p.Created_At);
+      var spd = Number(p.Speed || 0);
+      return {
+        raw: p,
+        lat: lat,
+        lng: lng,
+        ms: ms,
+        spd: isFinite(spd) && spd >= 0 ? spd : 0,
+        ts: String(p.Location_Timestamp || p.Created_At || '')
+      };
+    })
+    .filter(function (p) {
+      return isFinite(p.lat) && isFinite(p.lng) && (Math.abs(p.lat) > 0.00001 || Math.abs(p.lng) > 0.00001);
+    })
+    .sort(function (a, b) { return a.ms - b.ms; });
+
+  if (pts.length === 0) {
+    return {
+      pointCount: 0,
+      totalDistanceKm: 0,
+      durationMinutes: 0,
+      maxSpeedKmh: 0,
+      avgSpeedKmh: 0,
+      startTime: '',
+      endTime: '',
+      startPoint: null,
+      endPoint: null
+    };
+  }
+
+  var dist = 0;
+  var maxSpd = 0;
+  var spdSum = 0;
+  for (var i = 0; i < pts.length; i++) {
+    if (pts[i].spd > maxSpd) maxSpd = pts[i].spd;
+    spdSum += pts[i].spd;
+    if (i > 0) {
+      var seg = haversineKmGas_(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng);
+      if (isFinite(seg) && seg >= 0 && seg < 50) dist += seg;
+    }
+  }
+  var first = pts[0];
+  var last = pts[pts.length - 1];
+  var durationMin = first.ms > 0 && last.ms > first.ms ? Math.round(((last.ms - first.ms) / 60000) * 10) / 10 : 0;
+  return {
+    pointCount: pts.length,
+    totalDistanceKm: Math.round(dist * 100) / 100,
+    durationMinutes: durationMin,
+    maxSpeedKmh: Math.round(maxSpd * 10) / 10,
+    avgSpeedKmh: Math.round((spdSum / pts.length) * 10) / 10,
+    startTime: first.ts,
+    endTime: last.ts,
+    startPoint: { latitude: first.lat, longitude: first.lng, timestamp: first.ts },
+    endPoint: { latitude: last.lat, longitude: last.lng, timestamp: last.ts }
+  };
+}
+
 function sanitizeGpsCoordsGas_(payload) {
   var lat = Number(payload && payload.latitude);
   var lng = Number(payload && payload.longitude);
@@ -229,7 +301,7 @@ function handleRiderStartDuty_(payload) {
   var bikeId = bike ? String(bike.BikeID || '') : '';
   var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
   var nowStr = nowDubai_();
-  var gpsPerm = String((payload && payload.gpsPermission) || 'PROMPT').toUpperCase();
+  var gpsPerm = String((payload && (payload.gpsPermission || payload.gpsPermissionStatus)) || 'PROMPT').toUpperCase();
 
   var liveUpdates = {
     Rider_Name: String(rider.FullName || riderId),
@@ -513,7 +585,7 @@ function handleRiderSendHeartbeat_(payload) {
   var bike = getActiveBikeForRider_(riderId);
   var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
   var nowStr = nowDubai_();
-  var gpsPerm = String((payload && payload.gpsPermission) || 'UNKNOWN').toUpperCase();
+  var gpsPerm = String((payload && (payload.gpsPermission || payload.gpsPermissionStatus)) || 'UNKNOWN').toUpperCase();
   var pushStatus = String((payload && payload.pushTokenStatus) || 'UNKNOWN').toUpperCase();
 
   var liveRow = upsertLiveRowGas_(riderId, {
@@ -551,6 +623,11 @@ function handleRiderGetMyTrackingState_(payload) {
   var liveRow = findRowObj_(FLEDX_SHEETS.RIDER_LIVE_LOCATIONS, 'Rider_ID', riderId);
   var devRow = findRowObj_(FLEDX_SHEETS.RIDER_DEVICE_STATUS, 'Rider_ID', riderId);
   var thresholds = getTrackingThresholdsGas_();
+  var todayKey = todayDubai_();
+  var todayPts = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY).filter(function (h) {
+    return String(h.Rider_ID || '').trim().toUpperCase() === riderId &&
+      String(h.Date_Key || String(h.Location_Timestamp || '').slice(0, 10)).trim() === todayKey;
+  });
   return jsonOk_('Rider tracking state loaded.', {
     riderId: riderId,
     riderName: String(rider.FullName || riderId),
@@ -560,7 +637,7 @@ function handleRiderGetMyTrackingState_(payload) {
     liveLocation: liveRow,
     deviceStatus: devRow,
     classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds),
-    todayRouteSummary: { pointCount: 0, totalDistanceKm: 0, durationMinutes: 0, maxSpeedKmh: 0, avgSpeedKmh: 0, startTime: '', endTime: '', startPoint: null, endPoint: null },
+    todayRouteSummary: summarizeRouteGas_(todayPts),
     thresholds: thresholds
   });
 }
@@ -624,8 +701,23 @@ function handleAdminGetLiveRiderTracking_(payload) {
     });
   }
 
+  var searchQ = String((payload && payload.search) || '').trim().toLowerCase();
+  var filterMode = String((payload && payload.filterMode) || 'ALL').trim().toUpperCase();
+  var filteredItems = items.filter(function (item) {
+    if (filterMode === 'ON_DUTY' && item.Duty_Status !== 'ON_DUTY') return false;
+    if (filterMode === 'ONLINE' && item.classification.color !== 'GREEN') return false;
+    if (filterMode === 'DELAYED' && item.classification.color !== 'YELLOW') return false;
+    if (filterMode === 'OFFLINE' && item.classification.color !== 'RED') return false;
+    if (filterMode === 'UNINSTALLED' && item.classification.deviceStatus !== 'MAYBE_UNINSTALLED') return false;
+    if (searchQ) {
+      var hay = [item.Rider_ID, item.Rider_Name, item.Bike_Number, item.Mobile_Number, item.Company_Number, item.Personal_Number].join(' ').toLowerCase();
+      if (hay.indexOf(searchQ) === -1) return false;
+    }
+    return true;
+  });
+
   return jsonOk_('Live rider tracking snapshot loaded.', {
-    riders: items,
+    riders: filteredItems,
     summary: {
       totalRiders: items.length,
       onDutyCount: items.filter(function (x) { return x.Duty_Status === 'ON_DUTY'; }).length,
@@ -653,13 +745,26 @@ function handleAdminGetRiderTrackerProfile_(payload) {
   var devRow = findRowObj_(FLEDX_SHEETS.RIDER_DEVICE_STATUS, 'Rider_ID', riderId);
   var cls = classifyTrackingGas_(liveRow, devRow, Date.now(), getTrackingThresholdsGas_());
   var rDocs = getAllRows_(FLEDX_SHEETS.RIDER_DOCUMENTS).filter(function (d) {
-    return String(d.Rider_ID || '').toUpperCase() === riderId && String(d.Is_Deleted || '').toUpperCase() !== 'TRUE';
+    return String(d.Rider_ID || '').toUpperCase() === riderId &&
+      String(d.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+      String(d.Is_Replaced || '').toUpperCase() !== 'TRUE';
   });
   var bDocs = bike ? getAllRows_(FLEDX_SHEETS.BIKE_DOCUMENTS).filter(function (d) {
-    return String(d.Bike_ID || '').toUpperCase() === String(bike.BikeID || '').toUpperCase() && String(d.Is_Deleted || '').toUpperCase() !== 'TRUE';
+    return (String(d.Bike_ID || '').toUpperCase() === String(bike.BikeID || '').toUpperCase() ||
+      (bike.RegistrationNumber && String(d.Bike_Number || '').toUpperCase() === String(bike.RegistrationNumber || '').toUpperCase())) &&
+      String(d.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+      String(d.Is_Replaced || '').toUpperCase() !== 'TRUE';
   }) : [];
   var eq = getAllRows_(FLEDX_SHEETS.EQUIPMENT_ASSIGNMENTS).filter(function (e) {
-    return String(e.Rider_ID || '').toUpperCase() === riderId && String(e.Equipment_Status || '').toUpperCase() === 'ASSIGNED';
+    var st = String(e.Equipment_Status || '').trim().toUpperCase();
+    return String(e.Is_Deleted || '').toUpperCase() !== 'TRUE' &&
+      String(e.Rider_ID || '').trim().toUpperCase() === riderId &&
+      (st === 'ASSIGNED' || st === 'ISSUED' || st === 'ACTIVE');
+  });
+  var todayKey = todayDubai_();
+  var todayPts = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY).filter(function (h) {
+    return String(h.Rider_ID || '').trim().toUpperCase() === riderId &&
+      String(h.Date_Key || String(h.Location_Timestamp || '').slice(0, 10)).trim() === todayKey;
   });
 
   return jsonOk_('Rider tracker profile loaded.', {
@@ -669,18 +774,18 @@ function handleAdminGetRiderTrackerProfile_(payload) {
     deviceStatus: devRow,
     classification: cls,
     equipment: {
-      helmet: eq.filter(function (e) { return e.Equipment_Type === 'HELMET'; })[0] || null,
-      box: eq.filter(function (e) { return e.Equipment_Type === 'BOX'; })[0] || null,
-      sim: eq.filter(function (e) { return e.Equipment_Type === 'SIM'; })[0] || null,
+      helmet: eq.filter(function (e) { return String(e.Equipment_Type || '').toUpperCase() === 'HELMET'; })[0] || null,
+      box: eq.filter(function (e) { return String(e.Equipment_Type || '').toUpperCase() === 'BOX'; })[0] || null,
+      sim: eq.filter(function (e) { return String(e.Equipment_Type || '').toUpperCase() === 'SIM'; })[0] || null,
       allAssigned: eq
     },
     permits: {
-      riderPermit: rDocs.filter(function (d) { return d.Document_Category === 'RIDER_PERMIT'; })[0] || null,
-      bikePermit: bDocs.filter(function (d) { return d.Document_Category === 'BIKE_PERMIT'; })[0] || null
+      riderPermit: rDocs.filter(function (d) { return String(d.Document_Category || '').toUpperCase() === 'RIDER_PERMIT'; })[0] || null,
+      bikePermit: bDocs.filter(function (d) { return String(d.Document_Category || '').toUpperCase() === 'BIKE_PERMIT'; })[0] || null
     },
     documents: { riderDocuments: rDocs, legacyRiderDocs: [], bikeDocuments: bDocs },
-    alerts: getAllRows_(FLEDX_SHEETS.RIDER_TRACKING_ALERTS).filter(function (a) { return String(a.Rider_ID || '').toUpperCase() === riderId; }),
-    todayRouteSummary: { pointCount: 0, totalDistanceKm: 0, durationMinutes: 0, maxSpeedKmh: 0, avgSpeedKmh: 0, startTime: '', endTime: '', startPoint: null, endPoint: null }
+    alerts: getAllRows_(FLEDX_SHEETS.RIDER_TRACKING_ALERTS).filter(function (a) { return String(a.Rider_ID || '').toUpperCase() === riderId; }).slice(-15).reverse(),
+    todayRouteSummary: summarizeRouteGas_(todayPts)
   });
 }
 
@@ -690,26 +795,39 @@ function handleAdminGetRiderLocationHistory_(payload) {
   var targetBike = String((payload && payload.bikeNumber) || '').trim().toUpperCase();
   var rawDate = String((payload && (payload.dateKey || payload.date)) || '').trim();
   var dateKey = rawDate.toUpperCase() === 'TODAY' ? todayDubai_() : rawDate;
+  var startDate = String((payload && payload.startDate) || '').trim();
+  var endDate = String((payload && payload.endDate) || '').trim();
 
   var all = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY).filter(function (h) {
     if (targetRider && String(h.Rider_ID || '').toUpperCase() !== targetRider) return false;
     if (targetBike && String(h.Bike_Number || '').toUpperCase() !== targetBike) return false;
-    if (dateKey && String(h.Date_Key || '').trim() !== dateKey) return false;
+    var ptDate = String(h.Date_Key || String(h.Location_Timestamp || '').slice(0, 10)).trim();
+    if (dateKey && ptDate !== dateKey) return false;
+    if (startDate && ptDate < startDate) return false;
+    if (endDate && ptDate > endDate) return false;
     return true;
+  }).sort(function (a, b) {
+    return parseTrackingMsGas_(a.Location_Timestamp || a.Created_At) - parseTrackingMsGas_(b.Location_Timestamp || b.Created_At);
   });
+
   return jsonOk_('Rider location history loaded.', {
     riderId: targetRider,
     bikeNumber: targetBike,
     dateKey: dateKey,
     points: all,
-    summary: { pointCount: all.length, totalDistanceKm: 0, durationMinutes: 0, maxSpeedKmh: 0, avgSpeedKmh: 0, startTime: '', endTime: '', startPoint: null, endPoint: null }
+    summary: summarizeRouteGas_(all)
   });
 }
 
 function handleAdminGetTrackingAlerts_(payload) {
   requireAdminSession_(payload);
+  var statusFilter = String((payload && payload.status) || 'ALL').trim().toUpperCase();
+  var rows = getAllRows_(FLEDX_SHEETS.RIDER_TRACKING_ALERTS).filter(function (a) {
+    if (statusFilter === 'ALL') return true;
+    return String(a.Alert_Status || '').toUpperCase() === statusFilter;
+  }).reverse().slice(0, 200);
   return jsonOk_('Tracking alerts loaded.', {
-    alerts: getAllRows_(FLEDX_SHEETS.RIDER_TRACKING_ALERTS).reverse(),
+    alerts: rows,
     thresholds: getTrackingThresholdsGas_()
   });
 }
@@ -751,5 +869,44 @@ function handleAdminUpdateTrackingRetentionPolicy_(payload) {
 
 function handleAdminRunTrackingHealthSweep_(payload) {
   requireAdminSession_(payload, ['SUPER_ADMIN', 'ADMIN']);
-  return jsonOk_('Tracking health check completed.', { changed: false, alertsCreated: 0, prunedHistoryCount: 0 });
+  var nowMs = Date.now();
+  var nowStr = nowDubai_();
+  var todayKey = todayDubai_();
+  var thresholds = getTrackingThresholdsGas_();
+  var liveRows = getAllRows_(FLEDX_SHEETS.RIDER_LIVE_LOCATIONS);
+  var devRows = getAllRows_(FLEDX_SHEETS.RIDER_DEVICE_STATUS);
+  var liveMap = {};
+  for (var i = 0; i < liveRows.length; i++) liveMap[String(liveRows[i].Rider_ID || '').toUpperCase()] = liveRows[i];
+  var devMap = {};
+  for (var j = 0; j < devRows.length; j++) devMap[String(devRows[j].Rider_ID || '').toUpperCase()] = devRows[j];
+
+  var alertsCreated = 0;
+  var changed = false;
+  var riders = getAllRows_(FLEDX_SHEETS.RIDERS);
+  for (var r = 0; r < riders.length; r++) {
+    if (String(riders[r].Is_Deleted || '').toUpperCase() === 'TRUE' || String(riders[r].Status || '').toUpperCase() !== 'APPROVED') continue;
+    var rid = String(riders[r].RiderID || '').trim().toUpperCase();
+    var live = liveMap[rid] || null;
+    var dev = devMap[rid] || null;
+    if (!live && !dev) continue;
+    var duty = String((live && live.Duty_Status) || (dev && dev.Duty_Status) || 'OFF_DUTY').toUpperCase();
+    if (duty !== 'ON_DUTY') continue;
+    var cls = classifyTrackingGas_(live, dev, nowMs, thresholds);
+    var bikeNo = String((live && live.Bike_Number) || (dev && dev.Bike_Number) || '');
+    var rName = String(riders[r].FullName || rid);
+    if (cls.deviceStatus === 'MAYBE_UNINSTALLED') {
+      raiseAlertGas_('POSSIBLE_UNINSTALL', 'CRITICAL', rid, rName, bikeNo, rName + ' (' + rid + ') push token invalidated while ON_DUTY.', todayKey, nowStr);
+      alertsCreated++;
+      changed = true;
+    } else if (cls.color === 'RED') {
+      raiseAlertGas_('OFFLINE_TIMEOUT', 'HIGH', rid, rName, bikeNo, rName + ' (' + rid + ') stopped sending heartbeats while ON_DUTY.', todayKey, nowStr);
+      alertsCreated++;
+      changed = true;
+    } else if (cls.color === 'YELLOW' && cls.gpsAgeSeconds !== null && cls.gpsAgeSeconds > thresholds.delayedGpsSeconds) {
+      raiseAlertGas_('GPS_DELAYED', 'MEDIUM', rid, rName, bikeNo, rName + ' (' + rid + ') GPS update delayed (' + cls.gpsAgeSeconds + 's ago).', todayKey, nowStr);
+      alertsCreated++;
+      changed = true;
+    }
+  }
+  return jsonOk_('Tracking health check completed.', { changed: changed, alertsCreated: alertsCreated, prunedHistoryCount: 0 });
 }

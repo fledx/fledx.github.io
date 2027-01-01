@@ -95,6 +95,14 @@ function createTestContext(initialDb: Record<string, any> = {}): {
         Brand: 'LS2',
         Equipment_Status: 'ASSIGNED',
       },
+      {
+        Assignment_ID: 'EQA-2',
+        Rider_ID: '1001',
+        Equipment_Type: 'BOX',
+        Equipment_ID: 'BOX-02',
+        Brand: 'NOON FOOD',
+        Equipment_Status: 'ISSUED',
+      },
     ],
     Settings: [],
     Notifications: [],
@@ -319,6 +327,7 @@ test('Admin live map, complete tracker profile, route history, retention policy,
   assert.equal(profRes.data.permits.riderPermit.Permit_Number, 'PRM-7788');
   assert.equal(profRes.data.permits.bikePermit.Document_Number, 'BPRM-9900');
   assert.equal(profRes.data.equipment.helmet.Equipment_ID, 'HLM-01');
+  assert.equal(profRes.data.equipment.box.Equipment_ID, 'BOX-02');
   assert.equal(profRes.data.assignedBike.RegistrationNumber, 'DXB-55412');
 
   const histRes = await handleTrackingAction(ctx, 'adminGetRiderLocationHistory', {

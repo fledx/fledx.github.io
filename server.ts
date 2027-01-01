@@ -758,7 +758,8 @@ function createZipBuffer(entries: Array<{ name: string; content: Buffer }>): Buf
         urlCheck.normalizedUrl,
         adminEmail,
         adminPassword,
-        engine.getDatabaseSnapshot()
+        engine.getDatabaseSnapshot,
+        engine.mergeSheetApprovalsIntoDb
       );
       engine.syncPendingDriveFilesInternal()
         .then((s) => {

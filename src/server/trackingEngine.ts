@@ -1059,7 +1059,7 @@ export async function handleTrackingAction(
         (e: Record<string, unknown>) =>
           isNotDeleted(e) &&
           String(e.Rider_ID || '').trim().toUpperCase() === riderId &&
-          String(e.Equipment_Status || '').trim().toUpperCase() === 'ASSIGNED'
+          ['ASSIGNED', 'ISSUED', 'ACTIVE'].includes(String(e.Equipment_Status || '').trim().toUpperCase())
       );
       const helmetAssignment = activeEquipment.find((e: Record<string, unknown>) => String(e.Equipment_Type || '').toUpperCase() === 'HELMET') || null;
       const boxAssignment = activeEquipment.find((e: Record<string, unknown>) => String(e.Equipment_Type || '').toUpperCase() === 'BOX') || null;
