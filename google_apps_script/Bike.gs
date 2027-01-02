@@ -397,7 +397,7 @@ function handleSubmitParkingTransfer_(payload) {
     });
     logActivity_('ADMIN', actor, 'PARKING_TRANSFER', bike.BikeID + ': ' + (fromParking || '—') + ' -> ' + toParking);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'PARKING_TRANSFER', transferId, actor);
+      getOrBumpSyncVersion_('Bikes', 'PARKING_TRANSFER', transferId, actor);
     }
     return jsonOk_('Bike ' + bike.RegistrationNumber + ' transferred to ' + toParking + '.', rec);
   });
@@ -454,7 +454,7 @@ function handleSubmitBikeDamageReport_(payload) {
     }
     logActivity_('ADMIN', actor, 'BIKE_DAMAGE', bike.BikeID + ' (' + rec.Severity + '): ' + areas);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'BIKE_DAMAGE', damageId, actor);
+      getOrBumpSyncVersion_('Bikes', 'BIKE_DAMAGE', damageId, actor);
     }
     return jsonOk_('Damage report ' + damageId + ' recorded for ' + bike.RegistrationNumber + '.', rec);
   });

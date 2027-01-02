@@ -188,6 +188,141 @@ export function getTargetedInvalidationActions(action?: string, moduleName?: str
   return undefined;
 }
 
+export const ACTION_TO_MODULE_MAP: Record<string, string> = {
+  // Chat
+  sendChatMessage: 'Chat_Messages',
+  sendAdminMessage: 'Chat_Messages',
+  markAdminConversationRead: 'Chat_Messages',
+  // Notifications
+  markNotificationRead: 'Notifications',
+  markMechanicNotificationRead: 'Notifications',
+  adminSendAlertNotification: 'Notifications',
+  // Riders
+  registerRider: 'Riders',
+  approveRider: 'Riders',
+  rejectRider: 'Riders',
+  suspendRider: 'Riders',
+  adminAddRider: 'Riders',
+  adminUpdateRider: 'Riders',
+  adminSetRiderAccountStatus: 'Riders',
+  adminLogoutRiderAllDevices: 'Riders',
+  adminForceRiderPasswordReset: 'Riders',
+  adminApprovePasswordResetRequest: 'Riders',
+  riderChangePassword: 'Riders',
+  riderRequestPasswordReset: 'Riders',
+  riderCompletePasswordReset: 'Riders',
+  riderSelfResetPin: 'Riders',
+  updateRiderProfile: 'Riders',
+  uploadProfilePhoto: 'Riders',
+  // Bikes & Assignments
+  addBike: 'Bikes',
+  updateBike: 'Bikes',
+  submitParkingTransfer: 'Bikes',
+  submitBikeDamageReport: 'Bikes',
+  createHandover: 'Handover',
+  createReceiving: 'Receiving',
+  createBikeInspection: 'Bike_Inspections',
+  resolveMaintenance: 'Maintenance_History',
+  // Oil Change
+  submitOilChangeRequest: 'Oil_Change',
+  adminReviewOilRequest: 'Oil_Change',
+  adminVerifyOilCompletion: 'Oil_Change',
+  approveOilChange: 'Oil_Change',
+  rejectOilChange: 'Oil_Change',
+  attachOilChangeFiles: 'Oil_Change',
+  adminAssignOilMechanic: 'Oil_Change',
+  mechanicAcceptOilJob: 'Oil_Change',
+  mechanicStartOilService: 'Oil_Change',
+  mechanicCompleteOilService: 'Oil_Change',
+  addOilBaseline: 'Oil_Baseline_KM',
+  deleteOilBaseline: 'Oil_Baseline_KM',
+  // Mechanics
+  registerMechanic: 'Mechanics',
+  adminApproveMechanic: 'Mechanics',
+  adminCreateMechanic: 'Mechanics',
+  adminToggleMechanicStatus: 'Mechanics',
+  adminResetMechanicPassword: 'Mechanics',
+  mechanicStartDuty: 'Mechanic_Duty',
+  mechanicEndDuty: 'Mechanic_Duty',
+  mechanicCheckIn: 'Mechanic_Attendance',
+  mechanicCheckOut: 'Mechanic_Attendance',
+  mechanicBreakToggle: 'Mechanic_Attendance',
+  mechanicRequestOvertime: 'Mechanic_Overtime',
+  adminReviewMechanicOvertime: 'Mechanic_Overtime',
+  mechanicUpdateJob: 'Mechanic_Jobs',
+  mechanicUpdateJobStatus: 'Mechanic_Jobs',
+  adminAssignMechanicJob: 'Mechanic_Jobs',
+  // Documents & Requests & Penalties
+  uploadDocument: 'Documents',
+  replaceDocument: 'Documents',
+  reviewDocument: 'Documents',
+  bulkUploadDocuments: 'Documents',
+  submitRequest: 'Requests',
+  reviewRequest: 'Requests',
+  createPenalty: 'Penalty_Records',
+  reviewPenalty: 'Penalty_Records',
+  recordPenaltyPayment: 'Penalty_Records',
+  updatePenaltyRecord: 'Penalty_Records',
+  // Parts & Repairs
+  adminSavePart: 'Oil_Change_Parts',
+  adminTogglePartStatus: 'Oil_Change_Parts',
+  submitPartRequest: 'Rider_Part_Requests',
+  riderSubmitPartRequest: 'Rider_Part_Requests',
+  adminReviewRiderPartRequest: 'Rider_Part_Requests',
+  submitRepairRequest: 'Repair_Requests',
+  riderSubmitRepairRequest: 'Repair_Requests',
+  adminReviewRepairRequest: 'Repair_Requests',
+  mechanicSubmitOtherPartRequest: 'Other_Part_Requests',
+  adminReviewOtherPartRequest: 'Other_Part_Requests',
+  // Fines
+  adminCommitFineImport: 'Fine_Records',
+  adminBulkFineAction: 'Fine_Records',
+  adminResolveUnmatchedFine: 'Fine_Records',
+  adminUpdateBlackPoints: 'Fine_Records',
+  adminSaveFineSettings: 'Fine_Records',
+  riderSubmitFinePayment: 'Fine_Payments',
+  adminVerifyFinePayment: 'Fine_Payments',
+  riderSubmitFineDispute: 'Fine_Disputes',
+  adminReviewFineDispute: 'Fine_Disputes',
+  // Emergency & Team & Settings & Admins
+  submitEmergencyAlert: 'Emergency_Alerts',
+  resolveEmergencyAlert: 'Emergency_Alerts',
+  adminSaveTeamContact: 'Team_Contacts',
+  adminDeleteTeamContact: 'Team_Contacts',
+  manageAdminUser: 'Admin_Users',
+  manageDropdowns: 'Projects',
+  updateSettings: 'Settings',
+  updateAppDownload: 'Settings',
+  // Live GPS Tracking
+  riderStartDuty: 'tracking',
+  riderEndDuty: 'tracking',
+  riderUpdateLiveLocation: 'tracking',
+  riderBatchSyncLocations: 'tracking',
+  riderSendHeartbeat: 'tracking',
+  adminAcknowledgeTrackingAlert: 'tracking',
+  adminUpdateTrackingRetentionPolicy: 'tracking',
+  adminRunTrackingHealthSweep: 'tracking',
+  TRACKING_HEALTH_SWEEP: 'tracking',
+};
+
+const ACTION_TO_MODULE_NORMALIZED_MAP: Record<string, string> = Object.fromEntries(
+  Object.entries(ACTION_TO_MODULE_MAP).map(([k, v]) => [k.toLowerCase(), v])
+);
+
+export function inferModuleFromAction(action?: string, fallbackModule = 'general'): string {
+  const clean = String(action || '').trim();
+  if (!clean) return fallbackModule;
+  if (ACTION_TO_MODULE_MAP[clean]) return ACTION_TO_MODULE_MAP[clean];
+  const lower = clean.toLowerCase();
+  if (ACTION_TO_MODULE_NORMALIZED_MAP[lower]) return ACTION_TO_MODULE_NORMALIZED_MAP[lower];
+  if (MODULE_INVALIDATION_NORMALIZED_MAP[lower]) {
+    for (const k of Object.keys(MODULE_INVALIDATION_MAP)) {
+      if (k.toLowerCase() === lower) return k;
+    }
+  }
+  return fallbackModule;
+}
+
 const DROPDOWN_SESSION_PREFIX = 'fledx_ref_cache_v1:';
 const inMemoryReadCache = new Map<string, { value: unknown; expiresAt: number }>();
 

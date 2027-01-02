@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { callFledxApi } from '../services/fledxClient.ts';
 import {
+  DEFAULT_TRACKING_THRESHOLDS,
   formatDubaiTimestamp,
   mergeAndDeduplicateOfflineQueue,
+  resolveAdaptiveIntervalSeconds,
   sanitizeCoordinates,
   shouldMoveTriggerUpdate,
+  type DetailedTrackingStatus,
   type GeoPointInput,
   type GpsPermissionState,
   type RouteSummary,
+  type TrackingThresholds,
 } from '../utils/riderTracking.ts';
 
 export type TrackingBatteryMode = 'BALANCED' | 'HIGH_ACCURACY';
@@ -24,9 +28,17 @@ export interface RiderGpsPointSnapshot {
 export interface UseRiderGpsTrackerResult {
   dutyStatus: 'ON_DUTY' | 'OFF_DUTY';
   gpsPermission: GpsPermissionState;
+  gpsDisabled: boolean;
+  detailedStatus: DetailedTrackingStatus;
+  trackingStatusLabel: string;
+  trackingSetupCompleted: boolean;
+  adaptiveState: 'MOVING' | 'STATIONARY';
+  activeIntervalSeconds: number;
+  thresholds: Required<TrackingThresholds>;
   locationSharingEnabled: boolean;
   setLocationSharingEnabled: (enabled: boolean) => void;
   requestLocationPermission: () => Promise<GpsPermissionState>;
+  completeOneTimeSetup: () => Promise<{ ok: boolean; permission: GpsPermissionState; message: string }>;
   isOnline: boolean;
   isTrackingActive: boolean;
   trackingMode: TrackingBatteryMode;
@@ -56,6 +68,10 @@ function getSharingPrefStorageKey(riderId: string): string {
   return `fledx_gps_sharing_pref_${String(riderId || 'RIDER').trim().toUpperCase()}`;
 }
 
+function getSetupDoneStorageKey(riderId: string): string {
+  return `fledx_gps_setup_done_${String(riderId || 'RIDER').trim().toUpperCase()}`;
+}
+
 function readSharingPref(riderId: string): boolean {
   if (typeof localStorage === 'undefined' || !riderId) return true;
   try {
@@ -70,6 +86,24 @@ function writeSharingPref(riderId: string, val: boolean): void {
   if (typeof localStorage === 'undefined' || !riderId) return;
   try {
     localStorage.setItem(getSharingPrefStorageKey(riderId), val ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readSetupDone(riderId: string): boolean {
+  if (typeof localStorage === 'undefined' || !riderId) return false;
+  try {
+    return localStorage.getItem(getSetupDoneStorageKey(riderId)) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeSetupDone(riderId: string, val: boolean): void {
+  if (typeof localStorage === 'undefined' || !riderId) return;
+  try {
+    localStorage.setItem(getSetupDoneStorageKey(riderId), val ? 'true' : 'false');
   } catch {
     // Ignore storage errors
   }
@@ -126,6 +160,17 @@ export function useRiderGpsTracker(params: {
   const [gpsPermission, setGpsPermission] = useState<GpsPermissionState>(() =>
     typeof navigator !== 'undefined' && 'geolocation' in navigator ? 'PROMPT' : 'UNSUPPORTED'
   );
+  const [gpsDisabled, setGpsDisabled] = useState(false);
+  const [trackingSetupCompleted, setTrackingSetupCompleted] = useState<boolean>(() =>
+    readSetupDone(riderId)
+  );
+  const [thresholds, setThresholds] = useState<Required<TrackingThresholds>>({
+    ...DEFAULT_TRACKING_THRESHOLDS,
+  });
+  const [adaptiveState, setAdaptiveState] = useState<'MOVING' | 'STATIONARY'>('STATIONARY');
+  const [activeIntervalSeconds, setActiveIntervalSeconds] = useState<number>(
+    DEFAULT_TRACKING_THRESHOLDS.stationaryIntervalSeconds
+  );
   const [locationSharingEnabled, setLocationSharingEnabledState] = useState<boolean>(() =>
     readSharingPref(riderId)
   );
@@ -155,21 +200,46 @@ export function useRiderGpsTracker(params: {
   dutyStatusRef.current = dutyStatus;
   const gpsPermissionRef = useRef<GpsPermissionState>(gpsPermission);
   gpsPermissionRef.current = gpsPermission;
+  const gpsDisabledRef = useRef<boolean>(gpsDisabled);
+  gpsDisabledRef.current = gpsDisabled;
+  const thresholdsRef = useRef<Required<TrackingThresholds>>(thresholds);
+  thresholdsRef.current = thresholds;
   const locationSharingEnabledRef = useRef<boolean>(locationSharingEnabled);
   locationSharingEnabledRef.current = locationSharingEnabled;
   const riderIdRef = useRef<string>(riderId);
   riderIdRef.current = riderId;
+  const setupReportedRef = useRef<boolean>(false);
+
+  const mergeThresholds = useCallback((incoming?: Partial<TrackingThresholds> | null) => {
+    if (!incoming) return;
+    setThresholds((prev) => {
+      const next: Required<TrackingThresholds> = {
+        delayedGpsSeconds: Number(incoming.delayedGpsSeconds) || prev.delayedGpsSeconds,
+        offlineHeartbeatSeconds: Number(incoming.offlineHeartbeatSeconds) || prev.offlineHeartbeatSeconds,
+        retentionDays: Number(incoming.retentionDays) || prev.retentionDays,
+        movingIntervalSeconds: Number(incoming.movingIntervalSeconds) || prev.movingIntervalSeconds,
+        stationaryIntervalSeconds: Number(incoming.stationaryIntervalSeconds) || prev.stationaryIntervalSeconds,
+        stopRadiusMeters: Number(incoming.stopRadiusMeters) || prev.stopRadiusMeters,
+        minStopMinutes: Number(incoming.minStopMinutes) || prev.minStopMinutes,
+        maxAccuracyMeters: Number(incoming.maxAccuracyMeters) || prev.maxAccuracyMeters,
+      };
+      thresholdsRef.current = next;
+      return next;
+    });
+  }, []);
 
   const resolveBackgroundMode = useCallback(
     (permOverride?: GpsPermissionState): string => {
       const perm = permOverride || gpsPermissionRef.current;
       if (perm === 'DENIED') return 'PERMISSION_REVOKED';
       if (perm === 'UNSUPPORTED') return 'UNSUPPORTED';
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return 'NETWORK_UNAVAILABLE';
+      if (gpsDisabledRef.current) return 'GPS_OFF';
       if (!locationSharingEnabledRef.current) return 'PAUSED_BY_RIDER';
-      if (dutyStatusRef.current === 'ON_DUTY') {
-        return wakeLockSentinelRef.current ? 'FOREGROUND_AND_WAKE_LOCK' : 'FOREGROUND_WATCH';
+      if (perm === 'GRANTED') {
+        return wakeLockSentinelRef.current ? 'AUTO_TRACKING_WAKE_LOCK' : 'AUTO_BACKGROUND_WATCH';
       }
-      return perm === 'GRANTED' ? 'BACKGROUND_OFF_DUTY_WATCH' : 'PERMISSION_PENDING';
+      return 'PERMISSION_PENDING';
     },
     []
   );
@@ -199,7 +269,8 @@ export function useRiderGpsTracker(params: {
       !wakeLockSupported ||
       typeof document === 'undefined' ||
       document.visibilityState !== 'visible' ||
-      dutyStatusRef.current !== 'ON_DUTY'
+      gpsPermissionRef.current !== 'GRANTED' ||
+      !locationSharingEnabledRef.current
     ) {
       return;
     }
@@ -256,7 +327,7 @@ export function useRiderGpsTracker(params: {
   }, [enabled]);
 
   const sendHeartbeat = useCallback(
-    async (permOverride?: GpsPermissionState, errOverride?: string) => {
+    async (permOverride?: GpsPermissionState, errOverride?: string, modeOverride?: string) => {
       if (!enabled || !riderIdRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
       const perm = permOverride || gpsPermissionRef.current;
       const queueLen = readOfflineQueue(riderIdRef.current).length;
@@ -267,7 +338,7 @@ export function useRiderGpsTracker(params: {
             gpsPermission: perm,
             platform: detectPlatformLabel(),
             wakeLockSupported,
-            backgroundMode: resolveBackgroundMode(perm),
+            backgroundMode: modeOverride || resolveBackgroundMode(perm),
             pendingOfflineCount: queueLen,
             errorMessage: errOverride || '',
           },
@@ -291,7 +362,7 @@ export function useRiderGpsTracker(params: {
       if (!next) {
         stopWatch();
         setLastSyncMessage('Location sharing paused by rider.');
-        void sendHeartbeat(gpsPermissionRef.current, 'Location sharing paused by rider');
+        void sendHeartbeat(gpsPermissionRef.current, 'Location sharing paused by rider', 'PAUSED_BY_RIDER');
       } else {
         setErrorMessage('');
         void sendHeartbeat(gpsPermissionRef.current, '');
@@ -304,6 +375,8 @@ export function useRiderGpsTracker(params: {
     async (pos: GeolocationPosition, forceImmediate = false) => {
       setGpsPermission('GRANTED');
       gpsPermissionRef.current = 'GRANTED';
+      setGpsDisabled(false);
+      gpsDisabledRef.current = false;
       setErrorMessage('');
 
       const clean = sanitizeCoordinates({
@@ -329,15 +402,16 @@ export function useRiderGpsTracker(params: {
       };
       setLastPoint(snapshot);
 
-      const isOnDuty = dutyStatusRef.current === 'ON_DUTY';
-      const minIntervalMs = isOnDuty
-        ? trackingMode === 'HIGH_ACCURACY'
-          ? 10_000
-          : 15_000
-        : trackingMode === 'HIGH_ACCURACY'
-        ? 20_000
-        : 35_000;
-      const minDistanceM = isOnDuty ? (trackingMode === 'HIGH_ACCURACY' ? 12 : 20) : 30;
+      const adaptive = resolveAdaptiveIntervalSeconds(clean.speedKmh, thresholdsRef.current);
+      const adaptiveIntervalSec = adaptive.intervalSeconds;
+      const isMoving = adaptive.state === 'MOVING';
+      setAdaptiveState(adaptive.state);
+      const effectiveSec =
+        trackingMode === 'HIGH_ACCURACY' ? Math.max(10, Math.round(adaptiveIntervalSec * 0.6)) : adaptiveIntervalSec;
+      setActiveIntervalSeconds(effectiveSec);
+
+      const minIntervalMs = effectiveSec * 1000;
+      const minDistanceM = isMoving ? (trackingMode === 'HIGH_ACCURACY' ? 12 : 20) : 35;
 
       if (
         !forceImmediate &&
@@ -364,7 +438,7 @@ export function useRiderGpsTracker(params: {
         speedKmh: clean.speedKmh,
         heading: clean.heading,
         timestamp: tsStr,
-        pointType: isOnDuty ? 'TRACK' : 'BACKGROUND_TRACK',
+        pointType: isMoving ? 'TRACK' : 'BACKGROUND_TRACK',
       };
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -374,7 +448,7 @@ export function useRiderGpsTracker(params: {
       }
 
       try {
-        const res = await callFledxApi(
+        const res = await callFledxApi<{ thresholds?: Partial<TrackingThresholds> }>(
           'riderUpdateLiveLocation',
           {
             latitude: clean.latitude,
@@ -393,8 +467,9 @@ export function useRiderGpsTracker(params: {
           'rider'
         );
         if (res.success) {
+          if (res.data?.thresholds) mergeThresholds(res.data.thresholds);
           setLastSyncMessage(
-            `${isOnDuty ? 'Live duty GPS' : 'Off-duty background GPS'} synced at ${tsStr}`
+            `Automatic GPS synced (${isMoving ? 'Moving' : 'Stationary'} · ~${adaptiveIntervalSec}s) at ${tsStr}`
           );
           setLastHeartbeatAt(formatDubaiTimestamp());
           if (readOfflineQueue(riderIdRef.current).length > 0) {
@@ -407,7 +482,7 @@ export function useRiderGpsTracker(params: {
         enqueueOfflinePoint({ ...pointPayload, pointType: 'OFFLINE_SYNC' });
       }
     },
-    [enqueueOfflinePoint, flushOfflineQueue, resolveBackgroundMode, trackingMode]
+    [enqueueOfflinePoint, flushOfflineQueue, mergeThresholds, resolveBackgroundMode, trackingMode]
   );
 
   const startWatch = useCallback(() => {
@@ -418,7 +493,7 @@ export function useRiderGpsTracker(params: {
       return;
     }
     stopWatch();
-    const isHighAccuracy = dutyStatusRef.current === 'ON_DUTY' || trackingMode === 'HIGH_ACCURACY';
+    const isHighAccuracy = trackingMode === 'HIGH_ACCURACY' || adaptiveState === 'MOVING';
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         void handlePositionFix(pos, false);
@@ -427,21 +502,24 @@ export function useRiderGpsTracker(params: {
         if (err.code === 1) {
           setGpsPermission('DENIED');
           gpsPermissionRef.current = 'DENIED';
-          setErrorMessage('Location permission denied. Enable Location access in browser/phone settings.');
-          void sendHeartbeat('DENIED', 'Geolocation permission denied');
+          setErrorMessage('GPS permission revoked. Enable Location in browser/phone settings.');
+          void sendHeartbeat('DENIED', 'Geolocation permission denied', 'PERMISSION_REVOKED');
         } else if (err.code === 2) {
-          setErrorMessage('GPS signal temporarily unavailable. Retrying automatically.');
+          setGpsDisabled(true);
+          gpsDisabledRef.current = true;
+          setErrorMessage('Device GPS / Location Services appear turned off or unavailable.');
+          void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
         } else if (err.code === 3) {
           setErrorMessage('GPS fix timed out. Waiting for clearer satellite/network signal.');
         }
       },
       {
         enableHighAccuracy: isHighAccuracy,
-        maximumAge: isHighAccuracy ? 5000 : 20000,
+        maximumAge: isHighAccuracy ? 5000 : 25000,
         timeout: 15000,
       }
     );
-  }, [handlePositionFix, sendHeartbeat, stopWatch, trackingMode]);
+  }, [adaptiveState, handlePositionFix, sendHeartbeat, stopWatch, trackingMode]);
 
   const getQuickPosition = useCallback((): Promise<GeolocationPosition | null> => {
     return new Promise((resolve) => {
@@ -455,48 +533,133 @@ export function useRiderGpsTracker(params: {
         (pos) => {
           setGpsPermission('GRANTED');
           gpsPermissionRef.current = 'GRANTED';
+          setGpsDisabled(false);
+          gpsDisabledRef.current = false;
           resolve(pos);
         },
         (err) => {
           if (err.code === 1) {
             setGpsPermission('DENIED');
             gpsPermissionRef.current = 'DENIED';
+          } else if (err.code === 2) {
+            setGpsDisabled(true);
+            gpsDisabledRef.current = true;
           }
           resolve(null);
         },
         {
           enableHighAccuracy: true,
           maximumAge: 10000,
-          timeout: 8000,
+          timeout: 10000,
         }
       );
     });
   }, []);
 
-  const requestLocationPermission = useCallback(async (): Promise<GpsPermissionState> => {
+  const reportSetupComplete = useCallback(
+    async (perm: GpsPermissionState, pos: GeolocationPosition | null): Promise<{ ok: boolean; message: string }> => {
+      if (!enabled || !riderIdRef.current) {
+        return { ok: true, message: 'Setup saved locally.' };
+      }
+      const coordPayload = pos
+        ? sanitizeCoordinates({
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy: pos.coords.accuracy,
+            speed: pos.coords.speed,
+            speedUnit: 'mps',
+            heading: pos.coords.heading,
+          })
+        : null;
+      const nowStr = formatDubaiTimestamp();
+      try {
+        const res = await callFledxApi<{ thresholds?: Partial<TrackingThresholds> }>(
+          'riderCompleteTrackingSetup',
+          {
+            ...(coordPayload?.ok
+              ? {
+                  latitude: coordPayload.latitude,
+                  longitude: coordPayload.longitude,
+                  accuracy: coordPayload.accuracyM,
+                  speed: coordPayload.speedKmh,
+                  speedUnit: 'kmh',
+                  heading: coordPayload.heading,
+                  timestamp: nowStr,
+                }
+              : {}),
+            gpsPermission: perm,
+            platform: detectPlatformLabel(),
+            trackingMode,
+            wakeLockSupported,
+            backgroundMode: perm === 'GRANTED' ? 'AUTO_BACKGROUND_WATCH' : 'PERMISSION_REVOKED',
+          },
+          'rider'
+        );
+        if (res.success && res.data?.thresholds) {
+          mergeThresholds(res.data.thresholds);
+        }
+        return {
+          ok: Boolean(res.success),
+          message: res.message || 'Tracking setup saved.',
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          message: e instanceof Error ? e.message : 'Unable to save setup.',
+        };
+      }
+    },
+    [enabled, mergeThresholds, trackingMode, wakeLockSupported]
+  );
+
+  const completeOneTimeSetup = useCallback(async (): Promise<{
+    ok: boolean;
+    permission: GpsPermissionState;
+    message: string;
+  }> => {
+    setActionPending(true);
     setErrorMessage('');
     setLocationSharingEnabledState(true);
     locationSharingEnabledRef.current = true;
     writeSharingPref(riderIdRef.current, true);
+    try {
+      const pos = await getQuickPosition();
+      const perm: GpsPermissionState = pos ? 'GRANTED' : gpsPermissionRef.current;
+      writeSetupDone(riderIdRef.current, true);
+      setTrackingSetupCompleted(true);
+      setupReportedRef.current = true;
 
-    const pos = await getQuickPosition();
-    if (pos) {
-      await handlePositionFix(pos, true);
-      startWatch();
-      return 'GRANTED';
+      if (pos) {
+        await handlePositionFix(pos, true);
+        startWatch();
+      }
+      const res = await reportSetupComplete(perm, pos);
+      return {
+        ok: perm === 'GRANTED' && res.ok,
+        permission: perm,
+        message:
+          perm === 'GRANTED'
+            ? 'Automatic location tracking is now active.'
+            : perm === 'DENIED'
+            ? 'Location permission denied. Enable it in phone/browser settings to activate automatic tracking.'
+            : 'Setup recorded. Ensure GPS is enabled on your device.',
+      };
+    } finally {
+      setActionPending(false);
     }
-    const nextPerm = gpsPermissionRef.current;
-    if (nextPerm === 'DENIED') {
+  }, [getQuickPosition, handlePositionFix, reportSetupComplete, startWatch]);
+
+  const requestLocationPermission = useCallback(async (): Promise<GpsPermissionState> => {
+    const out = await completeOneTimeSetup();
+    if (out.permission === 'DENIED') {
       setErrorMessage('Location permission denied. Allow Location access in your browser/phone settings.');
-      void sendHeartbeat('DENIED', 'Geolocation permission denied');
-    } else if (nextPerm === 'UNSUPPORTED') {
+    } else if (out.permission === 'UNSUPPORTED') {
       setErrorMessage('Geolocation is unsupported on this device/browser.');
-      void sendHeartbeat('UNSUPPORTED', 'Geolocation unsupported');
-    } else {
+    } else if (out.permission !== 'GRANTED') {
       setErrorMessage('Could not obtain a GPS fix yet. Check device GPS & retry.');
     }
-    return nextPerm;
-  }, [getQuickPosition, handlePositionFix, sendHeartbeat, startWatch]);
+    return out.permission;
+  }, [completeOneTimeSetup]);
 
   const refreshState = useCallback(async () => {
     if (!enabled || !riderId) return;
@@ -507,6 +670,7 @@ export function useRiderGpsTracker(params: {
         liveLocation?: Record<string, any> | null;
         deviceStatus?: Record<string, any> | null;
         todayRouteSummary?: RouteSummary | null;
+        thresholds?: Partial<TrackingThresholds>;
       }>('riderGetMyTrackingState', {}, 'rider');
 
       if (res.success && res.data) {
@@ -514,6 +678,7 @@ export function useRiderGpsTracker(params: {
         setDutyStatus(nextDuty);
         dutyStatusRef.current = nextDuty;
         if (res.data.todayRouteSummary) setTodayRouteSummary(res.data.todayRouteSummary);
+        if (res.data.thresholds) mergeThresholds(res.data.thresholds);
 
         const ll = res.data.liveLocation;
         if (ll && ll.Latitude && ll.Longitude) {
@@ -534,159 +699,28 @@ export function useRiderGpsTracker(params: {
         if (dev?.Last_Heartbeat) {
           setLastHeartbeatAt(String(dev.Last_Heartbeat));
         }
+        if (String(dev?.GPS_Permission_Status || '').toUpperCase() === 'GRANTED') {
+          writeSetupDone(riderId, true);
+          setTrackingSetupCompleted(true);
+        }
       }
     } catch {
       // Non-fatal startup fallback
     } finally {
       setLoadingState(false);
     }
-  }, [enabled, riderId]);
+  }, [enabled, mergeThresholds, riderId]);
 
   const startDuty = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
-    if (!enabled) return { ok: false, message: 'Sign in required.' };
-    setActionPending(true);
-    setErrorMessage('');
-    try {
-      const pos = await getQuickPosition();
-      const coordPayload = pos
-        ? sanitizeCoordinates({
-            latitude: pos.coords.latitude,
-            longitude: pos.coords.longitude,
-            accuracy: pos.coords.accuracy,
-            speed: pos.coords.speed,
-            speedUnit: 'mps',
-            heading: pos.coords.heading,
-          })
-        : null;
-
-      const effectivePerm: GpsPermissionState = pos ? 'GRANTED' : gpsPermissionRef.current;
-      const nowStr = formatDubaiTimestamp();
-
-      const res = await callFledxApi(
-        'riderStartDuty',
-        {
-          ...(coordPayload?.ok
-            ? {
-                latitude: coordPayload.latitude,
-                longitude: coordPayload.longitude,
-                accuracy: coordPayload.accuracyM,
-                speed: coordPayload.speedKmh,
-                speedUnit: 'kmh',
-                heading: coordPayload.heading,
-                timestamp: nowStr,
-              }
-            : {}),
-          gpsPermission: effectivePerm,
-          platform: detectPlatformLabel(),
-          trackingMode,
-          wakeLockSupported,
-          backgroundMode: wakeLockSupported ? 'FOREGROUND_AND_WAKE_LOCK' : 'FOREGROUND_WATCH',
-        },
-        'rider'
-      );
-
-      if (res.success) {
-        setDutyStatus('ON_DUTY');
-        dutyStatusRef.current = 'ON_DUTY';
-        if (coordPayload?.ok) {
-          setLastPoint({
-            latitude: coordPayload.latitude,
-            longitude: coordPayload.longitude,
-            accuracyM: coordPayload.accuracyM,
-            speedKmh: coordPayload.speedKmh,
-            heading: coordPayload.heading,
-            timestamp: nowStr,
-          });
-          lastDispatchedRef.current = {
-            latitude: coordPayload.latitude,
-            longitude: coordPayload.longitude,
-            timestampMs: Date.now(),
-          };
-        }
-        if (locationSharingEnabledRef.current && effectivePerm === 'GRANTED') {
-          startWatch();
-        }
-        void acquireWakeLock();
-        setLastHeartbeatAt(nowStr);
-        setLastSyncMessage(`Duty started on ${bikeNumber || 'assigned bike'} at ${nowStr}`);
-        return { ok: true, message: res.message || 'Duty started and live tracking enabled.' };
-      }
-
-      setErrorMessage(res.message || 'Failed to start duty.');
-      return { ok: false, message: res.message || 'Failed to start duty.' };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Unable to start duty.';
-      setErrorMessage(msg);
-      return { ok: false, message: msg };
-    } finally {
-      setActionPending(false);
-    }
-  }, [acquireWakeLock, bikeNumber, enabled, getQuickPosition, startWatch, trackingMode, wakeLockSupported]);
+    // Legacy compatibility wrapper — Duty Start UI is removed in favor of automatic tracking.
+    const out = await completeOneTimeSetup();
+    return { ok: out.ok, message: out.message };
+  }, [completeOneTimeSetup]);
 
   const endDuty = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
-    if (!enabled) return { ok: false, message: 'Sign in required.' };
-    setActionPending(true);
-    try {
-      await releaseWakeLock();
-      await flushOfflineQueue();
-
-      const pos = await getQuickPosition();
-      const coordPayload = pos
-        ? sanitizeCoordinates({
-            latitude: pos.coords.latitude,
-            longitude: pos.coords.longitude,
-            accuracy: pos.coords.accuracy,
-            speed: 0,
-            speedUnit: 'kmh',
-            heading: pos.coords.heading,
-          })
-        : null;
-
-      const effectivePerm = pos ? 'GRANTED' : gpsPermissionRef.current;
-      const nowStr = formatDubaiTimestamp();
-      const res = await callFledxApi(
-        'riderEndDuty',
-        {
-          ...(coordPayload?.ok
-            ? {
-                latitude: coordPayload.latitude,
-                longitude: coordPayload.longitude,
-                accuracy: coordPayload.accuracyM,
-                heading: coordPayload.heading,
-                timestamp: nowStr,
-              }
-            : {}),
-          gpsPermission: effectivePerm,
-          backgroundMode:
-            effectivePerm === 'GRANTED' && locationSharingEnabledRef.current
-              ? 'BACKGROUND_OFF_DUTY_WATCH'
-              : 'PERMISSION_PENDING',
-        },
-        'rider'
-      );
-
-      if (res.success) {
-        setDutyStatus('OFF_DUTY');
-        dutyStatusRef.current = 'OFF_DUTY';
-        setLastSyncMessage(
-          effectivePerm === 'GRANTED' && locationSharingEnabledRef.current
-            ? `Duty ended at ${nowStr}; battery-friendly background location sharing continues.`
-            : `Duty ended at ${nowStr}.`
-        );
-        setErrorMessage('');
-        return {
-          ok: true,
-          message: res.message || 'Duty ended; location status decoupled based on GPS permission.',
-        };
-      }
-      return { ok: false, message: res.message || 'Failed to end duty.' };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Unable to end duty.';
-      return { ok: false, message: msg };
-    } finally {
-      setActionPending(false);
-    }
-  }, [enabled, flushOfflineQueue, getQuickPosition, releaseWakeLock]);
+    // Legacy compatibility wrapper — automatic location tracking stays active while permission is granted.
+    return { ok: true, message: 'Automatic tracking remains active while permission is granted.' };
+  }, []);
 
   const captureSingleFix = useCallback(async () => {
     const pos = await getQuickPosition();
@@ -694,21 +728,26 @@ export function useRiderGpsTracker(params: {
       await handlePositionFix(pos, true);
     } else if (gpsPermissionRef.current === 'DENIED') {
       setErrorMessage('GPS permission is blocked. Enable Location in device/browser settings.');
-      void sendHeartbeat('DENIED', 'Geolocation permission blocked');
+      void sendHeartbeat('DENIED', 'Geolocation permission blocked', 'PERMISSION_REVOKED');
+    } else if (gpsDisabledRef.current) {
+      setErrorMessage('Device GPS / Location Services are turned off.');
+      void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
     } else {
       setErrorMessage('Could not obtain a GPS fix right now.');
     }
   }, [getQuickPosition, handlePositionFix, sendHeartbeat]);
 
-  // Sync per-rider sharing pref and offline queue on rider switch
+  // Sync per-rider sharing pref, setup flag, and offline queue on rider switch
   useEffect(() => {
     const pref = readSharingPref(riderId);
     setLocationSharingEnabledState(pref);
     locationSharingEnabledRef.current = pref;
+    setTrackingSetupCompleted(readSetupDone(riderId));
     setPendingOfflineCount(readOfflineQueue(riderId).length);
+    setupReportedRef.current = false;
   }, [riderId]);
 
-  // Monitor browser Geolocation Permissions API
+  // Monitor browser Geolocation Permissions API (never repeatedly prompts!)
   useEffect(() => {
     if (!enabled || typeof navigator === 'undefined') return;
 
@@ -725,12 +764,32 @@ export function useRiderGpsTracker(params: {
           const initialPerm = mapState(status.state);
           setGpsPermission(initialPerm);
           gpsPermissionRef.current = initialPerm;
-          void sendHeartbeat(initialPerm, initialPerm === 'DENIED' ? 'Location permission denied' : '');
+          if (initialPerm === 'GRANTED') {
+            writeSetupDone(riderId, true);
+            setTrackingSetupCompleted(true);
+            if (!setupReportedRef.current) {
+              setupReportedRef.current = true;
+              void sendHeartbeat('GRANTED', '');
+            }
+          } else if (initialPerm === 'DENIED') {
+            void sendHeartbeat('DENIED', 'Location permission revoked', 'PERMISSION_REVOKED');
+          }
           status.onchange = () => {
             const next = mapState(status.state);
             setGpsPermission(next);
             gpsPermissionRef.current = next;
-            void sendHeartbeat(next, next === 'DENIED' ? 'Location permission denied' : '');
+            if (next === 'GRANTED') {
+              writeSetupDone(riderId, true);
+              setTrackingSetupCompleted(true);
+              setGpsDisabled(false);
+              gpsDisabledRef.current = false;
+              void captureSingleFix();
+              startWatch();
+              void sendHeartbeat('GRANTED', '');
+            } else if (next === 'DENIED') {
+              stopWatch();
+              void sendHeartbeat('DENIED', 'Location permission revoked', 'PERMISSION_REVOKED');
+            }
           };
         })
         .catch(() => {});
@@ -740,9 +799,9 @@ export function useRiderGpsTracker(params: {
       cancelled = true;
       if (permStatus) permStatus.onchange = null;
     };
-  }, [enabled, riderId, sendHeartbeat]);
+  }, [captureSingleFix, enabled, riderId, sendHeartbeat, startWatch, stopWatch]);
 
-  // Hydrate initial duty/tracking state from backend on login
+  // Hydrate initial tracking state from backend on login
   useEffect(() => {
     if (!enabled || !riderId) {
       stopWatch();
@@ -752,7 +811,8 @@ export function useRiderGpsTracker(params: {
     void refreshState();
   }, [enabled, refreshState, releaseWakeLock, riderId, stopWatch]);
 
-  // Duty-independent background & foreground GPS watch whenever permission is granted
+  // Automatic silent background & foreground GPS watch whenever permission is GRANTED.
+  // Never repeatedly triggers permission prompt if rider already completed setup or denied.
   useEffect(() => {
     if (!enabled || !riderId || !locationSharingEnabled) {
       stopWatch();
@@ -766,31 +826,16 @@ export function useRiderGpsTracker(params: {
     }
 
     if (gpsPermission === 'GRANTED') {
-      // Immediate quick fix on mount / state transition + continuous watch across ON_DUTY and OFF_DUTY
       void captureSingleFix();
       startWatch();
-    } else if (gpsPermission === 'PROMPT') {
-      // Trigger genuine browser prompt automatically when rider logged in and consent pref is enabled
-      void captureSingleFix().then(() => {
-        if (gpsPermissionRef.current === 'GRANTED' && locationSharingEnabledRef.current) {
-          startWatch();
-        }
-      });
-    }
-
-    if (dutyStatus === 'ON_DUTY') {
       void acquireWakeLock();
-    } else {
-      void releaseWakeLock();
     }
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        if (dutyStatusRef.current === 'ON_DUTY') {
-          void acquireWakeLock();
-        }
-        void sendHeartbeat();
         if (gpsPermissionRef.current === 'GRANTED' && locationSharingEnabledRef.current) {
+          void acquireWakeLock();
+          void sendHeartbeat();
           void captureSingleFix();
         }
       }
@@ -804,7 +849,6 @@ export function useRiderGpsTracker(params: {
   }, [
     acquireWakeLock,
     captureSingleFix,
-    dutyStatus,
     enabled,
     gpsPermission,
     locationSharingEnabled,
@@ -821,7 +865,7 @@ export function useRiderGpsTracker(params: {
 
     const onOnline = () => {
       setIsOnline(true);
-      void flushOfflineQueue().then(() => sendHeartbeat());
+      void flushOfflineQueue().then(() => sendHeartbeat(gpsPermissionRef.current, ''));
     };
     const onOffline = () => {
       setIsOnline(false);
@@ -841,15 +885,52 @@ export function useRiderGpsTracker(params: {
     };
   }, [enabled, flushOfflineQueue, riderId, sendHeartbeat]);
 
+  const detailedStatus: DetailedTrackingStatus = !isOnline
+    ? 'NETWORK_UNAVAILABLE'
+    : gpsPermission === 'DENIED'
+    ? 'GPS_PERMISSION_REVOKED'
+    : gpsPermission === 'UNSUPPORTED' || gpsDisabled
+    ? 'GPS_DISABLED'
+    : gpsPermission !== 'GRANTED'
+    ? 'TRACKING_SETUP_REQUIRED'
+    : !locationSharingEnabled
+    ? 'LAST_KNOWN_LOCATION'
+    : lastPoint
+    ? 'LOCATION_UPDATING'
+    : 'LOCATION_DELAYED';
+
+  const trackingStatusLabel =
+    detailedStatus === 'LOCATION_UPDATING'
+      ? 'Location Updating'
+      : detailedStatus === 'LOCATION_DELAYED'
+      ? 'Location Delayed'
+      : detailedStatus === 'GPS_PERMISSION_REVOKED'
+      ? 'GPS Permission Revoked'
+      : detailedStatus === 'GPS_DISABLED'
+      ? 'GPS Disabled'
+      : detailedStatus === 'NETWORK_UNAVAILABLE'
+      ? 'Network Unavailable'
+      : detailedStatus === 'LAST_KNOWN_LOCATION'
+      ? 'Last Known Location'
+      : 'Tracking Setup Required';
+
   return {
     dutyStatus,
     gpsPermission,
+    gpsDisabled,
+    detailedStatus,
+    trackingStatusLabel,
+    trackingSetupCompleted,
+    adaptiveState,
+    activeIntervalSeconds,
+    thresholds,
     locationSharingEnabled,
     setLocationSharingEnabled,
     requestLocationPermission,
+    completeOneTimeSetup,
     isOnline,
     isTrackingActive:
-      enabled && locationSharingEnabled && gpsPermission === 'GRANTED',
+      enabled && locationSharingEnabled && gpsPermission === 'GRANTED' && !gpsDisabled && isOnline,
     trackingMode,
     setTrackingMode,
     wakeLockActive,

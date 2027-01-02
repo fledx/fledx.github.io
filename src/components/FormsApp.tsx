@@ -405,7 +405,29 @@ export default function FormsApp() {
   }, [operator]);
 
   const formsPolling = useActivePolling(() => loadFormsData(true), Boolean(operator));
-  useRealtimeSync(() => loadFormsData(true), Boolean(operator));
+  useRealtimeSync((evt) => {
+    const evtMod = String(evt?.module || '').trim().toLowerCase();
+    if (evtMod && evtMod !== 'general' && evtMod !== 'system' && evtMod !== 'all') {
+      const relevant = new Set([
+        'riders',
+        'bikes',
+        'handover',
+        'receiving',
+        'live_assigned_bikes',
+        'bike_inspections',
+        'maintenance_history',
+        'parking_transfers',
+        'bike_damage',
+        'projects',
+        'bike_brands',
+        'bike_owners',
+        'work_locations',
+        'settings',
+      ]);
+      if (!relevant.has(evtMod)) return;
+    }
+    return loadFormsData(true);
+  }, Boolean(operator));
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();

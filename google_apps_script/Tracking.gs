@@ -52,10 +52,20 @@ function getTrackingThresholdsGas_() {
   var delayed = Number(m.TRACKING_DELAYED_GPS_SECONDS);
   var offline = Number(m.TRACKING_OFFLINE_HEARTBEAT_SECONDS);
   var ret = Number(m.TRACKING_RETENTION_DAYS);
+  var moving = Number(m.TRACKING_MOVING_INTERVAL_SECONDS);
+  var stationary = Number(m.TRACKING_STATIONARY_INTERVAL_SECONDS);
+  var stopRad = Number(m.TRACKING_STOP_RADIUS_METERS);
+  var minStop = Number(m.TRACKING_MIN_STOP_MINUTES);
+  var maxAcc = Number(m.TRACKING_MAX_ACCURACY_METERS);
   return {
     delayedGpsSeconds: isFinite(delayed) && delayed >= 30 ? Math.min(3600, Math.round(delayed)) : 120,
     offlineHeartbeatSeconds: isFinite(offline) && offline >= 60 ? Math.min(7200, Math.round(offline)) : 300,
-    retentionDays: isFinite(ret) && ret >= 1 ? Math.min(365, Math.round(ret)) : 30
+    retentionDays: isFinite(ret) && ret >= 1 ? Math.min(365, Math.round(ret)) : 30,
+    movingIntervalSeconds: isFinite(moving) && moving >= 10 ? Math.min(120, Math.round(moving)) : 20,
+    stationaryIntervalSeconds: isFinite(stationary) && stationary >= 30 ? Math.min(600, Math.round(stationary)) : 90,
+    stopRadiusMeters: isFinite(stopRad) && stopRad >= 10 ? Math.min(250, Math.round(stopRad)) : 35,
+    minStopMinutes: isFinite(minStop) && minStop >= 1 ? Math.min(120, Math.round(minStop)) : 3,
+    maxAccuracyMeters: isFinite(maxAcc) && maxAcc >= 10 ? Math.min(500, Math.round(maxAcc)) : 60
   };
 }
 
@@ -160,11 +170,12 @@ function sanitizeGpsCoordsGas_(payload) {
 }
 
 function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
-  var dutyStatus = String((liveRow && liveRow.Duty_Status) || (devRow && devRow.Duty_Status) || 'OFF_DUTY').trim().toUpperCase();
   var gpsPerm = String((devRow && devRow.GPS_Permission_Status) || 'UNKNOWN').trim().toUpperCase();
   var onlineRaw = String((devRow && devRow.Online_Status) || '').trim().toUpperCase();
   var explicitStatus = String((devRow && devRow.Device_Status) || (liveRow && liveRow.Device_Status) || '').trim().toUpperCase();
   var pushStatus = String((devRow && devRow.Push_Token_Status) || 'UNKNOWN').trim().toUpperCase();
+  var bgMode = String((devRow && devRow.Background_Mode) || '').trim().toUpperCase();
+  var errMsg = String((devRow && devRow.Last_Error_Message) || '').trim().toUpperCase();
 
   var gpsMs = parseTrackingMsGas_((liveRow && liveRow.Location_Timestamp) || (devRow && devRow.Last_GPS_Update));
   var hbMs = parseTrackingMsGas_((devRow && devRow.Last_Heartbeat) || (liveRow && liveRow.Last_Heartbeat));
@@ -179,8 +190,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'RED',
       deviceStatus: 'MAYBE_UNINSTALLED',
-      label: 'Unavailable · Possible Uninstall',
-      statusReason: 'Push token invalidated and heartbeat unavailable.',
+      detailedStatus: 'DEVICE_UNREACHABLE',
+      label: 'Device Unreachable',
+      statusReason: 'Push token invalidated and device heartbeat unavailable.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -192,13 +204,26 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
   var hbExpired = hbAge === null || hbAge > thresholds.offlineHeartbeatSeconds;
   var explicitlyOffline = onlineRaw === 'OFFLINE' || (onlineRaw !== 'ONLINE' && (explicitStatus === 'OFFLINE' || explicitStatus === 'UNREACHABLE'));
   if (explicitlyOffline || (hbExpired && (gpsAge === null || gpsAge > thresholds.offlineHeartbeatSeconds))) {
+    if (hasCoord && gpsAge !== null) {
+      return {
+        color: 'RED',
+        deviceStatus: 'OFFLINE',
+        detailedStatus: 'LAST_KNOWN_LOCATION',
+        label: 'Last Known Location',
+        statusReason: 'Device offline or background paused. Showing last recorded GPS position (' + gpsAge + 's ago).',
+        gpsAgeSeconds: gpsAge,
+        heartbeatAgeSeconds: hbAge,
+        isUpdating: false,
+        locationAvailable: true,
+        uninstallSuspected: uninstallSuspected
+      };
+    }
     return {
       color: 'RED',
-      deviceStatus: dutyStatus === 'ON_DUTY' ? 'UNREACHABLE' : 'OFFLINE',
-      label: dutyStatus === 'ON_DUTY' ? 'Unavailable · Offline / Unreachable' : 'Offline · Location Unavailable',
-      statusReason: dutyStatus === 'ON_DUTY'
-        ? 'On duty, but rider phone is offline, force-stopped, or heartbeat timed out.'
-        : 'Rider phone offline, force-stopped, or app closed.',
+      deviceStatus: 'UNREACHABLE',
+      detailedStatus: hbMs === 0 ? 'TRACKING_SETUP_REQUIRED' : 'DEVICE_UNREACHABLE',
+      label: hbMs === 0 ? 'Tracking Setup Required' : 'Device Unreachable',
+      statusReason: hbMs === 0 ? 'Rider has not completed initial location permission setup yet.' : 'Device is offline, force-stopped, or heartbeat timed out.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -211,10 +236,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: gpsPerm === 'UNSUPPORTED' ? 'Location Unavailable (Unsupported)' : 'Location Unavailable (Permission Denied)',
-      statusReason: gpsPerm === 'UNSUPPORTED'
-        ? 'Device does not support GPS geolocation.'
-        : 'App online, but location permission was denied or revoked.',
+      detailedStatus: gpsPerm === 'UNSUPPORTED' ? 'GPS_DISABLED' : 'GPS_PERMISSION_REVOKED',
+      label: gpsPerm === 'UNSUPPORTED' ? 'GPS Disabled' : 'GPS Permission Revoked',
+      statusReason: gpsPerm === 'UNSUPPORTED' ? 'Device does not support GPS geolocation.' : 'Location permission was denied or revoked in device/browser settings.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -223,29 +247,32 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     };
   }
 
-  if (dutyStatus === 'ON_DUTY') {
-    if (!hasCoord || gpsAge === null || gpsAge > thresholds.delayedGpsSeconds) {
-      return {
-        color: 'YELLOW',
-        deviceStatus: 'DELAYED',
-        label: 'GPS Update Delayed',
-        statusReason: gpsAge === null ? 'Waiting for first valid GPS fix.' : ('Last fix ' + gpsAge + 's ago.'),
-        gpsAgeSeconds: gpsAge,
-        heartbeatAgeSeconds: hbAge,
-        isUpdating: false,
-        locationAvailable: Boolean(hasCoord),
-        uninstallSuspected: uninstallSuspected
-      };
-    }
+  if (bgMode === 'GPS_OFF' || bgMode === 'GPS_DISABLED' || errMsg.indexOf('GPS_DISABLED') !== -1 || errMsg.indexOf('LOCATION SERVICES OFF') !== -1) {
     return {
-      color: 'GREEN',
-      deviceStatus: 'ONLINE',
-      label: 'Online & Live',
-      statusReason: 'Active duty with fresh live GPS updates.',
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      detailedStatus: 'GPS_DISABLED',
+      label: 'GPS Disabled',
+      statusReason: 'Device GPS / Location Services are switched off.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
-      isUpdating: true,
-      locationAvailable: true,
+      isUpdating: false,
+      locationAvailable: hasCoord,
+      uninstallSuspected: uninstallSuspected
+    };
+  }
+
+  if (bgMode === 'NETWORK_UNAVAILABLE' || errMsg.indexOf('NETWORK_UNAVAILABLE') !== -1 || errMsg.indexOf('OFFLINE') !== -1) {
+    return {
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      detailedStatus: 'NETWORK_UNAVAILABLE',
+      label: 'Network Unavailable',
+      statusReason: 'Device lost internet connectivity; queuing GPS points locally.',
+      gpsAgeSeconds: gpsAge,
+      heartbeatAgeSeconds: hbAge,
+      isUpdating: false,
+      locationAvailable: hasCoord,
       uninstallSuspected: uninstallSuspected
     };
   }
@@ -254,8 +281,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'GREEN',
       deviceStatus: 'ONLINE',
-      label: 'Online & Live (Off Duty)',
-      statusReason: 'App online with permission granted; live GPS active while Off Duty.',
+      detailedStatus: 'LOCATION_UPDATING',
+      label: 'Location Updating',
+      statusReason: 'Automatic GPS tracking active with fresh coordinates.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: true,
@@ -268,12 +296,13 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: hasCoord ? 'Off Duty · GPS Delayed' : 'Off Duty · Acquiring GPS',
-      statusReason: gpsAge === null ? 'Waiting for GPS fix.' : ('Off Duty GPS update delayed (' + gpsAge + 's ago).'),
+      detailedStatus: 'LOCATION_DELAYED',
+      label: 'Location Delayed',
+      statusReason: gpsAge === null ? 'Permission granted; waiting for first GPS fix.' : ('Last GPS update was ' + gpsAge + 's ago.'),
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
-      locationAvailable: Boolean(hasCoord),
+      locationAvailable: hasCoord,
       uninstallSuspected: uninstallSuspected
     };
   }
@@ -281,12 +310,13 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
   return {
     color: 'YELLOW',
     deviceStatus: 'DELAYED',
-    label: 'Location Setup Pending',
-    statusReason: 'App online, awaiting rider location permission setup.',
+    detailedStatus: 'TRACKING_SETUP_REQUIRED',
+    label: 'Tracking Setup Required',
+    statusReason: 'App online, awaiting one-time rider location permission setup.',
     gpsAgeSeconds: gpsAge,
     heartbeatAgeSeconds: hbAge,
     isUpdating: false,
-    locationAvailable: Boolean(hasCoord),
+    locationAvailable: hasCoord,
     uninstallSuspected: uninstallSuspected
   };
 }
@@ -366,6 +396,97 @@ function raiseAlertGas_(alertType, severity, riderId, riderName, bikeNumber, msg
     Resolved_At: '',
     Created_At: nowStr,
     Updated_At: nowStr
+  });
+}
+
+function handleRiderCompleteTrackingSetup_(payload) {
+  var sess = requireRiderSession_(payload);
+  var rider = sess.rider;
+  var riderId = String(rider.RiderID || '').trim().toUpperCase();
+  var bike = getActiveBikeForRider_(riderId);
+  var bikeId = bike ? String(bike.BikeID || '') : '';
+  var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
+  var nowStr = nowDubai_();
+  var todayKey = todayDubai_();
+  var thresholds = getTrackingThresholdsGas_();
+  var gpsPerm = String((payload && (payload.gpsPermission || payload.gpsPermissionStatus)) || 'PROMPT').toUpperCase();
+  var bgMode = String((payload && payload.backgroundMode) || (gpsPerm === 'GRANTED' ? 'AUTO_TRACKING_READY' : 'SETUP_PENDING')).toUpperCase();
+
+  var liveUpdates = {
+    Rider_Name: String(rider.FullName || riderId),
+    Bike_ID: bikeId,
+    Bike_Number: bikeNo,
+    Mobile_Number: String(rider.Mobile || rider.Company_Number || ''),
+    Device_Status: gpsPerm === 'GRANTED' ? 'ONLINE' : 'DELAYED',
+    Last_Heartbeat: nowStr,
+    Tracking_Mode: String((payload && payload.trackingMode) || 'BALANCED').toUpperCase(),
+    Updated_At: nowStr
+  };
+  var devUpdates = {
+    Rider_Name: String(rider.FullName || riderId),
+    Bike_Number: bikeNo,
+    Device_ID: String((payload && payload.deviceId) || ''),
+    Device_Platform: String((payload && payload.platform) || 'WEB'),
+    App_Version: String((payload && payload.appVersion) || 'PWA-1.0'),
+    GPS_Permission_Status: gpsPerm,
+    Push_Token_Status: String((payload && payload.pushTokenStatus) || 'UNKNOWN').toUpperCase(),
+    Wake_Lock_Supported: payload && payload.wakeLockSupported ? 'TRUE' : 'FALSE',
+    Background_Mode: bgMode,
+    Online_Status: 'ONLINE',
+    Device_Status: gpsPerm === 'GRANTED' ? 'ONLINE' : 'DELAYED',
+    Last_Heartbeat: nowStr,
+    Last_Error_Message: gpsPerm === 'DENIED' ? 'Location permission denied during setup' : '',
+    Updated_At: nowStr
+  };
+
+  var coords = sanitizeGpsCoordsGas_(payload);
+  if (coords.ok) {
+    var tsValSetup = validateTimestampGas_(payload && payload.timestamp, Date.now(), 120000, thresholds.retentionDays * 86400000);
+    if (tsValSetup.ok) {
+      var ts = tsValSetup.timestamp;
+      liveUpdates.Latitude = coords.latitude;
+      liveUpdates.Longitude = coords.longitude;
+      liveUpdates.Accuracy_M = coords.accuracyM;
+      liveUpdates.Speed = coords.speedKmh;
+      liveUpdates.Heading = coords.heading;
+      liveUpdates.Location_Timestamp = ts;
+      devUpdates.Last_GPS_Update = ts;
+      var histSetup = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
+      if (!isDuplicateHistoryGas_(histSetup, riderId, coords.latitude, coords.longitude, ts, tsValSetup.ms)) {
+        appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+          History_ID: generateId_('TRKH'),
+          Rider_ID: riderId,
+          Bike_Number: bikeNo,
+          Latitude: coords.latitude,
+          Longitude: coords.longitude,
+          Accuracy_M: coords.accuracyM,
+          Speed: coords.speedKmh,
+          Heading: coords.heading,
+          Duty_Status: 'AUTO',
+          Location_Timestamp: ts,
+          Date_Key: ts.slice(0, 10) || todayKey,
+          Point_Type: 'INITIAL_SETUP',
+          Created_At: nowStr
+        });
+      }
+    }
+  }
+
+  var liveRow = upsertLiveRowGas_(riderId, liveUpdates);
+  var devRow = upsertDeviceRowGas_(riderId, devUpdates);
+  if (gpsPerm === 'GRANTED') {
+    resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
+    raiseAlertGas_('TRACKING_SETUP_COMPLETED', 'LOW', riderId, String(rider.FullName || riderId), bikeNo, String(rider.FullName || riderId) + ' (' + riderId + ') completed automatic location tracking setup.', todayKey, nowStr);
+  } else if (gpsPerm === 'DENIED') {
+    raiseAlertGas_('GPS_PERMISSION_REVOKED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, String(rider.FullName || riderId) + ' (' + riderId + ') denied location permission during setup.', todayKey, nowStr);
+  }
+  logActivity_('RIDER', riderId, 'RIDER_TRACKING_SETUP', 'Tracking setup status: ' + gpsPerm);
+  return jsonOk_(gpsPerm === 'GRANTED' ? 'Automatic location tracking setup completed.' : 'Tracking setup status saved.', {
+    gpsPermission: gpsPerm,
+    liveLocation: liveRow,
+    deviceStatus: devRow,
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds),
+    thresholds: thresholds
   });
 }
 
@@ -604,12 +725,13 @@ function handleRiderUpdateLiveLocation_(payload) {
       Created_At: nowStr
     });
   }
-  resolveAlertsGas_(riderId, ['GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
+  resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'NETWORK_UNAVAILABLE', 'POSSIBLE_UNINSTALL'], nowStr);
 
   return jsonOk_('Live location updated.', {
     liveLocation: liveRow,
     deviceStatus: devRow,
-    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds)
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds),
+    thresholds: thresholds
   });
 }
 
@@ -733,11 +855,18 @@ function handleRiderSendHeartbeat_(payload) {
     Last_Error_Message: String((payload && payload.errorMessage) || ''),
     Updated_At: nowStr
   });
+  var bgModeHb = String((payload && payload.backgroundMode) || '').toUpperCase();
+  var errMsgHb = String((payload && payload.errorMessage) || '');
+  var todayKeyHb = todayDubai_();
   resolveAlertsGas_(riderId, ['OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
   if (gpsPerm === 'DENIED') {
-    raiseAlertGas_('GPS_DISABLED', dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM', riderId, String(rider.FullName || riderId), bikeNo, 'GPS location permission denied (' + dutyStatus + ').', todayDubai_(), nowStr);
+    raiseAlertGas_('GPS_PERMISSION_REVOKED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, 'GPS location permission revoked or denied.', todayKeyHb, nowStr);
+  } else if (bgModeHb === 'GPS_OFF' || bgModeHb === 'GPS_DISABLED' || errMsgHb.toUpperCase().indexOf('GPS_DISABLED') !== -1) {
+    raiseAlertGas_('GPS_DISABLED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, 'Device GPS / Location Services appear to be switched off.', todayKeyHb, nowStr);
+  } else if (bgModeHb === 'NETWORK_UNAVAILABLE') {
+    raiseAlertGas_('NETWORK_UNAVAILABLE', 'MEDIUM', riderId, String(rider.FullName || riderId), bikeNo, 'Device reported network unavailable.', todayKeyHb, nowStr);
   } else if (gpsPerm === 'GRANTED') {
-    resolveAlertsGas_(riderId, ['GPS_DISABLED'], nowStr);
+    resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'NETWORK_UNAVAILABLE'], nowStr);
   }
   return jsonOk_('Device heartbeat recorded.', {
     liveLocation: liveRow,
@@ -910,8 +1039,10 @@ function handleAdminGetRiderTrackerProfile_(payload) {
       String(h.Date_Key || String(h.Location_Timestamp || '').slice(0, 10)).trim() === todayKey;
   });
 
+  var sanitizedRider = sanitizeRider_(rider);
+  sanitizedRider.RegistrationDate = String(rider.RegistrationDate || rider.CreatedAt || rider.Created_At || '');
   return jsonOk_('Rider tracker profile loaded.', {
-    rider: sanitizeRider_(rider),
+    rider: sanitizedRider,
     assignedBike: bike,
     liveLocation: liveRow,
     deviceStatus: devRow,
@@ -1024,6 +1155,21 @@ function handleAdminUpdateTrackingRetentionPolicy_(payload) {
   saveSetting('TRACKING_RETENTION_DAYS', Math.max(1, Math.min(365, Math.round(Number((payload && payload.retentionDays) || 30)))), 'Location history retention days');
   saveSetting('TRACKING_DELAYED_GPS_SECONDS', Math.max(30, Math.min(3600, Math.round(Number((payload && payload.delayedGpsSeconds) || 120)))), 'Delayed GPS threshold seconds');
   saveSetting('TRACKING_OFFLINE_HEARTBEAT_SECONDS', Math.max(60, Math.min(7200, Math.round(Number((payload && payload.offlineHeartbeatSeconds) || 300)))), 'Offline heartbeat threshold seconds');
+  if (payload && payload.movingIntervalSeconds !== undefined) {
+    saveSetting('TRACKING_MOVING_INTERVAL_SECONDS', Math.max(10, Math.min(120, Math.round(Number(payload.movingIntervalSeconds) || 20))), 'Adaptive GPS interval while moving (seconds)');
+  }
+  if (payload && payload.stationaryIntervalSeconds !== undefined) {
+    saveSetting('TRACKING_STATIONARY_INTERVAL_SECONDS', Math.max(30, Math.min(600, Math.round(Number(payload.stationaryIntervalSeconds) || 90))), 'Adaptive GPS interval while stationary (seconds)');
+  }
+  if (payload && payload.stopRadiusMeters !== undefined) {
+    saveSetting('TRACKING_STOP_RADIUS_METERS', Math.max(10, Math.min(250, Math.round(Number(payload.stopRadiusMeters) || 35))), 'Stopped location cluster radius (meters)');
+  }
+  if (payload && payload.minStopMinutes !== undefined) {
+    saveSetting('TRACKING_MIN_STOP_MINUTES', Math.max(1, Math.min(120, Math.round(Number(payload.minStopMinutes) || 3))), 'Minimum stop duration (minutes)');
+  }
+  if (payload && payload.maxAccuracyMeters !== undefined) {
+    saveSetting('TRACKING_MAX_ACCURACY_METERS', Math.max(10, Math.min(500, Math.round(Number(payload.maxAccuracyMeters) || 60))), 'Maximum GPS accuracy for stop detection (meters)');
+  }
   return jsonOk_('Tracking retention & health thresholds saved.', { thresholds: getTrackingThresholdsGas_(), prunedCount: 0 });
 }
 

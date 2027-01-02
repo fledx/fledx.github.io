@@ -45,13 +45,16 @@ import { callFledxApi, downloadSecureFile, getSecureFileUrl } from '../services/
 import SecureFileImage from './SecureFileImage.tsx';
 import StatusBadge from './StatusBadge.tsx';
 import {
+  DEFAULT_TRACKING_THRESHOLDS,
   filterLiveRiders,
   formatDubaiDateKey,
   type LiveTrackingFilterMode,
   type RouteSummary,
+  type StoppedLocation,
   type TrackingClassification,
   type TrackingThresholds,
 } from '../utils/riderTracking.ts';
+import { AdminLeafletMap } from './AdminLeafletMap.tsx';
 
 const MAPS_API_KEY = String(import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 const DEFAULT_CENTER = { lat: 25.2048, lng: 55.2708 }; // Dubai Fleet Hub
@@ -104,6 +107,7 @@ interface HistoryPointRow {
   Bike_Number: string;
   Latitude: number | string;
   Longitude: number | string;
+  Accuracy_M?: number | string | null;
   Speed: number | string;
   Location_Timestamp: string;
   Date_Key?: string;
@@ -519,8 +523,10 @@ function FallbackRadarCanvas({
 
 export function AdminLiveTrackingTab({
   realtimeVersion,
+  onOpenFullRiderProfile,
 }: {
   realtimeVersion?: number;
+  onOpenFullRiderProfile?: (riderId: string) => void;
 }) {
   const [subTab, setSubTab] = useState<'live' | 'history' | 'alerts'>('live');
   const [allRiders, setAllRiders] = useState<LiveRiderRow[]>([]);
@@ -534,10 +540,8 @@ export function AdminLiveTrackingTab({
     withCoordinatesCount: 0,
     openAlertsCount: 0,
   });
-  const [thresholds, setThresholds] = useState<TrackingThresholds>({
-    delayedGpsSeconds: 120,
-    offlineHeartbeatSeconds: 300,
-    retentionDays: 30,
+  const [thresholds, setThresholds] = useState<Required<TrackingThresholds>>({
+    ...DEFAULT_TRACKING_THRESHOLDS,
   });
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -549,8 +553,9 @@ export function AdminLiveTrackingTab({
   const [liveError, setLiveError] = useState('');
   const [generatedAt, setGeneratedAt] = useState('');
 
-  // Maps Quota / Key availability
+  // Optional Google Maps engine toggle (only available when API key is configured)
   const [mapsUnavailable, setMapsUnavailable] = useState<boolean>(() => !MAPS_API_KEY);
+  const [useGoogleMaps, setUseGoogleMaps] = useState<boolean>(false);
 
   // Full Tracker Profile Modal
   const [profileRiderId, setProfileRiderId] = useState<string | null>(null);
@@ -558,10 +563,13 @@ export function AdminLiveTrackingTab({
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [profileError, setProfileError] = useState('');
 
-  // Route History & Playback (paginated)
+  // Route History & Playback (paginated + date range + stops)
   const [historyQuery, setHistoryQuery] = useState('');
   const [historyDate, setHistoryDate] = useState<string>(() => formatDubaiDateKey());
+  const [historyStartDate, setHistoryStartDate] = useState<string>('');
+  const [historyEndDate, setHistoryEndDate] = useState<string>('');
   const [historyPoints, setHistoryPoints] = useState<HistoryPointRow[]>([]);
+  const [historyStops, setHistoryStops] = useState<StoppedLocation[]>([]);
   const [historySummary, setHistorySummary] = useState<RouteSummary | null>(null);
   const [historyMeta, setHistoryMeta] = useState<{ riderId: string; riderName: string; bikeNumber: string } | null>(null);
   const [historyPage, setHistoryPage] = useState(1);
@@ -579,10 +587,12 @@ export function AdminLiveTrackingTab({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 5>(1);
 
-  // Alerts & Retention
+  // Alerts & Retention / Interval Settings
   const [alerts, setAlerts] = useState<TrackingAlertRow[]>([]);
   const [loadingAlerts, setLoadingAlerts] = useState(false);
-  const [policyForm, setPolicyForm] = useState({ retentionDays: 30, delayedGpsSeconds: 120, offlineHeartbeatSeconds: 300 });
+  const [policyForm, setPolicyForm] = useState<Required<TrackingThresholds>>({
+    ...DEFAULT_TRACKING_THRESHOLDS,
+  });
   const [policyFeedback, setPolicyFeedback] = useState('');
   const [savingPolicy, setSavingPolicy] = useState(false);
   const liveInFlightRef = useRef(false);
@@ -620,8 +630,9 @@ export function AdminLiveTrackingTab({
         setAllRiders(Array.isArray(res.data.riders) ? res.data.riders : []);
         if (res.data.summary) setSummary(res.data.summary);
         if (res.data.thresholds) {
-          setThresholds(res.data.thresholds);
-          setPolicyForm(res.data.thresholds);
+          const merged = { ...DEFAULT_TRACKING_THRESHOLDS, ...res.data.thresholds };
+          setThresholds(merged);
+          setPolicyForm(merged);
         }
         if (res.data.generatedAt) setGeneratedAt(res.data.generatedAt);
       } else {
@@ -645,8 +656,9 @@ export function AdminLiveTrackingTab({
       if (res.success && res.data) {
         setAlerts(Array.isArray(res.data.alerts) ? res.data.alerts : []);
         if (res.data.thresholds) {
-          setThresholds(res.data.thresholds);
-          setPolicyForm(res.data.thresholds);
+          const merged = { ...DEFAULT_TRACKING_THRESHOLDS, ...res.data.thresholds };
+          setThresholds(merged);
+          setPolicyForm(merged);
         }
       }
     } finally {
@@ -678,9 +690,17 @@ export function AdminLiveTrackingTab({
   }, []);
 
   const loadRouteHistory = useCallback(
-    async (explicitQuery?: string, explicitDate?: string, explicitPage = 1, explicitPageSize?: number) => {
+    async (
+      explicitQuery?: string,
+      explicitDate?: string,
+      explicitPage = 1,
+      explicitPageSize?: number,
+      explicitRange?: { startDate?: string; endDate?: string }
+    ) => {
       const q = String(explicitQuery ?? historyQuery).trim();
-      const dt = String(explicitDate ?? historyDate).trim();
+      const sDate = explicitRange ? explicitRange.startDate || '' : historyStartDate;
+      const eDate = explicitRange ? explicitRange.endDate || '' : historyEndDate;
+      const dt = sDate || eDate ? '' : String(explicitDate ?? historyDate).trim();
       const pg = Math.max(1, Math.round(explicitPage));
       const ps = explicitPageSize ?? historyPageSize;
       if (!q) {
@@ -698,6 +718,7 @@ export function AdminLiveTrackingTab({
           riderName?: string;
           bikeNumber?: string;
           points?: HistoryPointRow[];
+          stops?: StoppedLocation[];
           pagination?: {
             page: number;
             pageSize: number;
@@ -710,7 +731,9 @@ export function AdminLiveTrackingTab({
           'adminGetRiderLocationHistory',
           {
             ...(looksLikeBike ? { bikeNumber: q, riderId: q } : { riderId: q }),
-            dateKey: dt,
+            ...(dt ? { dateKey: dt } : {}),
+            ...(sDate ? { startDate: sDate } : {}),
+            ...(eDate ? { endDate: eDate } : {}),
             page: pg,
             pageSize: ps,
           },
@@ -720,6 +743,7 @@ export function AdminLiveTrackingTab({
         if (res.success && res.data) {
           const pts = Array.isArray(res.data.points) ? res.data.points : [];
           setHistoryPoints(pts);
+          setHistoryStops(Array.isArray(res.data.stops) ? res.data.stops : []);
           setHistorySummary(res.data.summary || null);
           setHistoryMeta({
             riderId: res.data.riderId || q,
@@ -745,7 +769,7 @@ export function AdminLiveTrackingTab({
         setLoadingHistory(false);
       }
     },
-    [historyDate, historyPageSize, historyQuery]
+    [historyDate, historyEndDate, historyPageSize, historyQuery, historyStartDate]
   );
 
   // Initial & reactive loads (only reloads when realtimeVersion ticks)
@@ -775,6 +799,7 @@ export function AdminLiveTrackingTab({
         lng: Number(p.Longitude),
         ts: String(p.Location_Timestamp || ''),
         speed: Number(p.Speed || 0),
+        accuracy: p.Accuracy_M !== undefined && p.Accuracy_M !== null && p.Accuracy_M !== '' ? Number(p.Accuracy_M) : null,
       }))
       .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && (Math.abs(p.lat) > 0.00001 || Math.abs(p.lng) > 0.00001));
   }, [historyPoints]);
@@ -898,10 +923,10 @@ export function AdminLiveTrackingTab({
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
           { label: 'Registered Fleet', value: summary.totalRiders, tone: 'text-[#102139] bg-white border-slate-200' },
-          { label: 'On Duty Now', value: summary.onDutyCount, tone: 'text-teal-900 bg-teal-50 border-teal-200' },
-          { label: 'Green · Live GPS', value: summary.onlineGreenCount, tone: 'text-emerald-900 bg-emerald-50 border-emerald-200' },
-          { label: 'Yellow · Delayed', value: summary.delayedYellowCount, tone: 'text-amber-900 bg-amber-50 border-amber-200' },
-          { label: 'Red · Offline', value: summary.offlineRedCount, tone: 'text-red-900 bg-red-50 border-red-200' },
+          { label: 'Location Updating', value: summary.onlineGreenCount, tone: 'text-emerald-900 bg-emerald-50 border-emerald-200' },
+          { label: 'Location Delayed', value: summary.delayedYellowCount, tone: 'text-amber-900 bg-amber-50 border-amber-200' },
+          { label: 'Last Known / Unreachable', value: summary.offlineRedCount, tone: 'text-red-900 bg-red-50 border-red-200' },
+          { label: 'Setup Required', value: allRiders.filter((r) => r.classification.detailedStatus === 'TRACKING_SETUP_REQUIRED').length, tone: 'text-slate-900 bg-slate-50 border-slate-300' },
           { label: 'Open Alerts', value: summary.openAlertsCount, tone: 'text-rose-900 bg-rose-50 border-rose-200' },
         ].map((k) => (
           <div key={k.label} className={`rounded-2xl border px-3.5 py-2.5 ${k.tone}`}>
@@ -932,12 +957,11 @@ export function AdminLiveTrackingTab({
                 {(
                   [
                     { id: 'ALL', label: 'All' },
-                    { id: 'ONLINE', label: 'Online' },
-                    { id: 'ON_DUTY', label: 'On Duty' },
-                    { id: 'OFF_DUTY', label: 'Off Duty' },
+                    { id: 'ONLINE', label: 'Updating' },
                     { id: 'DELAYED', label: 'Delayed' },
-                    { id: 'UNAVAILABLE', label: 'Unavailable' },
-                    { id: 'OFFLINE', label: 'Offline' },
+                    { id: 'OFFLINE', label: 'Last Known' },
+                    { id: 'PERMISSION_REVOKED', label: 'Permission / GPS Off' },
+                    { id: 'SETUP_REQUIRED', label: 'Setup Required' },
                   ] as const
                 ).map((f) => (
                   <button
@@ -1018,25 +1042,23 @@ export function AdminLiveTrackingTab({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-8 space-y-2">
               {(() => {
-                const liveFallback = (
-                  <FallbackRadarCanvas
+                const leafletLive = (
+                  <AdminLeafletMap
                     mode="LIVE"
                     riders={riders}
                     focusedRiderId={focusedRiderId}
+                    focusTrigger={focusTrigger}
                     onSelectRider={(id) => void openRiderProfile(id)}
-                    routePoints={[]}
-                    playbackIndex={0}
-                    bannerReason={
-                      MAPS_API_KEY
-                        ? 'Google Maps interactive fallback radar — coordinate telemetry active'
-                        : 'Interactive fleet coordinate map (awaiting active browser Maps key runtime)'
-                    }
+                    onFitAll={() => {
+                      setFocusedRiderId('');
+                      setFocusTrigger((n) => n + 1);
+                    }}
                   />
                 );
-                if (mapsUnavailable || !MAPS_API_KEY) return liveFallback;
+                if (!useGoogleMaps || mapsUnavailable || !MAPS_API_KEY) return leafletLive;
                 return (
-                  <MapsProviderErrorBoundary fallback={liveFallback} onCaughtError={() => setMapsUnavailable(true)}>
-                    <div className="w-full h-[460px] rounded-2xl overflow-hidden border border-slate-200 shadow-xs bg-slate-100">
+                  <MapsProviderErrorBoundary fallback={leafletLive} onCaughtError={() => setMapsUnavailable(true)}>
+                    <div className="w-full h-[480px] rounded-2xl overflow-hidden border border-slate-200 shadow-xs bg-slate-100">
                       <APIProvider
                         apiKey={MAPS_API_KEY}
                         onError={() => setMapsUnavailable(true)}
@@ -1071,6 +1093,18 @@ export function AdminLiveTrackingTab({
                   </MapsProviderErrorBoundary>
                 );
               })()}
+
+              {MAPS_API_KEY && !mapsUnavailable && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setUseGoogleMaps((v) => !v)}
+                    className="text-[11px] font-bold text-[#0F766E] hover:underline"
+                  >
+                    Switch map engine: {useGoogleMaps ? 'Use OpenStreetMap / Satellite' : 'Use Google Maps'}
+                  </button>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
                 <div className="flex items-center gap-3">
@@ -1214,51 +1248,92 @@ export function AdminLiveTrackingTab({
       {/* SUB-TAB 2: ROUTE HISTORY & PLAYBACK */}
       {subTab === 'history' && (
         <div className="space-y-4">
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-end gap-3">
-            <div className="flex-1 min-w-[200px]">
-              <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                Rider ID or Bike Number
-              </label>
-              <input
-                type="text"
-                value={historyQuery}
-                onChange={(e) => setHistoryQuery(e.target.value)}
-                placeholder="e.g. 1001 or DXB-55412"
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
-              />
-            </div>
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col gap-3">
+            <div className="flex flex-col lg:flex-row lg:items-end gap-3">
+              <div className="flex-1 min-w-[200px]">
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  Rider ID or Bike Number
+                </label>
+                <input
+                  type="text"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  placeholder="e.g. 1001 or DXB-55412"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
 
-            <div className="w-full sm:w-44">
-              <label className="block text-[11px] font-bold text-slate-600 mb-1">Date</label>
-              <input
-                type="date"
-                value={historyDate}
-                onChange={(e) => setHistoryDate(e.target.value)}
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
-              />
-            </div>
+              <div className="w-full sm:w-40">
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">Single Date</label>
+                <input
+                  type="date"
+                  value={historyDate}
+                  onChange={(e) => {
+                    setHistoryDate(e.target.value);
+                    setHistoryStartDate('');
+                    setHistoryEndDate('');
+                  }}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const today = formatDubaiDateKey();
-                  setHistoryDate(today);
-                  void loadRouteHistory(historyQuery, today);
-                }}
-                className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold text-[#102139] hover:bg-slate-50"
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                disabled={loadingHistory}
-                onClick={() => void loadRouteHistory()}
-                className="h-10 px-4 rounded-xl bg-[#102139] text-white text-xs font-bold flex items-center gap-1.5 hover:bg-[#1a3354] disabled:opacity-60"
-              >
-                {loadingHistory ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                <span>Load Route</span>
-              </button>
+              <div className="w-full sm:w-40">
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">Range From</label>
+                <input
+                  type="date"
+                  value={historyStartDate}
+                  onChange={(e) => setHistoryStartDate(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+
+              <div className="w-full sm:w-40">
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">Range To</label>
+                <input
+                  type="date"
+                  value={historyEndDate}
+                  onChange={(e) => setHistoryEndDate(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const today = formatDubaiDateKey();
+                    setHistoryDate(today);
+                    setHistoryStartDate('');
+                    setHistoryEndDate('');
+                    void loadRouteHistory(historyQuery, today, 1, historyPageSize, { startDate: '', endDate: '' });
+                  }}
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold text-[#102139] hover:bg-slate-50"
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const yest = formatDubaiDateKey(Date.now() - 86_400_000);
+                    setHistoryDate(yest);
+                    setHistoryStartDate('');
+                    setHistoryEndDate('');
+                    void loadRouteHistory(historyQuery, yest, 1, historyPageSize, { startDate: '', endDate: '' });
+                  }}
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold text-[#102139] hover:bg-slate-50"
+                >
+                  Yesterday
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingHistory}
+                  onClick={() => void loadRouteHistory()}
+                  className="h-10 px-4 rounded-xl bg-[#102139] text-white text-xs font-bold flex items-center gap-1.5 hover:bg-[#1a3354] disabled:opacity-60"
+                >
+                  {loadingHistory ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  <span>Load Route</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1269,85 +1344,40 @@ export function AdminLiveTrackingTab({
           )}
 
           {historySummary && (
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
               {[
                 { label: 'Rider / Bike', value: `${historyMeta?.riderId || '-'} · ${historyMeta?.bikeNumber || '-'}` },
-                { label: 'GPS Points', value: String(historySummary.pointCount) },
-                { label: 'Route Distance', value: `${historySummary.totalDistanceKm.toFixed(2)} km` },
-                { label: 'Duration', value: `${historySummary.durationMinutes.toFixed(1)} min` },
+                { label: 'Distance', value: `${historySummary.totalDistanceKm.toFixed(2)} km` },
+                { label: 'Duration / Stops', value: `${historySummary.durationMinutes.toFixed(1)} min · ${historyStops.length} stop${historyStops.length === 1 ? '' : 's'}` },
                 { label: 'Max / Avg Speed', value: `${historySummary.maxSpeedKmh.toFixed(1)} / ${historySummary.avgSpeedKmh.toFixed(1)} km/h` },
+                {
+                  label: 'Starting Location',
+                  value: historySummary.startPoint
+                    ? `${historySummary.startPoint.latitude.toFixed(4)}, ${historySummary.startPoint.longitude.toFixed(4)}`
+                    : 'N/A',
+                },
+                {
+                  label: 'Ending Location',
+                  value: historySummary.endPoint
+                    ? `${historySummary.endPoint.latitude.toFixed(4)}, ${historySummary.endPoint.longitude.toFixed(4)}`
+                    : 'N/A',
+                },
               ].map((s) => (
                 <div key={s.label} className="bg-white rounded-2xl border border-slate-200 p-3">
                   <div className="text-[11px] text-slate-500">{s.label}</div>
-                  <div className="font-mono-num text-sm font-extrabold text-[#102139] mt-0.5 truncate">{s.value}</div>
+                  <div className="font-mono-num text-xs font-extrabold text-[#102139] mt-0.5 truncate">{s.value}</div>
                 </div>
               ))}
             </div>
           )}
 
           <div className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-3">
-            {(() => {
-              const routeFallback = (
-                <FallbackRadarCanvas
-                  mode="ROUTE"
-                  riders={[]}
-                  focusedRiderId=""
-                  onSelectRider={() => {}}
-                  routePoints={normalizedRoutePoints}
-                  playbackIndex={playbackIdx}
-                  bannerReason="Route playback coordinate view"
-                />
-              );
-              if (mapsUnavailable || !MAPS_API_KEY) return routeFallback;
-              return (
-                <MapsProviderErrorBoundary fallback={routeFallback} onCaughtError={() => setMapsUnavailable(true)}>
-                  <div className="w-full h-[460px] rounded-xl overflow-hidden border border-slate-200">
-                    <APIProvider apiKey={MAPS_API_KEY} onError={() => setMapsUnavailable(true)}>
-                      <GoogleMap
-                        defaultCenter={
-                          normalizedRoutePoints[0]
-                            ? { lat: normalizedRoutePoints[0].lat, lng: normalizedRoutePoints[0].lng }
-                            : DEFAULT_CENTER
-                        }
-                        defaultZoom={12}
-                        mapId="DEMO_MAP_ID"
-                        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-                        gestureHandling="greedy"
-                        className="w-full h-full"
-                      >
-                        <RoutePolylineOverlay points={normalizedRoutePoints} />
-                        {normalizedRoutePoints.length > 0 && (
-                          <AdvancedMarker position={{ lat: normalizedRoutePoints[0].lat, lng: normalizedRoutePoints[0].lng }}>
-                            <div className="w-7 h-7 rounded-full bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center border-2 border-white shadow">
-                              A
-                            </div>
-                          </AdvancedMarker>
-                        )}
-                        {normalizedRoutePoints.length > 1 && (
-                          <AdvancedMarker
-                            position={{
-                              lat: normalizedRoutePoints[normalizedRoutePoints.length - 1].lat,
-                              lng: normalizedRoutePoints[normalizedRoutePoints.length - 1].lng,
-                            }}
-                          >
-                            <div className="w-7 h-7 rounded-full bg-red-600 text-white text-xs font-extrabold flex items-center justify-center border-2 border-white shadow">
-                              B
-                            </div>
-                          </AdvancedMarker>
-                        )}
-                        {currentPlaybackPoint && (
-                          <AdvancedMarker position={{ lat: currentPlaybackPoint.lat, lng: currentPlaybackPoint.lng }}>
-                            <div className="w-8 h-8 rounded-full bg-[#16C5AC] text-[#102139] flex items-center justify-center border-2 border-white shadow-lg">
-                              <Bike className="w-4 h-4" />
-                            </div>
-                          </AdvancedMarker>
-                        )}
-                      </GoogleMap>
-                    </APIProvider>
-                  </div>
-                </MapsProviderErrorBoundary>
-              );
-            })()}
+            <AdminLeafletMap
+              mode="ROUTE"
+              routePoints={normalizedRoutePoints}
+              stops={historyStops}
+              playbackIndex={playbackIdx}
+            />
 
             {/* Playback Timeline Scrubber */}
             <div className="bg-slate-50 rounded-xl border border-slate-200 p-3 flex flex-col md:flex-row md:items-center gap-3">
@@ -1459,6 +1489,63 @@ export function AdminLiveTrackingTab({
                 </div>
               </div>
             )}
+
+            {/* Stopped Locations Table */}
+            <div className="border-t border-slate-100 pt-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-sm text-[#102139] flex items-center gap-1.5">
+                  <Clock className="w-4 h-4 text-amber-500" />
+                  <span>Detected Stopped Locations ({historyStops.length})</span>
+                </h3>
+                <span className="text-[11px] text-slate-500 font-mono-num">
+                  Rule: ≤{thresholds.stopRadiusMeters}m for ≥{thresholds.minStopMinutes} min · Acc ≤{thresholds.maxAccuracyMeters}m
+                </span>
+              </div>
+              {historyStops.length === 0 ? (
+                <p className="text-xs text-slate-500 bg-slate-50 rounded-xl px-3 py-2.5 border border-slate-200">
+                  No stops met the configured radius and duration threshold for this route.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <tr>
+                        <th className="py-2 px-3">Stop</th>
+                        <th className="py-2 px-3">Coordinates</th>
+                        <th className="py-2 px-3">Start Time</th>
+                        <th className="py-2 px-3">End Time</th>
+                        <th className="py-2 px-3">Duration</th>
+                        <th className="py-2 px-3">Avg Accuracy</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono-num">
+                      {historyStops.map((st, idx) => (
+                        <tr key={`${st.startTime}-${idx}`} className="hover:bg-slate-50">
+                          <td className="py-2 px-3 font-bold text-amber-700">S{idx + 1}</td>
+                          <td className="py-2 px-3">
+                            <a
+                              href={`https://www.google.com/maps?q=${st.latitude},${st.longitude}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#0F766E] hover:underline font-bold inline-flex items-center gap-1"
+                            >
+                              <span>
+                                {st.latitude.toFixed(5)}, {st.longitude.toFixed(5)}
+                              </span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </td>
+                          <td className="py-2 px-3">{st.startTime}</td>
+                          <td className="py-2 px-3">{st.endTime}</td>
+                          <td className="py-2 px-3 font-bold text-[#102139]">{st.durationMinutes.toFixed(1)} min</td>
+                          <td className="py-2 px-3">{st.avgAccuracyM !== null ? `±${st.avgAccuracyM}m` : 'N/A'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1518,6 +1605,74 @@ export function AdminLiveTrackingTab({
                 onChange={(e) => setPolicyForm({ ...policyForm, offlineHeartbeatSeconds: Number(e.target.value) })}
                 className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
               />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] font-semibold text-[#102139] mb-1">
+                  Moving Interval (s)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  max={120}
+                  value={policyForm.movingIntervalSeconds}
+                  onChange={(e) => setPolicyForm({ ...policyForm, movingIntervalSeconds: Number(e.target.value) })}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#102139] mb-1">
+                  Stationary Interval (s)
+                </label>
+                <input
+                  type="number"
+                  min={30}
+                  max={600}
+                  value={policyForm.stationaryIntervalSeconds}
+                  onChange={(e) => setPolicyForm({ ...policyForm, stationaryIntervalSeconds: Number(e.target.value) })}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#102139] mb-1">
+                  Stop Radius (m)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  max={250}
+                  value={policyForm.stopRadiusMeters}
+                  onChange={(e) => setPolicyForm({ ...policyForm, stopRadiusMeters: Number(e.target.value) })}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#102139] mb-1">
+                  Min Stop (min)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={policyForm.minStopMinutes}
+                  onChange={(e) => setPolicyForm({ ...policyForm, minStopMinutes: Number(e.target.value) })}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block text-[11px] font-semibold text-[#102139] mb-1">
+                  Max GPS Accuracy for Stop Detection (m)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  max={500}
+                  value={policyForm.maxAccuracyMeters}
+                  onChange={(e) => setPolicyForm({ ...policyForm, maxAccuracyMeters: Number(e.target.value) })}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-200 text-xs font-mono-num"
+                />
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
@@ -1716,6 +1871,20 @@ export function AdminLiveTrackingTab({
                           <Route className="w-3.5 h-3.5 text-[#16C5AC]" />
                           <span>Open Route History</span>
                         </button>
+                        {onOpenFullRiderProfile && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const rid = String(profileData.rider.RiderID || profileRiderId);
+                              setProfileRiderId(null);
+                              onOpenFullRiderProfile(rid);
+                            }}
+                            className="h-8 px-3 rounded-lg bg-[#16C5AC] text-[#102139] text-[11px] font-bold inline-flex items-center gap-1.5 hover:bg-[#13b099]"
+                          >
+                            <ArrowRight className="w-3.5 h-3.5" />
+                            <span>Open Complete Rider Profile</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1759,6 +1928,12 @@ export function AdminLiveTrackingTab({
                         <span className="font-semibold text-[#102139]">
                           {String(profileData.deviceStatus?.GPS_Permission_Status || 'UNKNOWN')} ·{' '}
                           {String(profileData.deviceStatus?.Device_Platform || 'Web')}
+                        </span>
+                      </div>
+                      <div className="bg-slate-50 p-2.5 rounded-xl">
+                        <span className="text-[11px] text-slate-500 block">Registration Date</span>
+                        <span className="font-mono-num font-semibold text-[#102139]">
+                          {String(profileData.rider.RegistrationDate || profileData.rider.CreatedAt || 'N/A')}
                         </span>
                       </div>
                       <div className="bg-slate-50 p-2.5 rounded-xl">

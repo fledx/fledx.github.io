@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
 import type { RiderAccountStatus } from '../utils/fineInvoiceData.ts';
+import {
+  evaluateSelfResetRateLimit,
+  normalizeRiderIdKey,
+  SELF_RESET_WINDOW_MS,
+  validateNewRiderPin,
+  verifyRiderSelfResetIdentity,
+} from '../utils/riderPinReset.ts';
+
+const selfResetFailedAttempts = new Map<string, number[]>();
 
 export interface EngineContext {
   loadDb: () => Record<string, any>;
@@ -575,15 +584,12 @@ export async function handleRiderAccountAction(
         }
 
         const rider = (db.Riders || []).find((r: Record<string, any>) => String(r.RiderID || '').toUpperCase() === riderId);
-        if (!rider) {
-          return ctx.err('No matching Rider account found for that Rider ID and Mobile number.');
+        if (!rider || !phoneMatches(rider.Mobile, mobile)) {
+          return ctx.err('Rider ID and registered Mobile number do not match our records.');
         }
         const acctStatus = normalizeAccountStatus(rider);
         if (acctStatus === 'Suspended' || acctStatus === 'Removed' || acctStatus === 'Inactive') {
           return ctx.err(`Cannot reset password because your account status is ${acctStatus}. Contact FLEDX Admin.`);
-        }
-        if (!phoneMatches(rider.Mobile, mobile)) {
-          return ctx.err('Mobile number does not match our registered record for this Rider ID.');
         }
 
         if (!Array.isArray(db.Password_Reset_Requests)) db.Password_Reset_Requests = [];
@@ -768,6 +774,137 @@ export async function handleRiderAccountAction(
         return ctx.ok('Your password/PIN has been reset and all prior sessions were cleared. Please sign in.', {
           Rider_ID: riderId,
           Reset_ID: reqRow.Reset_ID,
+        });
+      });
+    }
+
+    case 'riderSelfResetPin': {
+      return await ctx.withLock(async () => {
+        const db = ctx.loadDb();
+        const riderId = normalizeRiderIdKey(payload.RiderID);
+        const mobile = String(payload.Mobile || '').trim();
+        const verificationValue = String(
+          payload.VerificationValue ?? payload.Email ?? payload.BikeNumber ?? ''
+        ).trim();
+
+        if (!riderId || !mobile || !verificationValue) {
+          return ctx.err('Rider ID, registered Mobile number, and registered Email or Bike Plate Number are required.');
+        }
+
+        const pinCheck = validateNewRiderPin(payload.NewPIN, payload.ConfirmPIN);
+        if (!pinCheck.ok) {
+          return ctx.err(pinCheck.error);
+        }
+
+        const nowMs = Date.now();
+        const rl = evaluateSelfResetRateLimit(selfResetFailedAttempts.get(riderId) || [], nowMs);
+        if (!rl.allowed) {
+          return ctx.err(`Too many failed verification attempts. Please wait ${rl.retryAfterMinutes} minute(s) or use the Reset Code tab.`);
+        }
+
+        const rider = (db.Riders || []).find(
+          (r: Record<string, any>) =>
+            normalizeRiderIdKey(r.RiderID) === riderId &&
+            String(r.Is_Deleted || 'FALSE').toUpperCase() !== 'TRUE'
+        );
+
+        const activeAssignment = (db.Live_Assigned_Bikes || []).find(
+          (a: Record<string, any>) =>
+            normalizeRiderIdKey(a.RiderID) === riderId &&
+            String(a.AssignmentStatus || '').toUpperCase() === 'ACTIVE'
+        );
+
+        const idCheck = verifyRiderSelfResetIdentity(rider, activeAssignment?.RegistrationNumber || '', {
+          riderId,
+          mobile,
+          verificationValue,
+        });
+
+        if (!idCheck.ok) {
+          if (idCheck.reason === 'NEEDS_ADMIN_CODE') {
+            return ctx.err(
+              'No Email or Bike Number is registered on this account yet. Please use the Reset Code tab to request a 6-digit code from Admin.'
+            );
+          }
+          selfResetFailedAttempts.set(riderId, [...rl.activeAttempts, nowMs]);
+          const left = Math.max(0, rl.remainingAttempts - 1);
+          return ctx.err(
+            left > 0
+              ? `Verification details do not match our registered record. (${left} attempt(s) remaining)`
+              : 'Too many failed verification attempts. Please wait 15 minutes or use the Reset Code tab.'
+          );
+        }
+
+        const acctStatus = normalizeAccountStatus(rider!);
+        const legacyStatus = String(rider!.Status || '').trim().toUpperCase();
+        if (
+          acctStatus === 'Suspended' ||
+          acctStatus === 'Removed' ||
+          acctStatus === 'Inactive' ||
+          legacyStatus === 'PENDING' ||
+          legacyStatus === 'REJECTED' ||
+          legacyStatus !== 'APPROVED'
+        ) {
+          return ctx.err('Self-service PIN reset is only available for active approved rider accounts. Contact FLEDX Admin.');
+        }
+
+        // Prune rate-limit window on success
+        selfResetFailedAttempts.delete(riderId);
+
+        const ts = ctx.nowDubai();
+        rider!.PINHash = ctx.hashSecret(pinCheck.pin);
+        rider!.Force_Password_Reset = 'FALSE';
+        rider!.Password_Updated_At = ts;
+        rider!.UpdatedAt = ts;
+
+        if (!Array.isArray(db.Password_Reset_Requests)) db.Password_Reset_Requests = [];
+        db.Password_Reset_Requests.unshift({
+          Reset_ID: ctx.generateId('SRST'),
+          Rider_ID: riderId,
+          Rider_Name: rider!.FullName || '',
+          Mobile: String(rider!.Mobile || mobile),
+          Delivery_Channel: `SELF_VERIFY_${idCheck.matchedBy}`,
+          Code_Hash: '',
+          Status: 'COMPLETED',
+          Attempt_Count: 0,
+          Expires_At_Ms: nowMs + SELF_RESET_WINDOW_MS,
+          Expires_At: new Date(nowMs).toISOString(),
+          Created_At: ts,
+          Processed_By: `SELF:${riderId}`,
+          Used_At: ts,
+          Remarks: `Rider reset own PIN after verifying ${idCheck.matchedBy === 'EMAIL' ? 'registered Email' : 'Bike Number'}`,
+        });
+
+        revokeAllRiderSessions(db, riderId, riderId, 'Self-service PIN reset completed', ts);
+        appendAccountAudit(db, {
+          riderId,
+          action: 'SELF_SERVICE_PIN_RESET',
+          performedBy: riderId,
+          reason: `Verified via ${idCheck.matchedBy}`,
+          ts,
+        });
+        ctx.addNotification(
+          db,
+          riderId,
+          'PIN Reset Successful',
+          'Your FLEDX Rider PIN was reset using self-service verification. Previous devices were signed out. If this was not you, contact Admin immediately.',
+          'SECURITY'
+        );
+        ctx.addNotification(
+          db,
+          'ADMIN',
+          `Rider Self-Reset PIN · ${riderId}`,
+          `Rider ${rider!.FullName || riderId} reset their own PIN (verified via ${idCheck.matchedBy === 'EMAIL' ? 'Email' : 'Bike Number'}). All prior sessions cleared.`,
+          'SECURITY'
+        );
+        ctx.logActivity(db, 'RIDER', riderId, 'SELF_RESET_PIN', `Rider reset own PIN via ${idCheck.matchedBy}.`);
+        ctx.saveDb(db);
+        ctx.triggerSync();
+
+        return ctx.ok('Your PIN has been reset successfully! Please sign in with your new PIN.', {
+          RiderID: riderId,
+          ResetAt: ts,
+          VerifiedBy: idCheck.matchedBy,
         });
       });
     }

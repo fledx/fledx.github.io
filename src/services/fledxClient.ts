@@ -12,6 +12,7 @@ import {
   getInMemoryReadCache,
   getReadCacheTtlMs,
   getTargetedInvalidationActions,
+  inferModuleFromAction,
   invalidateFledxReadCache,
   readSessionRefCache,
   setInMemoryReadCache,
@@ -483,6 +484,7 @@ export async function callFledxApi<T = unknown>(
           action !== 'markMechanicNotificationRead'
         ) {
           broadcastLocalSyncEvent({
+            module: inferModuleFromAction(action),
             action,
             sourceApp: authScope,
           });

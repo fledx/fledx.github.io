@@ -8,6 +8,7 @@ import {
   isRealAppsScriptUrl,
   mergePermanentAppsScriptConfig,
   shouldRunScheduledPush,
+  shouldSkipFullSheetPull,
   validateAppsScriptUrl,
 } from '../utils/appsScriptConfig.ts';
 import {
@@ -636,6 +637,8 @@ const DEFAULT_PUBLIC_APP_URL = 'https://ais-pre-gfbejxfum4f7x6coxtsskp-100858288
 let runtimeGoogleAccessToken: string | null = null;
 let runtimeTokenUpdatedAt = 0;
 let lastPullAt = 0;
+let lastPullVersionCheckAt = 0;
+let lastRemoteGasVersion = 0;
 let lastLocalMutationAt = 0;
 let lastPushAttemptAt = 0;
 let continuousSyncTickRunning = false;
@@ -643,6 +646,47 @@ let isSyncInFlight = false;
 let backgroundSyncChain: Promise<void> = Promise.resolve();
 let inFlightPullPromise: Promise<{ pulled: boolean; updatedCount: number; changes: string[] }> | null = null;
 let liveServerBaseUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '') || DEFAULT_PUBLIC_APP_URL;
+
+const GAS_VERSION_CHECK_TIMEOUT_MS = 7_000;
+const GAS_SYNC_FETCH_TIMEOUT_MS = 28_000;
+const GAS_FULL_RECONCILE_INTERVAL_MS = 5 * 60_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = GAS_SYNC_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchRemoteGasSyncVersion(appsScriptUrl: string): Promise<number> {
+  try {
+    const res = await fetchWithTimeout(
+      appsScriptUrl,
+      {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'getSyncVersion' }),
+      },
+      GAS_VERSION_CHECK_TIMEOUT_MS
+    );
+    if (!res.ok) return 0;
+    const text = await res.text();
+    const json = JSON.parse(text) as { success?: boolean; data?: { version?: number } };
+    if (!json?.success) return 0;
+    const ver = Number(json.data?.version || 0);
+    return Number.isFinite(ver) && ver > 0 ? ver : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function setLiveServerBaseUrl(url: string) {
   const clean = String(url || '').trim().replace(/\/+$/, '');
@@ -2067,7 +2111,7 @@ export async function pushSnapshotToAppsScript(
   // Attempt keyed incremental push first when there is a focused queue batch (keeps Sheets edits & formatting intact)
   if (!forceFullSnapshot && readyEvents.length > 0 && readyEvents.length <= 40) {
     try {
-      const incRes = await fetch(appsScriptUrl, {
+      const incRes = await fetchWithTimeout(appsScriptUrl, {
         method: 'POST',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2105,7 +2149,7 @@ export async function pushSnapshotToAppsScript(
   const snapshot = buildSheetSnapshotPayload(db, true);
   try {
     const out = await withRetry('PUSH', async () => {
-      const res = await fetch(appsScriptUrl, {
+      const res = await fetchWithTimeout(appsScriptUrl, {
         method: 'POST',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2643,7 +2687,7 @@ export async function pullSnapshotFromAppsScript(
   adminPassword: string
 ): Promise<Record<string, Array<Array<unknown>>>> {
   return withRetry('PULL', async () => {
-    const res = await fetch(appsScriptUrl, {
+    const res = await fetchWithTimeout(appsScriptUrl, {
       method: 'POST',
       redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2706,7 +2750,7 @@ export async function pullApprovalsFromGoogleSheet(
   }
 
   const nowMs = Date.now();
-  if (!force && (nowMs - lastPullAt < 4000 || nowMs - lastLocalMutationAt < 3000)) {
+  if (!force && (nowMs - lastPullVersionCheckAt < 4000 || nowMs - lastLocalMutationAt < 3000)) {
     return { pulled: false, updatedCount: 0, changes: [] };
   }
 
@@ -2718,6 +2762,20 @@ export async function pullApprovalsFromGoogleSheet(
       let snapshot: Record<string, Array<Array<unknown>>> | null = null;
 
       if (cfg.appsScriptUrl && cfg.appsScriptAdminEmail && cfg.appsScriptAdminPassword) {
+        lastPullVersionCheckAt = Date.now();
+        const remoteVersion = await fetchRemoteGasSyncVersion(cfg.appsScriptUrl);
+        if (
+          shouldSkipFullSheetPull({
+            force,
+            nowMs: Date.now(),
+            lastFullPullAtMs: lastPullAt,
+            remoteVersion,
+            lastKnownRemoteVersion: lastRemoteGasVersion,
+            reconcileIntervalMs: GAS_FULL_RECONCILE_INTERVAL_MS,
+          })
+        ) {
+          return { pulled: false, updatedCount: 0, changes: [] };
+        }
         isSyncInFlight = true;
         try {
           snapshot = await pullSnapshotFromAppsScript(
@@ -2725,6 +2783,12 @@ export async function pullApprovalsFromGoogleSheet(
             cfg.appsScriptAdminEmail,
             cfg.appsScriptAdminPassword
           );
+          if (remoteVersion > 0) {
+            lastRemoteGasVersion = remoteVersion;
+          } else {
+            const postPullVer = await fetchRemoteGasSyncVersion(cfg.appsScriptUrl);
+            if (postPullVer > 0) lastRemoteGasVersion = postPullVer;
+          }
         } finally {
           isSyncInFlight = false;
         }
@@ -3074,7 +3138,7 @@ export async function runContinuous247SyncTick(
       lastSyncAttemptPushAtMs: lastPushAttemptAt,
       hasSyncError: Boolean(latestCfg.lastSyncError),
       isSyncInFlight,
-      heartbeatIntervalMs: 60_000,
+      heartbeatIntervalMs: 5 * 60_000,
     });
 
     if (needsPush) {

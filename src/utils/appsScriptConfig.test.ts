@@ -6,6 +6,7 @@ import {
   isRealAppsScriptUrl,
   mergePermanentAppsScriptConfig,
   shouldRunScheduledPush,
+  shouldSkipFullSheetPull,
   validateAppsScriptUrl,
 } from './appsScriptConfig';
 
@@ -170,3 +171,80 @@ test('shouldRunScheduledPush retries errors, pushes mutations, and runs 24/7 hea
     false
   );
 });
+
+test('shouldSkipFullSheetPull skips heavy full pulls only when remote version is unchanged within reconcile window', () => {
+  const now = 2_000_000;
+  // Unchanged version pulled 20s ago -> skip full pull
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: false,
+      nowMs: now,
+      lastFullPullAtMs: now - 20_000,
+      remoteVersion: 12345,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    true
+  );
+  // Remote version bumped -> must pull
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: false,
+      nowMs: now,
+      lastFullPullAtMs: now - 20_000,
+      remoteVersion: 12346,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    false
+  );
+  // Forced pull -> always pull
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: true,
+      nowMs: now,
+      lastFullPullAtMs: now - 20_000,
+      remoteVersion: 12345,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    false
+  );
+  // Reconcile interval elapsed -> pull for safety
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: false,
+      nowMs: now,
+      lastFullPullAtMs: now - 301_000,
+      remoteVersion: 12345,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    false
+  );
+  // Version check failed (0) -> do not blindly skip
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: false,
+      nowMs: now,
+      lastFullPullAtMs: now - 20_000,
+      remoteVersion: 0,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    false
+  );
+  // Never pulled before -> must pull
+  assert.equal(
+    shouldSkipFullSheetPull({
+      force: false,
+      nowMs: now,
+      lastFullPullAtMs: 0,
+      remoteVersion: 12345,
+      lastKnownRemoteVersion: 12345,
+      reconcileIntervalMs: 300_000,
+    }),
+    false
+  );
+});
+

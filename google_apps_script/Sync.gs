@@ -293,12 +293,16 @@ function handleSyncFromServer_(payload) {
 
     var tabs = Object.keys(snapshot);
     var syncedTabs = 0;
+    var insertedNewSheet = false;
     for (var i = 0; i < tabs.length; i++) {
       var tab = tabs[i];
       var rows = snapshot[tab];
       if (!Array.isArray(rows) || rows.length === 0) continue;
       var sheet = ss.getSheetByName(tab);
-      if (!sheet) sheet = ss.insertSheet(tab);
+      if (!sheet) {
+        sheet = ss.insertSheet(tab);
+        insertedNewSheet = true;
+      }
       var hdr = rows[0];
       var filteredRows = [hdr];
 
@@ -362,9 +366,11 @@ function handleSyncFromServer_(payload) {
       syncedTabs++;
     }
     SpreadsheetApp.flush();
-    try {
-      applyApprovalDropdowns_(ss);
-    } catch (e) {}
+    if (insertedNewSheet || payload.applyDropdowns === true) {
+      try {
+        applyApprovalDropdowns_(ss);
+      } catch (e) {}
+    }
     if (typeof getOrBumpSyncVersion_ === 'function') {
       getOrBumpSyncVersion_('sync', 'FULL_SNAPSHOT_SYNC', String(syncedTabs), admin.AdminEmail);
     }

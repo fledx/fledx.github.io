@@ -922,6 +922,8 @@ function handleAdminAssignMechanicJob_(payload) {
     '',
     new Date().toISOString()
   ]);
+  invalidateReqSheetCache_('Mechanic_Jobs');
+  bumpSyncVersionSafe_('Mechanic_Jobs', 'adminAssignMechanicJob');
   return jsonOk_('Job assigned successfully.', { JobID: jobId });
 }
 
@@ -983,10 +985,9 @@ function handleAdminReviewMechanicOvertime_(payload) {
 
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]) === otId) {
-      sheet.getRange(i + 1, 9).setValue(decision);
-      sheet.getRange(i + 1, 10).setValue('admin@fledx.ae');
-      sheet.getRange(i + 1, 11).setValue(new Date().toISOString());
-      sheet.getRange(i + 1, 12).setValue(remarks);
+      sheet.getRange(i + 1, 9, 1, 4).setValues([[decision, 'admin@fledx.ae', new Date().toISOString(), remarks]]);
+      invalidateReqSheetCache_('Mechanic_Overtime');
+      bumpSyncVersionSafe_('Mechanic_Overtime', 'adminReviewMechanicOvertime');
       return jsonOk_('Overtime ' + decision.toLowerCase(), { OvertimeID: otId });
     }
   }
@@ -1085,14 +1086,18 @@ function handleAdminSaveTeamContact_(payload) {
     for (var i = 1; i < data.length; i++) {
       if (String(data[i][0]) === contactId) {
         var row = i + 1;
-        sheet.getRange(row, 2).setValue(payload.NameEnglish || '');
-        sheet.getRange(row, 3).setValue(payload.NameArabic || '');
-        sheet.getRange(row, 4).setValue(payload.DepartmentEnglish || '');
-        sheet.getRange(row, 5).setValue(payload.DepartmentArabic || '');
-        sheet.getRange(row, 6).setValue(payload.WhatsAppNumber || '');
-        sheet.getRange(row, 7).setValue(payload.PhoneNumber || '');
-        sheet.getRange(row, 8).setValue(payload.Status || 'ACTIVE');
-        sheet.getRange(row, 9).setValue(Number(payload.DisplayOrder || 1));
+        sheet.getRange(row, 2, 1, 8).setValues([[
+          payload.NameEnglish || '',
+          payload.NameArabic || '',
+          payload.DepartmentEnglish || '',
+          payload.DepartmentArabic || '',
+          payload.WhatsAppNumber || '',
+          payload.PhoneNumber || '',
+          payload.Status || 'ACTIVE',
+          Number(payload.DisplayOrder || 1)
+        ]]);
+        invalidateReqSheetCache_('Team_Contacts');
+        bumpSyncVersionSafe_('Team_Contacts', 'adminSaveTeamContact');
         return jsonOk_('Contact updated successfully.', { ContactID: contactId });
       }
     }
@@ -1111,6 +1116,8 @@ function handleAdminSaveTeamContact_(payload) {
     Number(payload.DisplayOrder || 1),
     new Date().toISOString()
   ]);
+  invalidateReqSheetCache_('Team_Contacts');
+  bumpSyncVersionSafe_('Team_Contacts', 'adminSaveTeamContact');
   return jsonOk_('Contact created successfully.', { ContactID: newId });
 }
 
@@ -1200,6 +1207,8 @@ function handleSubmitEmergencyAlert_(payload) {
     gMapsUrl,
     (lat !== '' && lng !== '') ? 'TRUE' : 'FALSE'
   ]);
+  invalidateReqSheetCache_('Emergency_Alerts');
+  bumpSyncVersionSafe_('Emergency_Alerts', 'submitEmergencyAlert');
   return jsonOk_('Emergency alert sent.', { AlertID: alertId });
 }
 
@@ -1212,8 +1221,9 @@ function handleResolveEmergencyAlert_(payload) {
   var data = sheet.getDataRange().getValues();
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]) === alertId) {
-      sheet.getRange(i + 1, 10).setValue('RESOLVED');
-      sheet.getRange(i + 1, 11).setValue(payload.AdminRemarks || 'Resolved by admin');
+      sheet.getRange(i + 1, 10, 1, 2).setValues([['RESOLVED', payload.AdminRemarks || 'Resolved by admin']]);
+      invalidateReqSheetCache_('Emergency_Alerts');
+      bumpSyncVersionSafe_('Emergency_Alerts', 'resolveEmergencyAlert');
       return jsonOk_('Emergency resolved.');
     }
   }
@@ -1259,9 +1269,11 @@ function handleAdminSendAlertNotification_(payload) {
   }
 
   var now = new Date().toISOString();
+  var baseTs = Date.now();
+  var batchRows = [];
   for (var k = 0; k < recipients.length; k++) {
-    notifSheet.appendRow([
-      'NTF-' + Date.now() + '-' + k,
+    batchRows.push([
+      'NTF-' + baseTs + '-' + k,
       recipients[k],
       title,
       message,
@@ -1269,6 +1281,12 @@ function handleAdminSendAlertNotification_(payload) {
       'FALSE',
       now
     ]);
+  }
+  if (batchRows.length > 0) {
+    var startRow = Math.max(2, notifSheet.getLastRow() + 1);
+    notifSheet.getRange(startRow, 1, batchRows.length, 7).setValues(batchRows);
+    invalidateReqSheetCache_('Notifications');
+    bumpSyncVersionSafe_('Notifications', 'adminSendAlertNotification');
   }
   return jsonOk_('Alert sent to ' + recipients.length + ' recipient(s).', { sentCount: recipients.length });
 }

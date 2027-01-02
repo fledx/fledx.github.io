@@ -98,7 +98,7 @@ function handleSendChatMessage_(payload) {
   };
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
+    getOrBumpSyncVersion_('Chat_Messages', 'sendChatMessage', msgId, riderId);
   }
 
   return jsonOk_('Message sent.', normalizeChatMessageGas_(msgRecord));

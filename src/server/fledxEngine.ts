@@ -53,6 +53,7 @@ import {
 import { SANIYA_PARTS_SEED } from './saniyaPartsSeed.ts';
 import { HONDA_150_PARTS_SEED } from './honda150PartsSeed.ts';
 import { getRealtimeVersionState, publishRealtimeChange } from './realtimeHub.ts';
+import { inferModuleFromAction } from '../utils/gasCache.ts';
 import {
   ensureCentralDriveStructure,
   revokeDriveFileAccessForGmail,
@@ -1746,12 +1747,8 @@ function saveDb(db: FledxDatabase) {
   lastEntitySnapshotMap = buildEntityHashMap(db);
   if (!suppressOutboundQueueDiff) {
     const rawAct = String(activeSyncContext.action || 'general');
-    const isTrackingEvt =
-      /^(riderStartDuty|riderEndDuty|riderUpdateLiveLocation|riderBatchSyncLocations|riderSendHeartbeat|adminAcknowledgeTrackingAlert|adminUpdateTrackingRetentionPolicy|adminRunTrackingHealthSweep|TRACKING_HEALTH_SWEEP)$/i.test(
-        rawAct
-      );
     publishRealtimeChange({
-      module: isTrackingEvt ? 'tracking' : rawAct.toLowerCase(),
+      module: inferModuleFromAction(rawAct, 'general'),
       action: activeSyncContext.action || 'DB_UPDATE',
       actor: activeSyncContext.actor || 'SYSTEM',
       sourceApp: activeSyncContext.sourceSystem || 'BACKEND_API',
@@ -2906,6 +2903,14 @@ export function mergeSheetApprovalsIntoDb(snapshot: Record<string, Array<Array<u
       logActivity(db, 'SYSTEM', 'GOOGLE_SHEET', 'GOOGLE_SHEET_APPROVAL_SYNC', changes.join('; '));
     }
     saveDb(db);
+    if (changes.length > 0 || reconciled.deletedCount > 0) {
+      publishRealtimeChange({
+        module: 'general',
+        action: 'GOOGLE_SHEET_SYNC',
+        actor: 'GOOGLE_SHEET',
+        sourceApp: 'GOOGLE_SHEET',
+      });
+    }
   }
   return { updatedCount: changes.length, changes };
   } finally {
@@ -4622,6 +4627,26 @@ export async function dispatchFledxAction(payload: Record<string, unknown>): Pro
             ProfileLocked: 'FALSE',
             ProfileUpdatedOnceAt: '',
           });
+          if (!Array.isArray(db.Rider_Tracking_Alerts)) db.Rider_Tracking_Alerts = [];
+          const regAlertKey = `NEW_RIDER_REGISTERED:${riderId}:REGISTRATION`;
+          if (!db.Rider_Tracking_Alerts.some((a: Record<string, unknown>) => String(a.Alert_Key || '') === regAlertKey)) {
+            db.Rider_Tracking_Alerts.push({
+              Alert_ID: generateId('TRKA'),
+              Alert_Key: regAlertKey,
+              Alert_Type: 'NEW_RIDER_REGISTERED',
+              Severity: 'LOW',
+              Rider_ID: riderId,
+              Rider_Name: fullName,
+              Bike_Number: bikeNumber,
+              Message: `New rider registered: ${fullName} (${riderId})${bikeNumber ? ` · Bike ${bikeNumber}` : ''}. Awaiting approval & GPS setup.`,
+              Alert_Status: 'OPEN',
+              Acknowledged_By: '',
+              Acknowledged_At: '',
+              Resolved_At: '',
+              Created_At: ts,
+              Updated_At: ts,
+            });
+          }
           logActivity(db, 'RIDER', riderId, 'REGISTER', `New rider registered (pending Admin approval): ${fullName}.${bikeNumber ? ` Bike: ${bikeNumber}` : ''}`);
           saveDb(db);
           return ok('Registration submitted! Please wait for Admin approval before logging in.', {

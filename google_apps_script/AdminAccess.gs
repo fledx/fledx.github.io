@@ -253,7 +253,7 @@ function handleShareAdminAccessGas_(payload) {
       Updated_At: nowDubai_()
     });
   }
-  getOrBumpSyncVersion_('admins', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
+  getOrBumpSyncVersion_('Admin_Users', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
   logActivity_('ADMIN', ctx.admin.AdminID, mode === 'REVOKE' ? 'REVOKE_GOOGLE_ACCESS' : 'SHARE_GOOGLE_ACCESS', email + ' => Drive:' + res.driveStatus + ', Sheet:' + res.sheetStatus);
   return jsonOk_('Google Drive and Sheets sharing status updated.', res);
 }

@@ -19,7 +19,7 @@ export interface RealtimeChangePayload {
 
 const BROADCAST_CHANNEL_NAME = 'fledx_realtime_sync_v1';
 const LOCAL_STORAGE_PING_KEY = 'fledx_sync_ping_v1';
-const GAS_VERSION_POLL_MS = 12000;
+const GAS_VERSION_POLL_MS = 6000;
 const EXPRESS_VERSION_POLL_MS = 3000;
 const LONG_REF_CLEAR_ACTIONS = new Set(['manageDropdowns', 'updateSettings', 'adminSavePart', 'FULL_RESYNC']);
 

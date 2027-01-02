@@ -146,3 +146,27 @@ export function shouldRunScheduledPush(input: ScheduledSyncDecisionInput): boole
   if (input.nowMs - input.lastSyncedAtMs >= heartbeatMs) return true;
   return false;
 }
+
+export interface FullPullDecisionInput {
+  force: boolean;
+  nowMs: number;
+  lastFullPullAtMs: number;
+  remoteVersion: number;
+  lastKnownRemoteVersion: number;
+  reconcileIntervalMs?: number;
+}
+
+/**
+ * Pure predicate deciding whether a scheduled Apps Script pull can skip downloading
+ * all spreadsheet tabs because the lightweight remote sync version has not changed.
+ */
+export function shouldSkipFullSheetPull(input: FullPullDecisionInput): boolean {
+  if (input.force) return false;
+  if (input.remoteVersion <= 0) return false;
+  if (input.lastKnownRemoteVersion <= 0) return false;
+  if (input.remoteVersion !== input.lastKnownRemoteVersion) return false;
+  const reconcileMs = input.reconcileIntervalMs ?? 5 * 60_000;
+  if (input.lastFullPullAtMs <= 0) return false;
+  return input.nowMs - input.lastFullPullAtMs < reconcileMs;
+}
+

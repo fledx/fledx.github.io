@@ -955,20 +955,21 @@ export default function MechanicPortal({ defaultTab = 'dashboard' }: MechanicPor
 
   const mechPolling = useActivePolling(() => loadAllMechanicData('active', true), Boolean(mechanic));
   useRealtimeSync((evt) => {
-    const m = String(evt?.module || '');
-    if (!m || m === 'general' || m === 'system') {
+    const m = String(evt?.module || '').trim().toLowerCase();
+    if (!m || m === 'general' || m === 'system' || m === 'all') {
       return loadAllMechanicData('active');
     }
     const relevant: Record<string, 'duty' | 'attendance' | 'oil' | 'jobs' | 'overtime' | 'notifications' | 'active'> = {
-      Oil_Change: 'oil',
-      Mechanic_Assignments: 'oil',
-      Mechanic_Jobs: 'jobs',
-      Mechanic_Attendance: 'attendance',
-      Mechanic_Duty: 'duty',
-      Mechanic_Overtime: 'overtime',
-      Notifications: 'notifications',
-      Mechanics: 'active',
-      Oil_Change_Parts: 'active',
+      oil_change: 'oil',
+      oil: 'oil',
+      mechanic_assignments: 'oil',
+      mechanic_jobs: 'jobs',
+      mechanic_attendance: 'attendance',
+      mechanic_duty: 'duty',
+      mechanic_overtime: 'overtime',
+      notifications: 'notifications',
+      mechanics: 'active',
+      oil_change_parts: 'active',
     };
     const nextScope = relevant[m];
     if (!nextScope) return;

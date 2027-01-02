@@ -3,6 +3,7 @@ import {
   DEFAULT_TRACKING_THRESHOLDS,
   buildTrackingAlertKey,
   classifyRiderTrackingStatus,
+  detectStoppedLocations,
   filterLiveRiders,
   formatDubaiDateKey,
   formatDubaiTimestamp,
@@ -49,7 +50,7 @@ function upsertSetting(db: Record<string, any>, key: string, value: string, desc
   }
 }
 
-export function getTrackingThresholds(db: Record<string, any>): TrackingThresholds {
+export function getTrackingThresholds(db: Record<string, any>): Required<TrackingThresholds> {
   return {
     delayedGpsSeconds: getSettingNumber(
       db,
@@ -71,6 +72,41 @@ export function getTrackingThresholds(db: Record<string, any>): TrackingThreshol
       DEFAULT_TRACKING_THRESHOLDS.retentionDays,
       1,
       365
+    ),
+    movingIntervalSeconds: getSettingNumber(
+      db,
+      'TRACKING_MOVING_INTERVAL_SECONDS',
+      DEFAULT_TRACKING_THRESHOLDS.movingIntervalSeconds,
+      10,
+      120
+    ),
+    stationaryIntervalSeconds: getSettingNumber(
+      db,
+      'TRACKING_STATIONARY_INTERVAL_SECONDS',
+      DEFAULT_TRACKING_THRESHOLDS.stationaryIntervalSeconds,
+      30,
+      600
+    ),
+    stopRadiusMeters: getSettingNumber(
+      db,
+      'TRACKING_STOP_RADIUS_METERS',
+      DEFAULT_TRACKING_THRESHOLDS.stopRadiusMeters,
+      10,
+      250
+    ),
+    minStopMinutes: getSettingNumber(
+      db,
+      'TRACKING_MIN_STOP_MINUTES',
+      DEFAULT_TRACKING_THRESHOLDS.minStopMinutes,
+      1,
+      120
+    ),
+    maxAccuracyMeters: getSettingNumber(
+      db,
+      'TRACKING_MAX_ACCURACY_METERS',
+      DEFAULT_TRACKING_THRESHOLDS.maxAccuracyMeters,
+      10,
+      500
     ),
   };
 }
@@ -709,12 +745,24 @@ export async function handleTrackingAction(
           createdAt: nowStr,
         });
 
-        resolveAlertsForRider(
+        const resolvedCount = resolveAlertsForRider(
           db,
           info.riderId,
-          ['GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'],
+          ['GPS_DISABLED', 'GPS_PERMISSION_REVOKED', 'GPS_DELAYED', 'NETWORK_UNAVAILABLE', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'],
           nowStr
         );
+        if (resolvedCount > 0) {
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'LOCATION_SHARING_RESTORED',
+            severity: 'LOW',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) location sharing resumed with valid GPS update.`,
+            scopeToken: `${formatDubaiDateKey(nowMs)}:${tsCheck.timestamp.slice(11, 16)}`,
+            nowStr,
+          });
+        }
         const classification = syncClassificationIntoRows(liveRow, deviceRow, nowMs, thresholds);
         ctx.saveDb(db);
 
@@ -722,7 +770,114 @@ export async function handleTrackingAction(
           liveLocation: liveRow,
           deviceStatus: deviceRow,
           classification,
+          thresholds,
           historyAdded: histRes.added,
+        });
+      });
+    }
+
+    case 'riderCompleteTrackingSetup': {
+      return ctx.withLock(() => {
+        const db = ctx.loadDb();
+        ensureTrackingTables(db);
+        const { rider } = ctx.requireRider(db, token);
+        const info = findRiderBikeInfo(ctx, db, rider);
+        const nowStr = ctx.nowDubai();
+        const nowMs = Date.now();
+        const thresholds = getTrackingThresholds(db);
+
+        const liveRow = getOrCreateLiveRow(db, info.riderId);
+        const deviceRow = getOrCreateDeviceRow(db, info.riderId);
+        const gpsPerm = String(payload?.gpsPermission || 'GRANTED').trim().toUpperCase();
+        const backgroundPerm = String(payload?.backgroundPermission || gpsPerm).trim().toUpperCase();
+
+        liveRow.Rider_Name = info.riderName;
+        liveRow.Bike_ID = info.bikeId;
+        liveRow.Bike_Number = info.bikeNumber;
+        liveRow.Mobile_Number = info.mobile;
+        liveRow.Last_Heartbeat = nowStr;
+        liveRow.Tracking_Mode = String(payload?.trackingMode || 'AUTOMATIC').toUpperCase();
+        liveRow.Updated_At = nowStr;
+
+        deviceRow.Rider_Name = info.riderName;
+        deviceRow.Bike_Number = info.bikeNumber;
+        deviceRow.Device_Platform = String(payload?.platform || deviceRow.Device_Platform || 'WEB').trim();
+        deviceRow.GPS_Permission_Status = gpsPerm;
+        deviceRow.Background_Mode =
+          gpsPerm === 'GRANTED' ? `AUTO_BACKGROUND_${backgroundPerm}` : 'PERMISSION_PENDING';
+        deviceRow.Online_Status = 'ONLINE';
+        deviceRow.Last_Heartbeat = nowStr;
+        deviceRow.Updated_At = nowStr;
+
+        if (payload?.latitude !== undefined && payload?.longitude !== undefined) {
+          const coord = sanitizeCoordinates({
+            latitude: payload.latitude,
+            longitude: payload.longitude,
+            accuracy: payload.accuracy,
+            speed: payload.speed,
+            speedUnit: payload.speedUnit === 'kmh' ? 'kmh' : 'mps',
+            heading: payload.heading,
+          });
+          const tsCheck = validateServerTrackingTimestamp(payload?.timestamp, nowMs, 120_000, thresholds.retentionDays * 86_400_000);
+          if (coord.ok && tsCheck.ok) {
+            liveRow.Latitude = coord.latitude;
+            liveRow.Longitude = coord.longitude;
+            liveRow.Accuracy_M = coord.accuracyM ?? '';
+            liveRow.Speed = coord.speedKmh;
+            liveRow.Heading = coord.heading ?? '';
+            liveRow.Location_Timestamp = tsCheck.timestamp;
+            deviceRow.Last_GPS_Update = tsCheck.timestamp;
+            appendHistoryPoint(db, ctx.generateId, {
+              riderId: info.riderId,
+              bikeNumber: info.bikeNumber,
+              latitude: coord.latitude,
+              longitude: coord.longitude,
+              accuracyM: coord.accuracyM,
+              speedKmh: coord.speedKmh,
+              heading: coord.heading,
+              dutyStatus: String(liveRow.Duty_Status || 'OFF_DUTY'),
+              timestamp: tsCheck.timestamp,
+              timestampMs: tsCheck.ms,
+              pointType: 'INITIAL_SETUP',
+              createdAt: nowStr,
+            });
+          }
+        }
+
+        if (gpsPerm === 'GRANTED') {
+          resolveAlertsForRider(db, info.riderId, ['GPS_DISABLED', 'GPS_PERMISSION_REVOKED'], nowStr);
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'TRACKING_SETUP_COMPLETED',
+            severity: 'LOW',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) completed one-time automatic GPS tracking setup.`,
+            scopeToken: 'SETUP',
+            nowStr,
+          });
+        } else if (gpsPerm === 'DENIED' || gpsPerm === 'REVOKED') {
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'GPS_PERMISSION_REVOKED',
+            severity: 'HIGH',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) denied location permission during tracking setup.`,
+            scopeToken: formatDubaiDateKey(nowMs),
+            nowStr,
+          });
+        }
+
+        const classification = syncClassificationIntoRows(liveRow, deviceRow, nowMs, thresholds);
+        ctx.logActivity(db, 'RIDER', info.riderId, 'TRACKING_SETUP', `One-time GPS setup completed (permission=${gpsPerm}).`);
+        ctx.saveDb(db);
+
+        return ctx.ok('Automatic location tracking setup saved.', {
+          liveLocation: liveRow,
+          deviceStatus: deviceRow,
+          classification,
+          thresholds,
         });
       });
     }
@@ -895,20 +1050,75 @@ export async function handleTrackingAction(
         if (!isPushTokenRevokedOrInvalid(pushStatus)) {
           resolveAlertsForRider(db, info.riderId, ['OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
         }
-        if (gpsPerm === 'DENIED') {
+        const bgModeHb = String(payload?.backgroundMode || deviceRow.Background_Mode || '').toUpperCase();
+        const errMsgHb = String(payload?.errorMessage || '').toUpperCase();
+        if (gpsPerm === 'DENIED' || gpsPerm === 'REVOKED') {
           createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
-            alertType: 'GPS_DISABLED',
-            severity: dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM',
+            alertType: 'GPS_PERMISSION_REVOKED',
+            severity: 'HIGH',
             riderId: info.riderId,
             riderName: info.riderName,
             bikeNumber: info.bikeNumber,
-            message: `${info.riderName} (${info.riderId}) has GPS location permission denied (${dutyStatus}).`,
+            message: `${info.riderName} (${info.riderId}) revoked GPS location permission.`,
             scopeToken: todayKey,
             nowStr,
             notifyRider: true,
           });
+        } else if (
+          gpsPerm === 'GPS_OFF' ||
+          gpsPerm === 'DISABLED' ||
+          bgModeHb === 'GPS_OFF' ||
+          bgModeHb === 'GPS_DISABLED' ||
+          errMsgHb.includes('GPS_DISABLED')
+        ) {
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'GPS_DISABLED',
+            severity: 'HIGH',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) turned off device GPS / location services.`,
+            scopeToken: todayKey,
+            nowStr,
+            notifyRider: true,
+          });
+        } else if (bgModeHb === 'NETWORK_UNAVAILABLE' || errMsgHb.includes('NETWORK_UNAVAILABLE')) {
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'NETWORK_UNAVAILABLE',
+            severity: 'MEDIUM',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) reported network unavailable; queuing GPS points locally.`,
+            scopeToken: todayKey,
+            nowStr,
+          });
         } else if (gpsPerm === 'GRANTED') {
-          resolveAlertsForRider(db, info.riderId, ['GPS_DISABLED'], nowStr);
+          const rec = resolveAlertsForRider(db, info.riderId, ['GPS_DISABLED', 'GPS_PERMISSION_REVOKED', 'NETWORK_UNAVAILABLE'], nowStr);
+          if (rec > 0) {
+            createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+              alertType: 'LOCATION_SHARING_RESTORED',
+              severity: 'LOW',
+              riderId: info.riderId,
+              riderName: info.riderName,
+              bikeNumber: info.bikeNumber,
+              message: `${info.riderName} (${info.riderId}) restored GPS permission & location sharing.`,
+              scopeToken: `${todayKey}:${nowStr.slice(11, 16)}`,
+              nowStr,
+            });
+          }
+        }
+        if (String(payload?.backgroundMode || '').toUpperCase() === 'NETWORK_UNAVAILABLE') {
+          createOrKeepAlert(db, ctx.generateId, ctx.addNotification, {
+            alertType: 'NETWORK_UNAVAILABLE',
+            severity: 'MEDIUM',
+            riderId: info.riderId,
+            riderName: info.riderName,
+            bikeNumber: info.bikeNumber,
+            message: `${info.riderName} (${info.riderId}) internet connection unavailable — buffering GPS offline.`,
+            scopeToken: todayKey,
+            nowStr,
+          });
         }
 
         const classification = syncClassificationIntoRows(liveRow, deviceRow, nowMs, thresholds);
@@ -1160,6 +1370,7 @@ export async function handleTrackingAction(
           Helmet_Branding: String(rider.Helmet_Branding || '').trim(),
           Box_Brand: String(rider.Box_Brand || '').trim(),
           Box_Branding: String(rider.Box_Branding || '').trim(),
+          RegistrationDate: String(rider.RegistrationDate || rider.CreatedAt || '').trim(),
         },
         assignedBike: info.activeBike,
         liveLocation: liveRow,
@@ -1229,6 +1440,17 @@ export async function handleTrackingAction(
       );
 
       const summary = summarizeRoutePoints(points);
+      const thresholds = getTrackingThresholds(db);
+      const resolvedBikeNumber = targetBike || (matchedRider ? findRiderBikeInfo(ctx, db, matchedRider).bikeNumber : '');
+      const resolvedRiderName = matchedRider ? String(matchedRider.FullName || '') : '';
+      const stops = detectStoppedLocations(points, {
+        riderId: resolvedRiderId,
+        riderName: resolvedRiderName,
+        bikeNumber: resolvedBikeNumber,
+        stopRadiusMeters: thresholds.stopRadiusMeters,
+        minStopMinutes: thresholds.minStopMinutes,
+        maxAccuracyMeters: thresholds.maxAccuracyMeters,
+      });
       const totalPoints = points.length;
       const pageSizeRaw = Number(payload?.pageSize);
       const pageSize =
@@ -1246,10 +1468,11 @@ export async function handleTrackingAction(
 
       return ctx.ok('Rider location history loaded.', {
         riderId: resolvedRiderId,
-        riderName: matchedRider ? String(matchedRider.FullName || '') : '',
-        bikeNumber: targetBike || (matchedRider ? findRiderBikeInfo(ctx, db, matchedRider).bikeNumber : ''),
+        riderName: resolvedRiderName,
+        bikeNumber: resolvedBikeNumber,
         dateKey,
         points: pagedPoints,
+        stops,
         pagination: {
           page,
           pageSize,
@@ -1323,10 +1546,35 @@ export async function handleTrackingAction(
           60,
           Math.min(7200, Math.round(Number(payload?.offlineHeartbeatSeconds ?? current.offlineHeartbeatSeconds)))
         );
+        const movingIntervalSeconds = Math.max(
+          10,
+          Math.min(120, Math.round(Number(payload?.movingIntervalSeconds ?? current.movingIntervalSeconds)))
+        );
+        const stationaryIntervalSeconds = Math.max(
+          30,
+          Math.min(600, Math.round(Number(payload?.stationaryIntervalSeconds ?? current.stationaryIntervalSeconds)))
+        );
+        const stopRadiusMeters = Math.max(
+          10,
+          Math.min(250, Math.round(Number(payload?.stopRadiusMeters ?? current.stopRadiusMeters)))
+        );
+        const minStopMinutes = Math.max(
+          1,
+          Math.min(120, Math.round(Number(payload?.minStopMinutes ?? current.minStopMinutes)))
+        );
+        const maxAccuracyMeters = Math.max(
+          10,
+          Math.min(500, Math.round(Number(payload?.maxAccuracyMeters ?? current.maxAccuracyMeters)))
+        );
 
         upsertSetting(db, 'TRACKING_RETENTION_DAYS', String(retentionDays), 'Location history retention days (1-365)');
         upsertSetting(db, 'TRACKING_DELAYED_GPS_SECONDS', String(delayedGpsSeconds), 'Seconds without GPS update before Yellow delayed state');
-        upsertSetting(db, 'TRACKING_OFFLINE_HEARTBEAT_SECONDS', String(offlineHeartbeatSeconds), 'Seconds without heartbeat before Red offline state');
+        upsertSetting(db, 'TRACKING_OFFLINE_HEARTBEAT_SECONDS', String(offlineHeartbeatSeconds), 'Seconds without heartbeat before Red unreachable state');
+        upsertSetting(db, 'TRACKING_MOVING_INTERVAL_SECONDS', String(movingIntervalSeconds), 'Target GPS update interval when moving (seconds)');
+        upsertSetting(db, 'TRACKING_STATIONARY_INTERVAL_SECONDS', String(stationaryIntervalSeconds), 'Target GPS update interval when stationary (seconds)');
+        upsertSetting(db, 'TRACKING_STOP_RADIUS_METERS', String(stopRadiusMeters), 'Stop detection radius threshold (meters)');
+        upsertSetting(db, 'TRACKING_MIN_STOP_MINUTES', String(minStopMinutes), 'Minimum stationary duration to detect a stop (minutes)');
+        upsertSetting(db, 'TRACKING_MAX_ACCURACY_METERS', String(maxAccuracyMeters), 'Maximum GPS accuracy radius accepted for stop detection (meters)');
 
         const beforeCount = db.Rider_Location_History.length;
         db.Rider_Location_History = pruneLocationHistoryByRetention(db.Rider_Location_History, retentionDays);
@@ -1337,12 +1585,21 @@ export async function handleTrackingAction(
           'ADMIN',
           String(admin.AdminEmail || admin.AdminID),
           'UPDATE_TRACKING_POLICY',
-          `Tracking policy updated: retention=${retentionDays}d, delayed=${delayedGpsSeconds}s, offline=${offlineHeartbeatSeconds}s (pruned ${prunedCount} old points).`
+          `Tracking policy updated: retention=${retentionDays}d, delayed=${delayedGpsSeconds}s, offline=${offlineHeartbeatSeconds}s, moving=${movingIntervalSeconds}s, stationary=${stationaryIntervalSeconds}s (pruned ${prunedCount} old points).`
         );
         ctx.saveDb(db);
 
-        return ctx.ok('Tracking retention & health thresholds saved.', {
-          thresholds: { retentionDays, delayedGpsSeconds, offlineHeartbeatSeconds },
+        return ctx.ok('Tracking intervals, stop rules & retention policy saved.', {
+          thresholds: {
+            retentionDays,
+            delayedGpsSeconds,
+            offlineHeartbeatSeconds,
+            movingIntervalSeconds,
+            stationaryIntervalSeconds,
+            stopRadiusMeters,
+            minStopMinutes,
+            maxAccuracyMeters,
+          },
           prunedCount,
         });
       });

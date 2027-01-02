@@ -58,7 +58,7 @@ function onEditTrigger_(e) {
 
     var editedCol = String(headers[e.range.getColumn() - 1] || '');
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_(sheetName.toLowerCase(), 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+      getOrBumpSyncVersion_(sheetName, 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
     }
     var iKey = sheetName + ':' + recordId + ':SHEET_EDIT:' + Date.now();
     enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);

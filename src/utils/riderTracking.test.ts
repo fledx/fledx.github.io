@@ -5,12 +5,14 @@ import {
   calculateRouteDistanceKm,
   classifyRiderTrackingStatus,
   DEFAULT_TRACKING_THRESHOLDS,
+  detectStoppedLocations,
   filterLiveRiders,
   formatDubaiTimestamp,
   haversineDistanceKm,
   isDuplicateHistoryPoint,
   mergeAndDeduplicateOfflineQueue,
   pruneLocationHistoryByRetention,
+  resolveAdaptiveIntervalSeconds,
   sanitizeCoordinates,
   shouldMoveTriggerUpdate,
   summarizeRoutePoints,
@@ -333,7 +335,8 @@ test('classifyRiderTrackingStatus tracks OFF_DUTY riders with granted permission
   assert.equal(offDutyLive.color, 'GREEN');
   assert.equal(offDutyLive.isUpdating, true);
   assert.equal(offDutyLive.locationAvailable, true);
-  assert.match(offDutyLive.label, /Off Duty/i);
+  assert.equal(offDutyLive.detailedStatus, 'LOCATION_UPDATING');
+  assert.equal(offDutyLive.label, 'Location Updating');
 
   const denied = classifyRiderTrackingStatus(
     { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: freshTs },
@@ -343,7 +346,17 @@ test('classifyRiderTrackingStatus tracks OFF_DUTY riders with granted permission
   );
   assert.equal(denied.color, 'YELLOW');
   assert.equal(denied.locationAvailable, false);
-  assert.match(denied.label, /Unavailable/i);
+  assert.equal(denied.detailedStatus, 'GPS_PERMISSION_REVOKED');
+  assert.equal(denied.label, 'GPS Permission Revoked');
+
+  const disabled = classifyRiderTrackingStatus(
+    { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: freshTs },
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'ONLINE', GPS_Permission_Status: 'GPS_OFF', Last_Heartbeat: freshTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(disabled.detailedStatus, 'GPS_DISABLED');
+  assert.equal(disabled.label, 'GPS Disabled');
 
   const offDutyStale = classifyRiderTrackingStatus(
     { Duty_Status: 'OFF_DUTY', Latitude: 25.2, Longitude: 55.27, Location_Timestamp: staleTs },
@@ -353,7 +366,8 @@ test('classifyRiderTrackingStatus tracks OFF_DUTY riders with granted permission
   );
   assert.equal(offDutyStale.color, 'YELLOW');
   assert.equal(offDutyStale.isUpdating, false);
-  assert.match(offDutyStale.label, /Delayed/i);
+  assert.equal(offDutyStale.detailedStatus, 'LOCATION_DELAYED');
+  assert.equal(offDutyStale.label, 'Location Delayed');
 
   const pendingSetup = classifyRiderTrackingStatus(
     null,
@@ -363,5 +377,67 @@ test('classifyRiderTrackingStatus tracks OFF_DUTY riders with granted permission
   );
   assert.equal(pendingSetup.color, 'YELLOW');
   assert.equal(pendingSetup.locationAvailable, false);
-  assert.match(pendingSetup.label, /Setup Pending/i);
+  assert.equal(pendingSetup.detailedStatus, 'TRACKING_SETUP_REQUIRED');
+  assert.equal(pendingSetup.label, 'Tracking Setup Required');
+
+  const unreachableNoCoord = classifyRiderTrackingStatus(
+    null,
+    { Duty_Status: 'OFF_DUTY', Online_Status: 'OFFLINE', GPS_Permission_Status: 'GRANTED', Last_Heartbeat: staleTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(unreachableNoCoord.detailedStatus, 'DEVICE_UNREACHABLE');
+  assert.equal(unreachableNoCoord.uninstallSuspected, false);
+
+  const lastKnown = classifyRiderTrackingStatus(
+    { Latitude: 25.2, Longitude: 55.27, Location_Timestamp: staleTs },
+    { Online_Status: 'OFFLINE', GPS_Permission_Status: 'GRANTED', Last_Heartbeat: staleTs },
+    now,
+    DEFAULT_TRACKING_THRESHOLDS
+  );
+  assert.equal(lastKnown.detailedStatus, 'LAST_KNOWN_LOCATION');
+  assert.equal(lastKnown.label, 'Last Known Location');
+  assert.equal(lastKnown.uninstallSuspected, false);
+});
+
+test('resolveAdaptiveIntervalSeconds switches between moving and stationary intervals', () => {
+  assert.deepEqual(resolveAdaptiveIntervalSeconds(0), { intervalSeconds: 90, state: 'STATIONARY' });
+  assert.deepEqual(resolveAdaptiveIntervalSeconds(2.5), { intervalSeconds: 90, state: 'STATIONARY' });
+  assert.deepEqual(resolveAdaptiveIntervalSeconds(25), { intervalSeconds: 20, state: 'MOVING' });
+  assert.deepEqual(
+    resolveAdaptiveIntervalSeconds(35, { movingIntervalSeconds: 15, stationaryIntervalSeconds: 120 }),
+    { intervalSeconds: 15, state: 'MOVING' }
+  );
+});
+
+test('detectStoppedLocations identifies genuine stops and ignores weak accuracy drift', () => {
+  const baseMs = Date.UTC(2027, 0, 1, 9, 0, 0);
+  const pts = [
+    { Latitude: 25.2000, Longitude: 55.2700, Accuracy_M: 12, Location_Timestamp: formatDubaiTimestamp(baseMs) },
+    { Latitude: 25.2001, Longitude: 55.27005, Accuracy_M: 10, Location_Timestamp: formatDubaiTimestamp(baseMs + 2 * 60_000) },
+    // Poor accuracy spike should be ignored rather than breaking or creating fake stop
+    { Latitude: 25.2150, Longitude: 55.2900, Accuracy_M: 180, Location_Timestamp: formatDubaiTimestamp(baseMs + 3 * 60_000) },
+    { Latitude: 25.20005, Longitude: 55.27008, Accuracy_M: 15, Location_Timestamp: formatDubaiTimestamp(baseMs + 5 * 60_000) },
+    // Rider moves away
+    { Latitude: 25.2080, Longitude: 55.2780, Accuracy_M: 10, Location_Timestamp: formatDubaiTimestamp(baseMs + 10 * 60_000) },
+    // Brief 1-min pause should NOT qualify as stop (< 3 min)
+    { Latitude: 25.20802, Longitude: 55.27801, Accuracy_M: 8, Location_Timestamp: formatDubaiTimestamp(baseMs + 11 * 60_000) },
+    { Latitude: 25.2150, Longitude: 55.2850, Accuracy_M: 10, Location_Timestamp: formatDubaiTimestamp(baseMs + 15 * 60_000) },
+  ];
+
+  const stops = detectStoppedLocations(pts, {
+    riderId: '1001',
+    riderName: 'Ahmed Ali',
+    bikeNumber: 'DXB-102',
+    stopRadiusMeters: 35,
+    minStopMinutes: 3,
+    maxAccuracyMeters: 60,
+  });
+
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].riderId, '1001');
+  assert.equal(stops[0].bikeNumber, 'DXB-102');
+  assert.equal(stops[0].durationMinutes, 5);
+  assert.equal(stops[0].pointCount, 3);
+  assert.ok(Math.abs(stops[0].latitude - 25.20005) < 0.0005);
 });

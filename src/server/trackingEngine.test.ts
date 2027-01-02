@@ -466,3 +466,111 @@ test('Chronological guard, server timestamp validation, off-duty tracking, PENDI
   assert.equal(page2.data.pagination.hasMore, false);
 });
 
+test('One-time tracking setup, stopped locations, permission/GPS/network alerts, recovery alert, and adaptive intervals work', async () => {
+  const { ctx, db } = createTestContext();
+
+  // One-time setup with initial GPS fix
+  const setupRes = await handleTrackingAction(ctx, 'riderCompleteTrackingSetup', {
+    token: 'rider-1001',
+    gpsPermission: 'GRANTED',
+    latitude: 25.1972,
+    longitude: 55.2744,
+    accuracy: 10,
+    speed: 0,
+    platform: 'Android PWA',
+  });
+  assert.equal(setupRes.success, true);
+  assert.equal(setupRes.data.classification.detailedStatus, 'LOCATION_UPDATING');
+  assert.equal(db.Rider_Location_History[0].Point_Type, 'INITIAL_SETUP');
+  assert.ok(
+    db.Rider_Tracking_Alerts.some(
+      (a: any) => a.Alert_Type === 'TRACKING_SETUP_COMPLETED' && a.Rider_ID === '1001'
+    )
+  );
+
+  // Heartbeat reporting GPS permission revoked
+  await handleTrackingAction(ctx, 'riderSendHeartbeat', {
+    token: 'rider-1001',
+    gpsPermission: 'DENIED',
+    errorMessage: 'Permission denied',
+  });
+  assert.ok(
+    db.Rider_Tracking_Alerts.some(
+      (a: any) => a.Alert_Type === 'GPS_PERMISSION_REVOKED' && a.Alert_Status === 'OPEN'
+    )
+  );
+
+  // Live location recovery auto-resolves alert and creates LOCATION_SHARING_RESTORED
+  const recoverRes = await handleTrackingAction(ctx, 'riderUpdateLiveLocation', {
+    token: 'rider-1001',
+    latitude: 25.19721,
+    longitude: 55.27441,
+    accuracy: 12,
+    speed: 0,
+    speedUnit: 'kmh',
+    timestamp: formatDubaiTimestamp(Date.now() - 2_000),
+  });
+  assert.equal(recoverRes.success, true);
+  assert.ok(recoverRes.data.thresholds.movingIntervalSeconds >= 10);
+  assert.equal(
+    db.Rider_Tracking_Alerts.find((a: any) => a.Alert_Type === 'GPS_PERMISSION_REVOKED').Alert_Status,
+    'RESOLVED'
+  );
+  assert.ok(
+    db.Rider_Tracking_Alerts.some((a: any) => a.Alert_Type === 'LOCATION_SHARING_RESTORED')
+  );
+
+  // Network unavailable & GPS disabled heartbeats
+  await handleTrackingAction(ctx, 'riderSendHeartbeat', {
+    token: 'rider-1001',
+    gpsPermission: 'GRANTED',
+    backgroundMode: 'GPS_OFF',
+    errorMessage: 'GPS_DISABLED',
+  });
+  assert.ok(
+    db.Rider_Tracking_Alerts.some((a: any) => a.Alert_Type === 'GPS_DISABLED' && a.Alert_Status === 'OPEN')
+  );
+  await handleTrackingAction(ctx, 'riderSendHeartbeat', {
+    token: 'rider-1001',
+    gpsPermission: 'GRANTED',
+    backgroundMode: 'NETWORK_UNAVAILABLE',
+    errorMessage: 'NETWORK_UNAVAILABLE',
+  });
+  assert.ok(
+    db.Rider_Tracking_Alerts.some((a: any) => a.Alert_Type === 'NETWORK_UNAVAILABLE' && a.Alert_Status === 'OPEN')
+  );
+
+  // Update policy with adaptive intervals & stop detection rules
+  const polRes = await handleTrackingAction(ctx, 'adminUpdateTrackingRetentionPolicy', {
+    token: 'admin-tok',
+    retentionDays: 45,
+    delayedGpsSeconds: 150,
+    offlineHeartbeatSeconds: 360,
+    movingIntervalSeconds: 25,
+    stationaryIntervalSeconds: 100,
+    stopRadiusMeters: 40,
+    minStopMinutes: 3,
+    maxAccuracyMeters: 50,
+  });
+  assert.equal(polRes.success, true);
+  assert.equal(polRes.data.thresholds.movingIntervalSeconds, 25);
+  assert.equal(polRes.data.thresholds.stationaryIntervalSeconds, 100);
+  assert.equal(polRes.data.thresholds.stopRadiusMeters, 40);
+
+  // Stopped location detection in adminGetRiderLocationHistory
+  const today = formatDubaiDateKey();
+  const baseMs = Date.now() - 25 * 60_000;
+  db.Rider_Location_History = [
+    { History_ID: 'S1', Rider_ID: '1001', Bike_Number: 'DXB-55412', Latitude: 25.2000, Longitude: 55.2700, Accuracy_M: 10, Speed: 0, Location_Timestamp: formatDubaiTimestamp(baseMs), Date_Key: today },
+    { History_ID: 'S2', Rider_ID: '1001', Bike_Number: 'DXB-55412', Latitude: 25.20005, Longitude: 55.27005, Accuracy_M: 12, Speed: 0, Location_Timestamp: formatDubaiTimestamp(baseMs + 5 * 60_000), Date_Key: today },
+    { History_ID: 'S3', Rider_ID: '1001', Bike_Number: 'DXB-55412', Latitude: 25.2080, Longitude: 55.2800, Accuracy_M: 8, Speed: 35, Location_Timestamp: formatDubaiTimestamp(baseMs + 9 * 60_000), Date_Key: today },
+  ];
+  const histStops = await handleTrackingAction(ctx, 'adminGetRiderLocationHistory', {
+    token: 'admin-tok',
+    riderId: '1001',
+    dateKey: today,
+  });
+  assert.equal(histStops.success, true);
+  assert.equal(histStops.data.stops.length, 1);
+  assert.ok(histStops.data.stops[0].durationMinutes >= 5);
+});

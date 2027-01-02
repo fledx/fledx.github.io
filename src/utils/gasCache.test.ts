@@ -7,6 +7,7 @@ import {
   getInMemoryReadCache,
   getReadCacheTtlMs,
   getTargetedInvalidationActions,
+  inferModuleFromAction,
   invalidateFledxReadCache,
   setInMemoryReadCache,
 } from './gasCache';
@@ -68,3 +69,18 @@ test('buildReadCacheKey normalizes key ordering and strips token', () => {
   assert.equal(k1, k2);
   assert.equal(k1.includes('secret'), false);
 });
+
+test('inferModuleFromAction maps API actions to canonical sheet module names for cross-app sync', () => {
+  assert.equal(inferModuleFromAction('approveRider'), 'Riders');
+  assert.equal(inferModuleFromAction('registerRider'), 'Riders');
+  assert.equal(inferModuleFromAction('createHandover'), 'Handover');
+  assert.equal(inferModuleFromAction('sendChatMessage'), 'Chat_Messages');
+  assert.equal(inferModuleFromAction('adminAssignOilMechanic'), 'Oil_Change');
+  assert.equal(inferModuleFromAction('mechanicUpdateJob'), 'Mechanic_Jobs');
+  assert.equal(inferModuleFromAction('riderUpdateLiveLocation'), 'tracking');
+  assert.equal(inferModuleFromAction('riderStartDuty'), 'tracking');
+  assert.equal(inferModuleFromAction('riders'), 'Riders');
+  assert.equal(inferModuleFromAction('completelyUnknownAction'), 'general');
+  assert.equal(inferModuleFromAction('', 'system'), 'system');
+});
+

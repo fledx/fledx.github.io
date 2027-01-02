@@ -9613,7 +9613,16 @@ export default function AdminPanel() {
 
         {activeTab === 'live_tracking' && (
           <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500">Loading Live GPS Tracking...</div>}>
-            <AdminLiveTrackingTab realtimeVersion={adminRealtime.version} />
+            <AdminLiveTrackingTab
+              realtimeVersion={adminRealtime.version}
+              onOpenFullRiderProfile={(riderId) => {
+                const match = riders.find(
+                  (r) => String(r.RiderID || '').trim().toUpperCase() === riderId.trim().toUpperCase()
+                );
+                if (match) setSelectedRiderDetail(match);
+                setActiveTab('riders');
+              }}
+            />
           </Suspense>
         )}
 

@@ -20,16 +20,36 @@ export type DeviceConnectivityStatus =
   | 'UNREACHABLE'
   | 'MAYBE_UNINSTALLED';
 
+export type DetailedTrackingStatus =
+  | 'LOCATION_UPDATING'
+  | 'LOCATION_DELAYED'
+  | 'LAST_KNOWN_LOCATION'
+  | 'GPS_PERMISSION_REVOKED'
+  | 'GPS_DISABLED'
+  | 'NETWORK_UNAVAILABLE'
+  | 'DEVICE_UNREACHABLE'
+  | 'TRACKING_SETUP_REQUIRED';
+
 export interface TrackingThresholds {
   delayedGpsSeconds: number;
   offlineHeartbeatSeconds: number;
   retentionDays: number;
+  movingIntervalSeconds?: number;
+  stationaryIntervalSeconds?: number;
+  stopRadiusMeters?: number;
+  minStopMinutes?: number;
+  maxAccuracyMeters?: number;
 }
 
-export const DEFAULT_TRACKING_THRESHOLDS: TrackingThresholds = {
+export const DEFAULT_TRACKING_THRESHOLDS: Required<TrackingThresholds> = {
   delayedGpsSeconds: 120, // 2 minutes without GPS while online -> Yellow
-  offlineHeartbeatSeconds: 300, // 5 minutes without heartbeat -> Red (Offline / Unreachable)
+  offlineHeartbeatSeconds: 300, // 5 minutes without heartbeat -> Red (Unreachable)
   retentionDays: 30, // Configurable retention (default 30 days)
+  movingIntervalSeconds: 20, // Moving target: ~15-30s
+  stationaryIntervalSeconds: 90, // Stationary target: ~1-2 min
+  stopRadiusMeters: 35, // Movement radius threshold for stop detection
+  minStopMinutes: 3, // Minimum stationary duration to qualify as a stop
+  maxAccuracyMeters: 60, // Ignore weak GPS accuracy fixes for stop detection
 };
 
 export interface GeoPointInput {
@@ -39,12 +59,13 @@ export interface GeoPointInput {
   speedKmh?: number | null;
   heading?: number | null;
   timestamp: string;
-  pointType?: 'DUTY_START' | 'TRACK' | 'BACKGROUND_TRACK' | 'DUTY_END' | 'OFFLINE_SYNC';
+  pointType?: 'DUTY_START' | 'TRACK' | 'BACKGROUND_TRACK' | 'DUTY_END' | 'OFFLINE_SYNC' | 'INITIAL_SETUP';
 }
 
 export interface TrackingClassification {
   color: TrackingColor;
   deviceStatus: DeviceConnectivityStatus;
+  detailedStatus?: DetailedTrackingStatus;
   label: string;
   statusReason: string;
   gpsAgeSeconds: number | null;
@@ -52,6 +73,20 @@ export interface TrackingClassification {
   isUpdating: boolean;
   locationAvailable?: boolean;
   uninstallSuspected: boolean;
+}
+
+export interface StoppedLocation {
+  stopId: string;
+  riderId: string;
+  riderName: string;
+  bikeNumber: string;
+  latitude: number;
+  longitude: number;
+  startTime: string;
+  endTime: string;
+  durationMinutes: number;
+  pointCount: number;
+  avgAccuracyM: number | null;
 }
 
 export interface RouteSummary {
@@ -74,7 +109,9 @@ export type LiveTrackingFilterMode =
   | 'OFF_DUTY'
   | 'DELAYED'
   | 'UNAVAILABLE'
-  | 'NOT_UPDATING';
+  | 'NOT_UPDATING'
+  | 'SETUP_REQUIRED'
+  | 'PERMISSION_REVOKED';
 
 const DUBAI_OFFSET_MS = 4 * 60 * 60 * 1000;
 
@@ -480,8 +517,9 @@ export function classifyRiderTrackingStatus(
     return {
       color: 'RED',
       deviceStatus: 'MAYBE_UNINSTALLED',
-      label: 'Unavailable · Possible Uninstall',
-      statusReason: `Push token status is ${pushStatus} and device heartbeat is unavailable.`,
+      detailedStatus: 'DEVICE_UNREACHABLE',
+      label: 'Device Unreachable · Push Revoked',
+      statusReason: `Push token status is ${pushStatus} and device heartbeat is unavailable. Cannot confirm uninstall without OS signal.`,
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
@@ -490,21 +528,55 @@ export function classifyRiderTrackingStatus(
     };
   }
 
+  const networkOffline =
+    onlineRaw === 'OFFLINE' ||
+    String(deviceRow?.Background_Mode || '').toUpperCase() === 'NETWORK_UNAVAILABLE';
   const heartbeatExpired =
     heartbeatAgeSeconds === null || heartbeatAgeSeconds > thresholds.offlineHeartbeatSeconds;
   const explicitlyOffline =
     onlineRaw === 'OFFLINE' ||
     (onlineRaw !== 'ONLINE' && (explicitDeviceStatus === 'OFFLINE' || explicitDeviceStatus === 'UNREACHABLE'));
 
+  if (networkOffline && !heartbeatExpired && Number(deviceRow?.Offline_Queue_Count || 0) > 0) {
+    return {
+      color: 'YELLOW',
+      deviceStatus: 'OFFLINE',
+      detailedStatus: 'NETWORK_UNAVAILABLE',
+      label: 'Network Unavailable',
+      statusReason: 'Device reported temporary internet loss and is buffering GPS points locally.',
+      gpsAgeSeconds,
+      heartbeatAgeSeconds,
+      isUpdating: false,
+      locationAvailable: Boolean(hasValidCoord),
+      uninstallSuspected,
+    };
+  }
+
   if (explicitlyOffline || (heartbeatExpired && (gpsAgeSeconds === null || gpsAgeSeconds > thresholds.offlineHeartbeatSeconds))) {
+    if (gpsPerm === 'PROMPT' || gpsPerm === 'UNKNOWN') {
+      if (!hasValidCoord && hbMs === null) {
+        return {
+          color: 'YELLOW',
+          deviceStatus: 'OFFLINE',
+          detailedStatus: 'TRACKING_SETUP_REQUIRED',
+          label: 'Tracking Setup Required',
+          statusReason: 'Rider has registered, awaiting first-time location permission setup.',
+          gpsAgeSeconds,
+          heartbeatAgeSeconds,
+          isUpdating: false,
+          locationAvailable: false,
+          uninstallSuspected,
+        };
+      }
+    }
     return {
       color: 'RED',
-      deviceStatus: dutyStatus === 'ON_DUTY' ? 'UNREACHABLE' : 'OFFLINE',
-      label: dutyStatus === 'ON_DUTY' ? 'Unavailable · Offline / Unreachable' : 'Offline · Location Unavailable',
-      statusReason:
-        dutyStatus === 'ON_DUTY'
-          ? 'On duty, but rider phone is offline, force-stopped, or heartbeat timed out.'
-          : 'Rider phone offline, force-stopped, or app closed (last seen recorded if available).',
+      deviceStatus: hasValidCoord ? 'UNREACHABLE' : 'OFFLINE',
+      detailedStatus: hasValidCoord ? 'LAST_KNOWN_LOCATION' : 'DEVICE_UNREACHABLE',
+      label: hasValidCoord ? 'Last Known Location' : 'Device Unreachable',
+      statusReason: hasValidCoord
+        ? 'No recent heartbeat or GPS update (phone offline, screen restricted, or app closed). Showing last recorded coordinates.'
+        : 'Device unreachable — phone offline, force-stopped, or app has not connected yet.',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
@@ -513,15 +585,13 @@ export function classifyRiderTrackingStatus(
     };
   }
 
-  if (gpsPerm === 'DENIED' || gpsPerm === 'UNSUPPORTED') {
+  if (gpsPerm === 'DENIED' || gpsPerm === 'REVOKED') {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: gpsPerm === 'UNSUPPORTED' ? 'Location Unavailable (Unsupported)' : 'Location Unavailable (Permission Denied)',
-      statusReason:
-        gpsPerm === 'UNSUPPORTED'
-          ? 'Rider browser/device does not support GPS geolocation.'
-          : 'Rider app is online, but location permission was denied or revoked.',
+      detailedStatus: 'GPS_PERMISSION_REVOKED',
+      label: 'GPS Permission Revoked',
+      statusReason: 'Rider device is reachable, but location permission was denied or revoked in OS/browser settings.',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
@@ -530,44 +600,31 @@ export function classifyRiderTrackingStatus(
     };
   }
 
-  if (dutyStatus === 'ON_DUTY') {
-    if (!hasValidCoord || gpsAgeSeconds === null || gpsAgeSeconds > thresholds.delayedGpsSeconds) {
-      return {
-        color: 'YELLOW',
-        deviceStatus: 'DELAYED',
-        label: 'GPS Update Delayed',
-        statusReason:
-          gpsAgeSeconds === null
-            ? 'Duty started; waiting for first valid GPS fix.'
-            : `Last GPS fix was ${gpsAgeSeconds}s ago (threshold ${thresholds.delayedGpsSeconds}s).`,
-        gpsAgeSeconds,
-        heartbeatAgeSeconds,
-        isUpdating: false,
-        locationAvailable: Boolean(hasValidCoord),
-        uninstallSuspected,
-      };
-    }
-
+  if (gpsPerm === 'DISABLED' || gpsPerm === 'GPS_OFF' || gpsPerm === 'UNSUPPORTED') {
     return {
-      color: 'GREEN',
-      deviceStatus: 'ONLINE',
-      label: 'Online & Live',
-      statusReason: 'Active duty with fresh live GPS updates.',
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      detailedStatus: 'GPS_DISABLED',
+      label: 'GPS Disabled',
+      statusReason:
+        gpsPerm === 'UNSUPPORTED'
+          ? 'Device or browser does not support GPS geolocation.'
+          : 'Location services (GPS) are turned off on the rider device.',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
-      isUpdating: true,
-      locationAvailable: true,
+      isUpdating: false,
+      locationAvailable: false,
       uninstallSuspected,
     };
   }
 
-  // Off duty with active app heartbeat — location still updates whenever permission is granted
   if (hasValidCoord && gpsAgeSeconds !== null && gpsAgeSeconds <= thresholds.delayedGpsSeconds) {
     return {
       color: 'GREEN',
       deviceStatus: 'ONLINE',
-      label: 'Online & Live (Off Duty)',
-      statusReason: 'App is online with permission granted; live GPS active while Off Duty.',
+      detailedStatus: 'LOCATION_UPDATING',
+      label: 'Location Updating',
+      statusReason: 'Automatic GPS tracking is active and sending fresh coordinates.',
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: true,
@@ -580,11 +637,12 @@ export function classifyRiderTrackingStatus(
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: hasValidCoord ? 'Off Duty · GPS Delayed' : 'Off Duty · Acquiring GPS',
+      detailedStatus: hasValidCoord ? 'LOCATION_DELAYED' : 'TRACKING_SETUP_REQUIRED',
+      label: hasValidCoord ? 'Location Delayed' : 'Acquiring First GPS Fix',
       statusReason:
         gpsAgeSeconds === null
-          ? 'App is online (Off Duty) with GPS permission granted; waiting for GPS fix.'
-          : `Off Duty GPS update delayed (${gpsAgeSeconds}s since last fix).`,
+          ? 'Location permission granted; waiting for first valid GPS fix.'
+          : `Last GPS fix was ${gpsAgeSeconds}s ago (threshold ${thresholds.delayedGpsSeconds}s).`,
       gpsAgeSeconds,
       heartbeatAgeSeconds,
       isUpdating: false,
@@ -596,14 +654,139 @@ export function classifyRiderTrackingStatus(
   return {
     color: 'YELLOW',
     deviceStatus: 'DELAYED',
-    label: 'Location Setup Pending',
-    statusReason: 'App is online, awaiting rider location permission setup.',
+    detailedStatus: 'TRACKING_SETUP_REQUIRED',
+    label: 'Tracking Setup Required',
+    statusReason: 'Rider device connected; waiting for one-time location permission approval.',
     gpsAgeSeconds,
     heartbeatAgeSeconds,
     isUpdating: false,
     locationAvailable: Boolean(hasValidCoord),
     uninstallSuspected,
   };
+}
+
+export function resolveAdaptiveIntervalSeconds(
+  speedKmh: number | null | undefined,
+  thresholds?: Partial<TrackingThresholds> | null
+): { intervalSeconds: number; state: 'MOVING' | 'STATIONARY' } {
+  const moving = Math.max(
+    10,
+    Math.min(120, Math.round(Number(thresholds?.movingIntervalSeconds) || DEFAULT_TRACKING_THRESHOLDS.movingIntervalSeconds))
+  );
+  const stationary = Math.max(
+    30,
+    Math.min(600, Math.round(Number(thresholds?.stationaryIntervalSeconds) || DEFAULT_TRACKING_THRESHOLDS.stationaryIntervalSeconds))
+  );
+  const spd = Number(speedKmh ?? 0);
+  if (Number.isFinite(spd) && spd >= 3) {
+    return { intervalSeconds: moving, state: 'MOVING' };
+  }
+  return { intervalSeconds: stationary, state: 'STATIONARY' };
+}
+
+export function detectStoppedLocations(
+  rawPoints: Array<{
+    Latitude?: unknown;
+    Longitude?: unknown;
+    latitude?: unknown;
+    longitude?: unknown;
+    Accuracy_M?: unknown;
+    accuracy?: unknown;
+    Location_Timestamp?: unknown;
+    timestamp?: unknown;
+    Rider_ID?: unknown;
+    Bike_Number?: unknown;
+  }>,
+  options?: {
+    riderId?: string;
+    riderName?: string;
+    bikeNumber?: string;
+    stopRadiusMeters?: number;
+    minStopMinutes?: number;
+    maxAccuracyMeters?: number;
+  }
+): StoppedLocation[] {
+  const stopRadiusM = Math.max(10, Math.min(250, Number(options?.stopRadiusMeters) || DEFAULT_TRACKING_THRESHOLDS.stopRadiusMeters));
+  const minStopMs = Math.max(1, Math.min(120, Number(options?.minStopMinutes) || DEFAULT_TRACKING_THRESHOLDS.minStopMinutes)) * 60_000;
+  const maxAccM = Math.max(10, Math.min(500, Number(options?.maxAccuracyMeters) || DEFAULT_TRACKING_THRESHOLDS.maxAccuracyMeters));
+
+  const clean = (rawPoints || [])
+    .map((p) => {
+      const lat = Number(p.Latitude ?? p.latitude);
+      const lng = Number(p.Longitude ?? p.longitude);
+      const ts = String(p.Location_Timestamp ?? p.timestamp ?? '').trim();
+      const ms = parseTrackingTimestampMs(ts) ?? 0;
+      const rawAcc = p.Accuracy_M ?? p.accuracy;
+      const accNum = rawAcc === '' || rawAcc === null || rawAcc === undefined ? NaN : Number(rawAcc);
+      const accuracyM = Number.isFinite(accNum) && accNum >= 0 ? accNum : null;
+      return {
+        latitude: lat,
+        longitude: lng,
+        timestamp: ts,
+        ms,
+        accuracyM,
+        riderId: String(p.Rider_ID ?? options?.riderId ?? '').trim().toUpperCase(),
+        bikeNumber: String(p.Bike_Number ?? options?.bikeNumber ?? '').trim(),
+      };
+    })
+    .filter((p) => {
+      if (!Number.isFinite(p.latitude) || !Number.isFinite(p.longitude)) return false;
+      if (Math.abs(p.latitude) < 0.00001 && Math.abs(p.longitude) < 0.00001) return false;
+      if (p.ms <= 0) return false;
+      if (p.accuracyM !== null && p.accuracyM > maxAccM) return false;
+      return true;
+    })
+    .sort((a, b) => a.ms - b.ms);
+
+  if (clean.length < 2) return [];
+
+  const stops: StoppedLocation[] = [];
+  let cluster: typeof clean = [clean[0]];
+
+  const flushCluster = () => {
+    if (cluster.length < 2) return;
+    const first = cluster[0];
+    const last = cluster[cluster.length - 1];
+    const durMs = last.ms - first.ms;
+    if (durMs < minStopMs) return;
+
+    const avgLat = cluster.reduce((sum, p) => sum + p.latitude, 0) / cluster.length;
+    const avgLng = cluster.reduce((sum, p) => sum + p.longitude, 0) / cluster.length;
+    const accPoints = cluster.filter((p) => p.accuracyM !== null);
+    const avgAcc =
+      accPoints.length > 0
+        ? Math.round((accPoints.reduce((s, p) => s + (p.accuracyM || 0), 0) / accPoints.length) * 10) / 10
+        : null;
+
+    stops.push({
+      stopId: `STOP-${stops.length + 1}-${first.ms}`,
+      riderId: first.riderId || String(options?.riderId || ''),
+      riderName: String(options?.riderName || first.riderId || options?.riderId || ''),
+      bikeNumber: first.bikeNumber || String(options?.bikeNumber || ''),
+      latitude: Math.round(avgLat * 1_000_000) / 1_000_000,
+      longitude: Math.round(avgLng * 1_000_000) / 1_000_000,
+      startTime: first.timestamp,
+      endTime: last.timestamp,
+      durationMinutes: Math.round((durMs / 60_000) * 10) / 10,
+      pointCount: cluster.length,
+      avgAccuracyM: avgAcc,
+    });
+  };
+
+  for (let i = 1; i < clean.length; i++) {
+    const anchor = cluster[0];
+    const pt = clean[i];
+    const distMeters = haversineDistanceKm(anchor, pt) * 1000;
+    if (distMeters <= stopRadiusM) {
+      cluster.push(pt);
+    } else {
+      flushCluster();
+      cluster = [pt];
+    }
+  }
+  flushCluster();
+
+  return stops;
 }
 
 export function buildTrackingAlertKey(
@@ -674,6 +857,13 @@ export function filterLiveRiders<T extends LiveRiderViewItem>(
         return String(item.Duty_Status || '').toUpperCase() !== 'ON_DUTY';
       case 'DELAYED':
         return item.classification.color === 'YELLOW';
+      case 'SETUP_REQUIRED':
+        return item.classification.detailedStatus === 'TRACKING_SETUP_REQUIRED';
+      case 'PERMISSION_REVOKED':
+        return (
+          item.classification.detailedStatus === 'GPS_PERMISSION_REVOKED' ||
+          item.classification.detailedStatus === 'GPS_DISABLED'
+        );
       case 'UNAVAILABLE':
       case 'NOT_UPDATING':
         return (

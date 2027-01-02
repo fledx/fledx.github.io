@@ -718,7 +718,7 @@ function handleAttachOilChangeFiles_(payload) {
     }
     updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, updates);
     logActivity_(sess.type, uploadedBy, 'ATTACH_OIL_FILES', 'Attached ' + uploadedFiles.length + ' file(s) to ' + reqId + '.');
-    bumpSyncVersionSafe_('oil', 'attachOilChangeFiles');
+    bumpSyncVersionSafe_('Oil_Change', 'attachOilChangeFiles');
 
     var fresh = findOilRowById_(reqId);
     var rec = (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC')

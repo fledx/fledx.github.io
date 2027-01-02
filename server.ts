@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { ViteDevServer } from 'vite';
 import {
   downloadGoogleDriveFile,
@@ -161,6 +162,7 @@ const MUTATING_ACTIONS = new Set([
   'adminRunDataReconciliation',
   'riderStartDuty',
   'riderEndDuty',
+  'riderCompleteTrackingSetup',
   'riderBatchSyncLocations',
   'adminAcknowledgeTrackingAlert',
   'adminUpdateTrackingRetentionPolicy',
@@ -390,7 +392,24 @@ async function startServer() {
         void waitForPendingGoogleSync(1500).catch(() => {});
       }
     }
-    res.json(result);
+    const bodyStr = JSON.stringify(result);
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (bodyStr.length >= 2048 && /\bgzip\b/i.test(acceptEnc)) {
+      zlib.gzip(bodyStr, (gzErr, compressed) => {
+        if (gzErr) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(bodyStr);
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.end(compressed);
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(bodyStr);
   });
 
   app.get('/api/fines/:fineId/invoice.pdf', async (req, res) => {

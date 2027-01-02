@@ -595,3 +595,402 @@ function handleAdminGetSessionAudit_(payload) {
     loginHistory: history
   });
 }
+
+function generateSixDigitResetCodeGas_() {
+  var seed = Utilities.getUuid() + ':' + Date.now() + ':' + Math.random();
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed, Utilities.Charset.UTF_8);
+  var num = ((digest[0] & 0x7f) << 24) | ((digest[1] & 0xff) << 16) | ((digest[2] & 0xff) << 8) | (digest[3] & 0xff);
+  return String(100000 + (Math.abs(num) % 900000));
+}
+
+function normalizePhoneDigitsGas_(phone) {
+  return String(phone || '').replace(/\D+/g, '');
+}
+
+function riderPhoneMatchesGas_(storedMobile, inputMobile) {
+  var a = normalizePhoneDigitsGas_(storedMobile);
+  var b = normalizePhoneDigitsGas_(inputMobile);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 9 && b.length >= 9) return a.slice(-9) === b.slice(-9);
+  return false;
+}
+
+function normalizePlateKeyGas_(plate) {
+  return String(plate || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+function maskEmailGas_(email) {
+  var e = String(email || '').trim().toLowerCase();
+  var idx = e.indexOf('@');
+  if (idx <= 0) return '';
+  var local = e.substring(0, idx);
+  var domain = e.substring(idx);
+  return (local.length <= 2 ? local.charAt(0) : local.substring(0, 2)) + '***' + domain;
+}
+
+function getActiveBikePlateForRiderGas_(riderId) {
+  var rows = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var target = String(riderId || '').replace(/\s+/g, '').toUpperCase();
+  for (var i = 0; i < rows.length; i++) {
+    if (
+      String(rows[i].RiderID || '').replace(/\s+/g, '').toUpperCase() === target &&
+      String(rows[i].AssignmentStatus || '').toUpperCase() === 'ACTIVE'
+    ) {
+      return String(rows[i].RegistrationNumber || '').trim();
+    }
+  }
+  return '';
+}
+
+function handleRiderSelfResetPin_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var mobile = String((payload && payload.Mobile) || '').trim();
+    var verificationValue = String(
+      (payload && (payload.VerificationValue !== undefined ? payload.VerificationValue : (payload.Email || payload.BikeNumber))) || ''
+    ).trim();
+    var newPin = String((payload && payload.NewPIN) || '').trim();
+    var confirmPin = String((payload && payload.ConfirmPIN) || '').trim();
+
+    if (!riderId || !mobile || !verificationValue) {
+      return jsonErr_('Rider ID, registered Mobile number, and registered Email or Bike Plate Number are required.');
+    }
+    if (!newPin || !confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN are required.');
+    }
+    if (!/^\d{4,12}$/.test(newPin)) {
+      return jsonErr_('New PIN must be between 4 and 12 numeric digits.');
+    }
+    if (newPin !== confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN do not match.');
+    }
+
+    var cache = null;
+    var failKey = 'FLEDX_PIN_RESET_FAIL_' + riderId;
+    var failTimes = [];
+    var nowMs = Date.now();
+    var windowMs = 15 * 60 * 1000;
+    try {
+      cache = CacheService.getScriptCache();
+      var rawFails = cache.get(failKey);
+      if (rawFails) {
+        var parsed = JSON.parse(rawFails);
+        if (Array.isArray(parsed)) {
+          for (var f = 0; f < parsed.length; f++) {
+            if (Number(parsed[f]) > nowMs - windowMs) failTimes.push(Number(parsed[f]));
+          }
+        }
+      }
+    } catch (e) {}
+
+    if (failTimes.length >= 5) {
+      return jsonErr_('Too many failed verification attempts. Please wait 15 minutes or use the Reset Code tab.');
+    }
+
+    var recordFail = function () {
+      failTimes.push(nowMs);
+      if (cache) {
+        try { cache.put(failKey, JSON.stringify(failTimes), 900); } catch (e) {}
+      }
+      var left = Math.max(0, 5 - failTimes.length);
+      return jsonErr_(
+        left > 0
+          ? 'Verification details do not match our registered record. (' + left + ' attempt(s) remaining)'
+          : 'Too many failed verification attempts. Please wait 15 minutes or use the Reset Code tab.'
+      );
+    };
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider || String(rider.Is_Deleted || 'FALSE').toUpperCase() === 'TRUE') {
+      return recordFail();
+    }
+    if (!riderPhoneMatchesGas_(rider.Mobile, mobile)) {
+      return recordFail();
+    }
+
+    var storedEmail = String(rider.Email || '').trim().toLowerCase();
+    var activePlate = normalizePlateKeyGas_(getActiveBikePlateForRiderGas_(riderId));
+    var regPlate = normalizePlateKeyGas_(rider.BikeNumber);
+    if (!storedEmail && !activePlate && !regPlate) {
+      return jsonErr_('No Email or Bike Number is registered on this account yet. Please use the Reset Code tab to request a 6-digit code from Admin.');
+    }
+
+    var inputEmail = verificationValue.toLowerCase();
+    var inputPlate = normalizePlateKeyGas_(verificationValue);
+    var matchedBy = '';
+    if (storedEmail && inputEmail.indexOf('@') !== -1 && inputEmail === storedEmail) {
+      matchedBy = 'EMAIL';
+    } else if (inputPlate && ((regPlate && inputPlate === regPlate) || (activePlate && inputPlate === activePlate))) {
+      matchedBy = 'BIKE_NUMBER';
+    } else {
+      return recordFail();
+    }
+
+    var statusUpper = String(rider.Status || '').trim().toUpperCase();
+    var acctUpper = String(rider.Account_Status || '').trim().toUpperCase();
+    if (
+      statusUpper !== 'APPROVED' ||
+      acctUpper === 'SUSPENDED' ||
+      acctUpper === 'REMOVED' ||
+      acctUpper === 'INACTIVE'
+    ) {
+      return jsonErr_('Self-service PIN reset is only available for active approved rider accounts. Contact FLEDX Admin.');
+    }
+
+    if (cache) {
+      try { cache.remove(failKey); } catch (e) {}
+    }
+
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      PINHash: hashSecret_(newPin),
+      Force_Password_Reset: 'FALSE',
+      Password_Updated_At: now,
+      UpdatedAt: now
+    });
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+      Reset_ID: generateId_('SRST'),
+      Rider_ID: riderId,
+      Rider_Name: String(rider.FullName || ''),
+      Mobile: String(rider.Mobile || mobile),
+      Delivery_Channel: 'SELF_VERIFY_' + matchedBy,
+      Code_Hash: '',
+      Status: 'COMPLETED',
+      Attempt_Count: 0,
+      Expires_At: new Date(nowMs).toISOString(),
+      Created_At: now,
+      Processed_By: 'SELF:' + riderId,
+      Used_At: now,
+      Remarks: 'Rider reset own PIN after verifying ' + (matchedBy === 'EMAIL' ? 'registered Email' : 'Bike Number')
+    });
+
+    purgeSubjectSessions_(riderId, riderId, 'Self-service PIN reset completed');
+    ensureSheetWithHeaders_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT);
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'SELF_SERVICE_PIN_RESET',
+      Previous_Status: '',
+      New_Status: '',
+      Performed_By: riderId,
+      Reason: 'Verified via ' + matchedBy,
+      Created_At: now
+    });
+    createNotification_(
+      riderId,
+      'PIN Reset Successful',
+      'Your FLEDX Rider PIN was reset using self-service verification. Previous devices were signed out. If this was not you, contact Admin immediately.',
+      'SECURITY'
+    );
+    createNotification_(
+      'ADMIN',
+      'Rider Self-Reset PIN · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' reset their own PIN (verified via ' + (matchedBy === 'EMAIL' ? 'Email' : 'Bike Number') + '). All prior sessions cleared.',
+      'SECURITY'
+    );
+    logActivity_('RIDER', riderId, 'SELF_RESET_PIN', 'Rider reset own PIN via ' + matchedBy + '.');
+    bumpSyncVersionSafe_('Riders', 'riderSelfResetPin');
+
+    return jsonOk_('Your PIN has been reset successfully! Please sign in with your new PIN.', {
+      RiderID: riderId,
+      ResetAt: now,
+      VerifiedBy: matchedBy
+    });
+  });
+}
+
+function handleRiderRequestPasswordReset_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var mobile = String((payload && payload.Mobile) || '').trim();
+    if (!riderId || !mobile) {
+      return jsonErr_('Rider ID and registered Mobile number are required.');
+    }
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider || String(rider.Is_Deleted || 'FALSE').toUpperCase() === 'TRUE' || !riderPhoneMatchesGas_(rider.Mobile, mobile)) {
+      return jsonErr_('Rider ID and registered Mobile number do not match our records.');
+    }
+
+    var statusUpper = String(rider.Status || '').trim().toUpperCase();
+    var acctUpper = String(rider.Account_Status || '').trim().toUpperCase();
+    if (statusUpper !== 'APPROVED' || acctUpper === 'SUSPENDED' || acctUpper === 'REMOVED' || acctUpper === 'INACTIVE') {
+      return jsonErr_('Cannot reset PIN because your account is not active. Contact FLEDX Admin.');
+    }
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var reqRows = getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    var recentCount = 0;
+    for (var i = 0; i < reqRows.length; i++) {
+      if (String(reqRows[i].Rider_ID || '').toUpperCase() !== riderId) continue;
+      if (String(reqRows[i].Delivery_Channel || '').indexOf('SELF_VERIFY_') === 0) continue;
+      var createdMs = parseSessionExpiryMs_(reqRows[i].Created_At);
+      if (createdMs > fifteenMinAgo) recentCount++;
+    }
+    if (recentCount >= 3) {
+      return jsonErr_('Too many reset code requests. Please wait 15 minutes or use Instant Reset.');
+    }
+
+    var now = nowDubai_();
+    var reqId = generateId_('RST');
+    var registeredEmail = String(rider.Email || '').trim();
+
+    if (registeredEmail && registeredEmail.indexOf('@') !== -1) {
+      var otp = generateSixDigitResetCodeGas_();
+      try {
+        MailApp.sendEmail({
+          to: registeredEmail,
+          subject: 'FLEDX Rider PIN Reset Code',
+          body: 'Hello ' + (rider.FullName || riderId) + ',\n\nYour FLEDX Rider 6-digit PIN reset code is: ' + otp + '\n\nThis code is valid for 10 minutes. If you did not request a reset, ignore this email and contact FLEDX Admin.'
+        });
+        appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+          Reset_ID: reqId,
+          Rider_ID: riderId,
+          Rider_Name: String(rider.FullName || ''),
+          Mobile: String(rider.Mobile || mobile),
+          Delivery_Channel: 'EMAIL_OTP',
+          Code_Hash: hashSecret_(otp),
+          Status: 'OTP_SENT',
+          Attempt_Count: 0,
+          Expires_At: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+          Created_At: now,
+          Processed_By: 'GAS_MAILAPP',
+          Used_At: '',
+          Remarks: '6-digit OTP emailed to registered address'
+        });
+        bumpSyncVersionSafe_('Riders', 'riderRequestPasswordReset');
+        return jsonOk_('6-digit reset code sent to ' + maskEmailGas_(registeredEmail) + '. Enter it below within 10 minutes.', {
+          Reset_ID: reqId,
+          Delivery_Channel: 'EMAIL_OTP',
+          Status: 'OTP_SENT',
+          MaskedEmail: maskEmailGas_(registeredEmail),
+          ExpiresInMinutes: 10
+        });
+      } catch (mailErr) {
+        Logger.log('Email OTP delivery unavailable for ' + riderId + ': ' + mailErr);
+      }
+    }
+
+    appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+      Reset_ID: reqId,
+      Rider_ID: riderId,
+      Rider_Name: String(rider.FullName || ''),
+      Mobile: String(rider.Mobile || mobile),
+      Delivery_Channel: 'ADMIN_ASSISTED_CODE',
+      Code_Hash: '',
+      Status: 'PENDING_ADMIN_APPROVAL',
+      Attempt_Count: 0,
+      Expires_At: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      Created_At: now,
+      Processed_By: '',
+      Used_At: '',
+      Remarks: 'Queued for FLEDX Admin 6-digit verification code'
+    });
+    createNotification_(
+      'ADMIN',
+      'PIN Reset Request · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' (' + (rider.Mobile || mobile) + ') requested a PIN reset code. Approve in Rider Accounts to issue a 1-time code.',
+      'SECURITY'
+    );
+    bumpSyncVersionSafe_('Riders', 'riderRequestPasswordReset');
+    return jsonOk_('Reset request sent to FLEDX Admin. Once Admin issues your 6-digit code, enter it below (or use the Instant Reset tab).', {
+      Reset_ID: reqId,
+      Delivery_Channel: 'ADMIN_ASSISTED_CODE',
+      Status: 'PENDING_ADMIN_APPROVAL'
+    });
+  });
+}
+
+function handleRiderCompletePasswordReset_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var code = String((payload && (payload.Code || payload.OTP)) || '').trim();
+    var newPin = String((payload && payload.NewPIN) || '').trim();
+    var confirmPin = String((payload && payload.ConfirmPIN) || '').trim();
+
+    if (!riderId || !code || !newPin || !confirmPin) {
+      return jsonErr_('Rider ID, Verification Code, New PIN, and Confirm PIN are required.');
+    }
+    if (!/^\d{4,12}$/.test(newPin)) {
+      return jsonErr_('New PIN must be between 4 and 12 numeric digits.');
+    }
+    if (newPin !== confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN do not match.');
+    }
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var rows = getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var reqRow = null;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var st = String(rows[i].Status || '').toUpperCase();
+      if (
+        String(rows[i].Rider_ID || '').replace(/\s+/g, '').toUpperCase() === riderId &&
+        !String(rows[i].Used_At || '').trim() &&
+        (st === 'OTP_SENT' || st === 'CODE_ISSUED')
+      ) {
+        reqRow = rows[i];
+        break;
+      }
+    }
+    if (!reqRow) {
+      return jsonErr_('No active reset code was found for this Rider ID. Request a new code first.');
+    }
+    var expMs = parseSessionExpiryMs_(reqRow.Expires_At);
+    if (expMs && Date.now() > expMs) {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Status: 'EXPIRED' });
+      return jsonErr_('Verification code has expired. Please request a new code.');
+    }
+    var attempts = Number(reqRow.Attempt_Count || 0);
+    if (attempts >= 5) {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Status: 'LOCKED_TOO_MANY_ATTEMPTS' });
+      return jsonErr_('Too many invalid verification attempts. Please request a new reset code.');
+    }
+    if (!verifySecret_(code, reqRow.Code_Hash)) {
+      var nextAtt = attempts + 1;
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Attempt_Count: nextAtt });
+      return jsonErr_('Invalid verification code (' + Math.max(0, 5 - nextAtt) + ' attempt(s) remaining).');
+    }
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider account not found.');
+
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      PINHash: hashSecret_(newPin),
+      Force_Password_Reset: 'FALSE',
+      Password_Updated_At: now,
+      UpdatedAt: now
+    });
+    updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+      Used_At: now,
+      Status: 'COMPLETED'
+    });
+    purgeSubjectSessions_(riderId, riderId, 'Password reset completed');
+    ensureSheetWithHeaders_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT);
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'PASSWORD_RESET_COMPLETED',
+      Previous_Status: '',
+      New_Status: '',
+      Performed_By: riderId,
+      Reason: 'Reset ' + reqRow.Reset_ID + ' completed',
+      Created_At: now
+    });
+    createNotification_(
+      'ADMIN',
+      'Rider PIN Reset Completed · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' completed PIN reset via code (' + reqRow.Reset_ID + ').',
+      'SECURITY'
+    );
+    bumpSyncVersionSafe_('Riders', 'riderCompletePasswordReset');
+    return jsonOk_('Your PIN has been reset successfully! Please sign in with your new PIN.', {
+      RiderID: riderId,
+      Reset_ID: reqRow.Reset_ID
+    });
+  });
+}

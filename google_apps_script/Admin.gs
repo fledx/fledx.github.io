@@ -826,7 +826,7 @@ function handleCreateHandover_(payload) {
     createNotification_(rider.RiderID, 'Bike Assigned', 'Bike ' + (brandVal || bike.BikeBrand) + ' (' + bike.RegistrationNumber + ') has been handed over to you.', 'BIKE_ASSIGNED');
     logActivity_('ADMIN', ctx.admin.AdminID, 'BIKE_HANDOVER', 'Handed over ' + bike.BikeID + ' to ' + rider.RiderID);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('handover', 'CREATE_HANDOVER', hndRecord.HandoverID, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_('Handover', 'CREATE_HANDOVER', hndRecord.HandoverID, ctx.admin.AdminEmail);
     }
     return jsonOk_('Bike handover completed successfully.', hndRecord);
   });
@@ -975,7 +975,7 @@ function handleCreateReceiving_(payload) {
     createNotification_(active.RiderID, 'Bike Received', 'Bike ' + active.RegistrationNumber + ' has been received back by FLEDX.', 'BIKE_RECEIVED');
     logActivity_('ADMIN', ctx.admin.AdminID, 'BIKE_RECEIVING', 'Received ' + active.BikeID + ' from ' + active.RiderID + ' -> ' + nextBikeStatus);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('receiving', 'CREATE_RECEIVING', rcvId, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_('Receiving', 'CREATE_RECEIVING', rcvId, ctx.admin.AdminEmail);
     }
     return jsonOk_('Bike received and rider bike access closed.', rcvRecord);
   });
@@ -2065,7 +2065,7 @@ function handleSendAdminMessage_(payload) {
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
   createNotification_(riderId, 'New Support Message', text || 'Admin sent an attachment.', 'ADMIN_CHAT');
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('chat', 'sendAdminMessage', msgRecord.MessageID, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Chat_Messages', 'sendAdminMessage', msgRecord.MessageID, ctx.admin.AdminEmail);
   }
   return jsonOk_('Reply sent.', normalizeChatMessageGas_(msgRecord));
 }
@@ -2097,7 +2097,7 @@ function handleManageDropdowns_(payload) {
     appendRowObj_(meta.sheet, rowObj);
     try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_(meta.sheet, 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
     }
     logActivity_('ADMIN', ctx.admin.AdminID, 'DROPDOWN_ADD', 'Added ' + payload.Value + ' to ' + payload.Category);
     return jsonOk_('Dropdown item added.', rowObj);
@@ -2111,7 +2111,7 @@ function handleManageDropdowns_(payload) {
     updateRowObj_(meta.sheet, item._rowIndex, upd);
     try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_(meta.sheet, 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
     }
     return jsonOk_('Dropdown item updated.', null);
   }
@@ -3001,7 +3001,7 @@ function handleAdminForceRiderPasswordReset_(payload) {
       Details: 'Admin forced password/PIN reset on next login',
       Created_At: now
     });
-    bumpSyncVersionSafe_('riders', 'adminForceRiderPasswordReset');
+    bumpSyncVersionSafe_('Riders', 'adminForceRiderPasswordReset');
     return jsonOk_('Password reset forced for ' + riderId + '.', { RiderID: riderId });
   });
 }
@@ -3013,14 +3013,27 @@ function handleAdminApprovePasswordResetRequest_(payload) {
     var decision = String((payload && payload.Decision) || 'APPROVE').toUpperCase();
     var reqRow = findRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, 'Reset_ID', resetId);
     if (!reqRow) return jsonErr_('Password reset request not found.');
+    if (String(reqRow.Used_At || '').trim()) return jsonErr_('This reset request was already completed.');
     var now = nowDubai_();
+    if (decision === 'REJECT') {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+        Status: 'REJECTED',
+        Processed_By: String(ctx.admin.AdminEmail),
+        Remarks: String((payload && payload.Remarks) || 'Rejected by Admin')
+      });
+      bumpSyncVersionSafe_('Riders', 'adminApprovePasswordResetRequest');
+      return jsonOk_('Password reset request rejected.', { Reset_ID: resetId, Status: 'REJECTED' });
+    }
+    var resetCode = generateSixDigitResetCodeGas_();
     updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
-      Status: decision === 'REJECT' ? 'REJECTED' : 'APPROVED',
+      Code_Hash: hashSecret_(resetCode),
+      Status: 'CODE_ISSUED',
+      Attempt_Count: 0,
+      Expires_At: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       Processed_By: String(ctx.admin.AdminEmail),
-      Processed_At: now,
-      Remarks: String((payload && payload.Remarks) || '')
+      Remarks: String((payload && payload.Remarks) || 'One-time code issued by Admin')
     });
-    if (decision !== 'REJECT' && payload.NewPIN) {
+    if (payload.NewPIN) {
       var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(reqRow.Rider_ID || '').trim());
       if (rider) {
         updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
@@ -3032,8 +3045,13 @@ function handleAdminApprovePasswordResetRequest_(payload) {
         purgeSubjectSessions_(String(rider.RiderID), String(ctx.admin.AdminEmail), 'Password reset approved');
       }
     }
-    bumpSyncVersionSafe_('riders', 'adminApprovePasswordResetRequest');
-    return jsonOk_('Password reset request ' + (decision === 'REJECT' ? 'rejected.' : 'approved.'), { Reset_ID: resetId });
+    bumpSyncVersionSafe_('Riders', 'adminApprovePasswordResetRequest');
+    return jsonOk_('One-time reset code issued. Share it securely with the rider.', {
+      Reset_ID: resetId,
+      Rider_ID: reqRow.Rider_ID,
+      OneTimeResetCode: resetCode,
+      ExpiresInMinutes: 30
+    });
   });
 }
 

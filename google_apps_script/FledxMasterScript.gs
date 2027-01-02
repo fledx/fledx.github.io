@@ -2624,7 +2624,7 @@ function handleShareAdminAccessGas_(payload) {
       Updated_At: nowDubai_()
     });
   }
-  getOrBumpSyncVersion_('admins', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
+  getOrBumpSyncVersion_('Admin_Users', mode === 'REVOKE' ? 'REVOKE_ACCESS' : 'SHARE_ACCESS', email, ctx.admin.AdminEmail);
   logActivity_('ADMIN', ctx.admin.AdminID, mode === 'REVOKE' ? 'REVOKE_GOOGLE_ACCESS' : 'SHARE_GOOGLE_ACCESS', email + ' => Drive:' + res.driveStatus + ', Sheet:' + res.sheetStatus);
   return jsonOk_('Google Drive and Sheets sharing status updated.', res);
 }
@@ -3459,7 +3459,7 @@ function handleCreateHandover_(payload) {
     createNotification_(rider.RiderID, 'Bike Assigned', 'Bike ' + (brandVal || bike.BikeBrand) + ' (' + bike.RegistrationNumber + ') has been handed over to you.', 'BIKE_ASSIGNED');
     logActivity_('ADMIN', ctx.admin.AdminID, 'BIKE_HANDOVER', 'Handed over ' + bike.BikeID + ' to ' + rider.RiderID);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('handover', 'CREATE_HANDOVER', hndRecord.HandoverID, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_('Handover', 'CREATE_HANDOVER', hndRecord.HandoverID, ctx.admin.AdminEmail);
     }
     return jsonOk_('Bike handover completed successfully.', hndRecord);
   });
@@ -3608,7 +3608,7 @@ function handleCreateReceiving_(payload) {
     createNotification_(active.RiderID, 'Bike Received', 'Bike ' + active.RegistrationNumber + ' has been received back by FLEDX.', 'BIKE_RECEIVED');
     logActivity_('ADMIN', ctx.admin.AdminID, 'BIKE_RECEIVING', 'Received ' + active.BikeID + ' from ' + active.RiderID + ' -> ' + nextBikeStatus);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('receiving', 'CREATE_RECEIVING', rcvId, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_('Receiving', 'CREATE_RECEIVING', rcvId, ctx.admin.AdminEmail);
     }
     return jsonOk_('Bike received and rider bike access closed.', rcvRecord);
   });
@@ -4698,7 +4698,7 @@ function handleSendAdminMessage_(payload) {
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
   createNotification_(riderId, 'New Support Message', text || 'Admin sent an attachment.', 'ADMIN_CHAT');
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('chat', 'sendAdminMessage', msgRecord.MessageID, ctx.admin.AdminEmail);
+    getOrBumpSyncVersion_('Chat_Messages', 'sendAdminMessage', msgRecord.MessageID, ctx.admin.AdminEmail);
   }
   return jsonOk_('Reply sent.', normalizeChatMessageGas_(msgRecord));
 }
@@ -4730,7 +4730,7 @@ function handleManageDropdowns_(payload) {
     appendRowObj_(meta.sheet, rowObj);
     try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_(meta.sheet, 'manageDropdowns', rowObj[meta.idCol], ctx.admin.AdminEmail);
     }
     logActivity_('ADMIN', ctx.admin.AdminID, 'DROPDOWN_ADD', 'Added ' + payload.Value + ' to ' + payload.Category);
     return jsonOk_('Dropdown item added.', rowObj);
@@ -4744,7 +4744,7 @@ function handleManageDropdowns_(payload) {
     updateRowObj_(meta.sheet, item._rowIndex, upd);
     try { CacheService.getScriptCache().remove('FLEDX_DROPDOWNS_V1'); } catch (e) {}
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('dropdowns', 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
+      getOrBumpSyncVersion_(meta.sheet, 'manageDropdowns', payload.ItemID, ctx.admin.AdminEmail);
     }
     return jsonOk_('Dropdown item updated.', null);
   }
@@ -5634,7 +5634,7 @@ function handleAdminForceRiderPasswordReset_(payload) {
       Details: 'Admin forced password/PIN reset on next login',
       Created_At: now
     });
-    bumpSyncVersionSafe_('riders', 'adminForceRiderPasswordReset');
+    bumpSyncVersionSafe_('Riders', 'adminForceRiderPasswordReset');
     return jsonOk_('Password reset forced for ' + riderId + '.', { RiderID: riderId });
   });
 }
@@ -5646,14 +5646,27 @@ function handleAdminApprovePasswordResetRequest_(payload) {
     var decision = String((payload && payload.Decision) || 'APPROVE').toUpperCase();
     var reqRow = findRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, 'Reset_ID', resetId);
     if (!reqRow) return jsonErr_('Password reset request not found.');
+    if (String(reqRow.Used_At || '').trim()) return jsonErr_('This reset request was already completed.');
     var now = nowDubai_();
+    if (decision === 'REJECT') {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+        Status: 'REJECTED',
+        Processed_By: String(ctx.admin.AdminEmail),
+        Remarks: String((payload && payload.Remarks) || 'Rejected by Admin')
+      });
+      bumpSyncVersionSafe_('Riders', 'adminApprovePasswordResetRequest');
+      return jsonOk_('Password reset request rejected.', { Reset_ID: resetId, Status: 'REJECTED' });
+    }
+    var resetCode = generateSixDigitResetCodeGas_();
     updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
-      Status: decision === 'REJECT' ? 'REJECTED' : 'APPROVED',
+      Code_Hash: hashSecret_(resetCode),
+      Status: 'CODE_ISSUED',
+      Attempt_Count: 0,
+      Expires_At: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       Processed_By: String(ctx.admin.AdminEmail),
-      Processed_At: now,
-      Remarks: String((payload && payload.Remarks) || '')
+      Remarks: String((payload && payload.Remarks) || 'One-time code issued by Admin')
     });
-    if (decision !== 'REJECT' && payload.NewPIN) {
+    if (payload.NewPIN) {
       var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', String(reqRow.Rider_ID || '').trim());
       if (rider) {
         updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
@@ -5665,8 +5678,13 @@ function handleAdminApprovePasswordResetRequest_(payload) {
         purgeSubjectSessions_(String(rider.RiderID), String(ctx.admin.AdminEmail), 'Password reset approved');
       }
     }
-    bumpSyncVersionSafe_('riders', 'adminApprovePasswordResetRequest');
-    return jsonOk_('Password reset request ' + (decision === 'REJECT' ? 'rejected.' : 'approved.'), { Reset_ID: resetId });
+    bumpSyncVersionSafe_('Riders', 'adminApprovePasswordResetRequest');
+    return jsonOk_('One-time reset code issued. Share it securely with the rider.', {
+      Reset_ID: resetId,
+      Rider_ID: reqRow.Rider_ID,
+      OneTimeResetCode: resetCode,
+      ExpiresInMinutes: 30
+    });
   });
 }
 
@@ -6302,6 +6320,405 @@ function handleAdminGetSessionAudit_(payload) {
   });
 }
 
+function generateSixDigitResetCodeGas_() {
+  var seed = Utilities.getUuid() + ':' + Date.now() + ':' + Math.random();
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed, Utilities.Charset.UTF_8);
+  var num = ((digest[0] & 0x7f) << 24) | ((digest[1] & 0xff) << 16) | ((digest[2] & 0xff) << 8) | (digest[3] & 0xff);
+  return String(100000 + (Math.abs(num) % 900000));
+}
+
+function normalizePhoneDigitsGas_(phone) {
+  return String(phone || '').replace(/\D+/g, '');
+}
+
+function riderPhoneMatchesGas_(storedMobile, inputMobile) {
+  var a = normalizePhoneDigitsGas_(storedMobile);
+  var b = normalizePhoneDigitsGas_(inputMobile);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 9 && b.length >= 9) return a.slice(-9) === b.slice(-9);
+  return false;
+}
+
+function normalizePlateKeyGas_(plate) {
+  return String(plate || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+function maskEmailGas_(email) {
+  var e = String(email || '').trim().toLowerCase();
+  var idx = e.indexOf('@');
+  if (idx <= 0) return '';
+  var local = e.substring(0, idx);
+  var domain = e.substring(idx);
+  return (local.length <= 2 ? local.charAt(0) : local.substring(0, 2)) + '***' + domain;
+}
+
+function getActiveBikePlateForRiderGas_(riderId) {
+  var rows = getAllRows_(FLEDX_SHEETS.LIVE_ASSIGNED_BIKES);
+  var target = String(riderId || '').replace(/\s+/g, '').toUpperCase();
+  for (var i = 0; i < rows.length; i++) {
+    if (
+      String(rows[i].RiderID || '').replace(/\s+/g, '').toUpperCase() === target &&
+      String(rows[i].AssignmentStatus || '').toUpperCase() === 'ACTIVE'
+    ) {
+      return String(rows[i].RegistrationNumber || '').trim();
+    }
+  }
+  return '';
+}
+
+function handleRiderSelfResetPin_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var mobile = String((payload && payload.Mobile) || '').trim();
+    var verificationValue = String(
+      (payload && (payload.VerificationValue !== undefined ? payload.VerificationValue : (payload.Email || payload.BikeNumber))) || ''
+    ).trim();
+    var newPin = String((payload && payload.NewPIN) || '').trim();
+    var confirmPin = String((payload && payload.ConfirmPIN) || '').trim();
+
+    if (!riderId || !mobile || !verificationValue) {
+      return jsonErr_('Rider ID, registered Mobile number, and registered Email or Bike Plate Number are required.');
+    }
+    if (!newPin || !confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN are required.');
+    }
+    if (!/^\d{4,12}$/.test(newPin)) {
+      return jsonErr_('New PIN must be between 4 and 12 numeric digits.');
+    }
+    if (newPin !== confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN do not match.');
+    }
+
+    var cache = null;
+    var failKey = 'FLEDX_PIN_RESET_FAIL_' + riderId;
+    var failTimes = [];
+    var nowMs = Date.now();
+    var windowMs = 15 * 60 * 1000;
+    try {
+      cache = CacheService.getScriptCache();
+      var rawFails = cache.get(failKey);
+      if (rawFails) {
+        var parsed = JSON.parse(rawFails);
+        if (Array.isArray(parsed)) {
+          for (var f = 0; f < parsed.length; f++) {
+            if (Number(parsed[f]) > nowMs - windowMs) failTimes.push(Number(parsed[f]));
+          }
+        }
+      }
+    } catch (e) {}
+
+    if (failTimes.length >= 5) {
+      return jsonErr_('Too many failed verification attempts. Please wait 15 minutes or use the Reset Code tab.');
+    }
+
+    var recordFail = function () {
+      failTimes.push(nowMs);
+      if (cache) {
+        try { cache.put(failKey, JSON.stringify(failTimes), 900); } catch (e) {}
+      }
+      var left = Math.max(0, 5 - failTimes.length);
+      return jsonErr_(
+        left > 0
+          ? 'Verification details do not match our registered record. (' + left + ' attempt(s) remaining)'
+          : 'Too many failed verification attempts. Please wait 15 minutes or use the Reset Code tab.'
+      );
+    };
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider || String(rider.Is_Deleted || 'FALSE').toUpperCase() === 'TRUE') {
+      return recordFail();
+    }
+    if (!riderPhoneMatchesGas_(rider.Mobile, mobile)) {
+      return recordFail();
+    }
+
+    var storedEmail = String(rider.Email || '').trim().toLowerCase();
+    var activePlate = normalizePlateKeyGas_(getActiveBikePlateForRiderGas_(riderId));
+    var regPlate = normalizePlateKeyGas_(rider.BikeNumber);
+    if (!storedEmail && !activePlate && !regPlate) {
+      return jsonErr_('No Email or Bike Number is registered on this account yet. Please use the Reset Code tab to request a 6-digit code from Admin.');
+    }
+
+    var inputEmail = verificationValue.toLowerCase();
+    var inputPlate = normalizePlateKeyGas_(verificationValue);
+    var matchedBy = '';
+    if (storedEmail && inputEmail.indexOf('@') !== -1 && inputEmail === storedEmail) {
+      matchedBy = 'EMAIL';
+    } else if (inputPlate && ((regPlate && inputPlate === regPlate) || (activePlate && inputPlate === activePlate))) {
+      matchedBy = 'BIKE_NUMBER';
+    } else {
+      return recordFail();
+    }
+
+    var statusUpper = String(rider.Status || '').trim().toUpperCase();
+    var acctUpper = String(rider.Account_Status || '').trim().toUpperCase();
+    if (
+      statusUpper !== 'APPROVED' ||
+      acctUpper === 'SUSPENDED' ||
+      acctUpper === 'REMOVED' ||
+      acctUpper === 'INACTIVE'
+    ) {
+      return jsonErr_('Self-service PIN reset is only available for active approved rider accounts. Contact FLEDX Admin.');
+    }
+
+    if (cache) {
+      try { cache.remove(failKey); } catch (e) {}
+    }
+
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      PINHash: hashSecret_(newPin),
+      Force_Password_Reset: 'FALSE',
+      Password_Updated_At: now,
+      UpdatedAt: now
+    });
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+      Reset_ID: generateId_('SRST'),
+      Rider_ID: riderId,
+      Rider_Name: String(rider.FullName || ''),
+      Mobile: String(rider.Mobile || mobile),
+      Delivery_Channel: 'SELF_VERIFY_' + matchedBy,
+      Code_Hash: '',
+      Status: 'COMPLETED',
+      Attempt_Count: 0,
+      Expires_At: new Date(nowMs).toISOString(),
+      Created_At: now,
+      Processed_By: 'SELF:' + riderId,
+      Used_At: now,
+      Remarks: 'Rider reset own PIN after verifying ' + (matchedBy === 'EMAIL' ? 'registered Email' : 'Bike Number')
+    });
+
+    purgeSubjectSessions_(riderId, riderId, 'Self-service PIN reset completed');
+    ensureSheetWithHeaders_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT);
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'SELF_SERVICE_PIN_RESET',
+      Previous_Status: '',
+      New_Status: '',
+      Performed_By: riderId,
+      Reason: 'Verified via ' + matchedBy,
+      Created_At: now
+    });
+    createNotification_(
+      riderId,
+      'PIN Reset Successful',
+      'Your FLEDX Rider PIN was reset using self-service verification. Previous devices were signed out. If this was not you, contact Admin immediately.',
+      'SECURITY'
+    );
+    createNotification_(
+      'ADMIN',
+      'Rider Self-Reset PIN · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' reset their own PIN (verified via ' + (matchedBy === 'EMAIL' ? 'Email' : 'Bike Number') + '). All prior sessions cleared.',
+      'SECURITY'
+    );
+    logActivity_('RIDER', riderId, 'SELF_RESET_PIN', 'Rider reset own PIN via ' + matchedBy + '.');
+    bumpSyncVersionSafe_('Riders', 'riderSelfResetPin');
+
+    return jsonOk_('Your PIN has been reset successfully! Please sign in with your new PIN.', {
+      RiderID: riderId,
+      ResetAt: now,
+      VerifiedBy: matchedBy
+    });
+  });
+}
+
+function handleRiderRequestPasswordReset_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var mobile = String((payload && payload.Mobile) || '').trim();
+    if (!riderId || !mobile) {
+      return jsonErr_('Rider ID and registered Mobile number are required.');
+    }
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider || String(rider.Is_Deleted || 'FALSE').toUpperCase() === 'TRUE' || !riderPhoneMatchesGas_(rider.Mobile, mobile)) {
+      return jsonErr_('Rider ID and registered Mobile number do not match our records.');
+    }
+
+    var statusUpper = String(rider.Status || '').trim().toUpperCase();
+    var acctUpper = String(rider.Account_Status || '').trim().toUpperCase();
+    if (statusUpper !== 'APPROVED' || acctUpper === 'SUSPENDED' || acctUpper === 'REMOVED' || acctUpper === 'INACTIVE') {
+      return jsonErr_('Cannot reset PIN because your account is not active. Contact FLEDX Admin.');
+    }
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var reqRows = getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    var recentCount = 0;
+    for (var i = 0; i < reqRows.length; i++) {
+      if (String(reqRows[i].Rider_ID || '').toUpperCase() !== riderId) continue;
+      if (String(reqRows[i].Delivery_Channel || '').indexOf('SELF_VERIFY_') === 0) continue;
+      var createdMs = parseSessionExpiryMs_(reqRows[i].Created_At);
+      if (createdMs > fifteenMinAgo) recentCount++;
+    }
+    if (recentCount >= 3) {
+      return jsonErr_('Too many reset code requests. Please wait 15 minutes or use Instant Reset.');
+    }
+
+    var now = nowDubai_();
+    var reqId = generateId_('RST');
+    var registeredEmail = String(rider.Email || '').trim();
+
+    if (registeredEmail && registeredEmail.indexOf('@') !== -1) {
+      var otp = generateSixDigitResetCodeGas_();
+      try {
+        MailApp.sendEmail({
+          to: registeredEmail,
+          subject: 'FLEDX Rider PIN Reset Code',
+          body: 'Hello ' + (rider.FullName || riderId) + ',\n\nYour FLEDX Rider 6-digit PIN reset code is: ' + otp + '\n\nThis code is valid for 10 minutes. If you did not request a reset, ignore this email and contact FLEDX Admin.'
+        });
+        appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+          Reset_ID: reqId,
+          Rider_ID: riderId,
+          Rider_Name: String(rider.FullName || ''),
+          Mobile: String(rider.Mobile || mobile),
+          Delivery_Channel: 'EMAIL_OTP',
+          Code_Hash: hashSecret_(otp),
+          Status: 'OTP_SENT',
+          Attempt_Count: 0,
+          Expires_At: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+          Created_At: now,
+          Processed_By: 'GAS_MAILAPP',
+          Used_At: '',
+          Remarks: '6-digit OTP emailed to registered address'
+        });
+        bumpSyncVersionSafe_('Riders', 'riderRequestPasswordReset');
+        return jsonOk_('6-digit reset code sent to ' + maskEmailGas_(registeredEmail) + '. Enter it below within 10 minutes.', {
+          Reset_ID: reqId,
+          Delivery_Channel: 'EMAIL_OTP',
+          Status: 'OTP_SENT',
+          MaskedEmail: maskEmailGas_(registeredEmail),
+          ExpiresInMinutes: 10
+        });
+      } catch (mailErr) {
+        Logger.log('Email OTP delivery unavailable for ' + riderId + ': ' + mailErr);
+      }
+    }
+
+    appendRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, {
+      Reset_ID: reqId,
+      Rider_ID: riderId,
+      Rider_Name: String(rider.FullName || ''),
+      Mobile: String(rider.Mobile || mobile),
+      Delivery_Channel: 'ADMIN_ASSISTED_CODE',
+      Code_Hash: '',
+      Status: 'PENDING_ADMIN_APPROVAL',
+      Attempt_Count: 0,
+      Expires_At: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      Created_At: now,
+      Processed_By: '',
+      Used_At: '',
+      Remarks: 'Queued for FLEDX Admin 6-digit verification code'
+    });
+    createNotification_(
+      'ADMIN',
+      'PIN Reset Request · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' (' + (rider.Mobile || mobile) + ') requested a PIN reset code. Approve in Rider Accounts to issue a 1-time code.',
+      'SECURITY'
+    );
+    bumpSyncVersionSafe_('Riders', 'riderRequestPasswordReset');
+    return jsonOk_('Reset request sent to FLEDX Admin. Once Admin issues your 6-digit code, enter it below (or use the Instant Reset tab).', {
+      Reset_ID: reqId,
+      Delivery_Channel: 'ADMIN_ASSISTED_CODE',
+      Status: 'PENDING_ADMIN_APPROVAL'
+    });
+  });
+}
+
+function handleRiderCompletePasswordReset_(payload) {
+  return withLock_(function () {
+    var riderId = String((payload && payload.RiderID) || '').replace(/\s+/g, '').toUpperCase();
+    var code = String((payload && (payload.Code || payload.OTP)) || '').trim();
+    var newPin = String((payload && payload.NewPIN) || '').trim();
+    var confirmPin = String((payload && payload.ConfirmPIN) || '').trim();
+
+    if (!riderId || !code || !newPin || !confirmPin) {
+      return jsonErr_('Rider ID, Verification Code, New PIN, and Confirm PIN are required.');
+    }
+    if (!/^\d{4,12}$/.test(newPin)) {
+      return jsonErr_('New PIN must be between 4 and 12 numeric digits.');
+    }
+    if (newPin !== confirmPin) {
+      return jsonErr_('New PIN and Confirm PIN do not match.');
+    }
+
+    ensureSheetWithHeaders_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var rows = getAllRows_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS);
+    var reqRow = null;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var st = String(rows[i].Status || '').toUpperCase();
+      if (
+        String(rows[i].Rider_ID || '').replace(/\s+/g, '').toUpperCase() === riderId &&
+        !String(rows[i].Used_At || '').trim() &&
+        (st === 'OTP_SENT' || st === 'CODE_ISSUED')
+      ) {
+        reqRow = rows[i];
+        break;
+      }
+    }
+    if (!reqRow) {
+      return jsonErr_('No active reset code was found for this Rider ID. Request a new code first.');
+    }
+    var expMs = parseSessionExpiryMs_(reqRow.Expires_At);
+    if (expMs && Date.now() > expMs) {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Status: 'EXPIRED' });
+      return jsonErr_('Verification code has expired. Please request a new code.');
+    }
+    var attempts = Number(reqRow.Attempt_Count || 0);
+    if (attempts >= 5) {
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Status: 'LOCKED_TOO_MANY_ATTEMPTS' });
+      return jsonErr_('Too many invalid verification attempts. Please request a new reset code.');
+    }
+    if (!verifySecret_(code, reqRow.Code_Hash)) {
+      var nextAtt = attempts + 1;
+      updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, { Attempt_Count: nextAtt });
+      return jsonErr_('Invalid verification code (' + Math.max(0, 5 - nextAtt) + ' attempt(s) remaining).');
+    }
+
+    var rider = findRowObj_(FLEDX_SHEETS.RIDERS, 'RiderID', riderId);
+    if (!rider) return jsonErr_('Rider account not found.');
+
+    var now = nowDubai_();
+    updateRowObj_(FLEDX_SHEETS.RIDERS, rider._rowIndex, {
+      PINHash: hashSecret_(newPin),
+      Force_Password_Reset: 'FALSE',
+      Password_Updated_At: now,
+      UpdatedAt: now
+    });
+    updateRowObj_(FLEDX_SHEETS.PASSWORD_RESET_REQUESTS, reqRow._rowIndex, {
+      Used_At: now,
+      Status: 'COMPLETED'
+    });
+    purgeSubjectSessions_(riderId, riderId, 'Password reset completed');
+    ensureSheetWithHeaders_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT);
+    appendRowObj_(FLEDX_SHEETS.RIDER_ACCOUNT_AUDIT, {
+      Audit_ID: generateId_('RAUD'),
+      Rider_ID: riderId,
+      Action: 'PASSWORD_RESET_COMPLETED',
+      Previous_Status: '',
+      New_Status: '',
+      Performed_By: riderId,
+      Reason: 'Reset ' + reqRow.Reset_ID + ' completed',
+      Created_At: now
+    });
+    createNotification_(
+      'ADMIN',
+      'Rider PIN Reset Completed · ' + riderId,
+      'Rider ' + (rider.FullName || riderId) + ' completed PIN reset via code (' + reqRow.Reset_ID + ').',
+      'SECURITY'
+    );
+    bumpSyncVersionSafe_('Riders', 'riderCompletePasswordReset');
+    return jsonOk_('Your PIN has been reset successfully! Please sign in with your new PIN.', {
+      RiderID: riderId,
+      Reset_ID: reqRow.Reset_ID
+    });
+  });
+}
+
 
 // ===== MODULE: Bike.gs =====
 /**
@@ -6703,7 +7120,7 @@ function handleSubmitParkingTransfer_(payload) {
     });
     logActivity_('ADMIN', actor, 'PARKING_TRANSFER', bike.BikeID + ': ' + (fromParking || '—') + ' -> ' + toParking);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'PARKING_TRANSFER', transferId, actor);
+      getOrBumpSyncVersion_('Bikes', 'PARKING_TRANSFER', transferId, actor);
     }
     return jsonOk_('Bike ' + bike.RegistrationNumber + ' transferred to ' + toParking + '.', rec);
   });
@@ -6760,7 +7177,7 @@ function handleSubmitBikeDamageReport_(payload) {
     }
     logActivity_('ADMIN', actor, 'BIKE_DAMAGE', bike.BikeID + ' (' + rec.Severity + '): ' + areas);
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_('bikes', 'BIKE_DAMAGE', damageId, actor);
+      getOrBumpSyncVersion_('Bikes', 'BIKE_DAMAGE', damageId, actor);
     }
     return jsonOk_('Damage report ' + damageId + ' recorded for ' + bike.RegistrationNumber + '.', rec);
   });
@@ -6868,7 +7285,7 @@ function handleSendChatMessage_(payload) {
   };
   appendRowObj_(FLEDX_SHEETS.CHAT_MESSAGES, msgRecord);
   if (typeof getOrBumpSyncVersion_ === 'function') {
-    getOrBumpSyncVersion_('chat', 'sendChatMessage', msgId, riderId);
+    getOrBumpSyncVersion_('Chat_Messages', 'sendChatMessage', msgId, riderId);
   }
 
   return jsonOk_('Message sent.', normalizeChatMessageGas_(msgRecord));
@@ -11752,6 +12169,8 @@ function handleAdminAssignMechanicJob_(payload) {
     '',
     new Date().toISOString()
   ]);
+  invalidateReqSheetCache_('Mechanic_Jobs');
+  bumpSyncVersionSafe_('Mechanic_Jobs', 'adminAssignMechanicJob');
   return jsonOk_('Job assigned successfully.', { JobID: jobId });
 }
 
@@ -11813,10 +12232,9 @@ function handleAdminReviewMechanicOvertime_(payload) {
 
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]) === otId) {
-      sheet.getRange(i + 1, 9).setValue(decision);
-      sheet.getRange(i + 1, 10).setValue('admin@fledx.ae');
-      sheet.getRange(i + 1, 11).setValue(new Date().toISOString());
-      sheet.getRange(i + 1, 12).setValue(remarks);
+      sheet.getRange(i + 1, 9, 1, 4).setValues([[decision, 'admin@fledx.ae', new Date().toISOString(), remarks]]);
+      invalidateReqSheetCache_('Mechanic_Overtime');
+      bumpSyncVersionSafe_('Mechanic_Overtime', 'adminReviewMechanicOvertime');
       return jsonOk_('Overtime ' + decision.toLowerCase(), { OvertimeID: otId });
     }
   }
@@ -11915,14 +12333,18 @@ function handleAdminSaveTeamContact_(payload) {
     for (var i = 1; i < data.length; i++) {
       if (String(data[i][0]) === contactId) {
         var row = i + 1;
-        sheet.getRange(row, 2).setValue(payload.NameEnglish || '');
-        sheet.getRange(row, 3).setValue(payload.NameArabic || '');
-        sheet.getRange(row, 4).setValue(payload.DepartmentEnglish || '');
-        sheet.getRange(row, 5).setValue(payload.DepartmentArabic || '');
-        sheet.getRange(row, 6).setValue(payload.WhatsAppNumber || '');
-        sheet.getRange(row, 7).setValue(payload.PhoneNumber || '');
-        sheet.getRange(row, 8).setValue(payload.Status || 'ACTIVE');
-        sheet.getRange(row, 9).setValue(Number(payload.DisplayOrder || 1));
+        sheet.getRange(row, 2, 1, 8).setValues([[
+          payload.NameEnglish || '',
+          payload.NameArabic || '',
+          payload.DepartmentEnglish || '',
+          payload.DepartmentArabic || '',
+          payload.WhatsAppNumber || '',
+          payload.PhoneNumber || '',
+          payload.Status || 'ACTIVE',
+          Number(payload.DisplayOrder || 1)
+        ]]);
+        invalidateReqSheetCache_('Team_Contacts');
+        bumpSyncVersionSafe_('Team_Contacts', 'adminSaveTeamContact');
         return jsonOk_('Contact updated successfully.', { ContactID: contactId });
       }
     }
@@ -11941,6 +12363,8 @@ function handleAdminSaveTeamContact_(payload) {
     Number(payload.DisplayOrder || 1),
     new Date().toISOString()
   ]);
+  invalidateReqSheetCache_('Team_Contacts');
+  bumpSyncVersionSafe_('Team_Contacts', 'adminSaveTeamContact');
   return jsonOk_('Contact created successfully.', { ContactID: newId });
 }
 
@@ -12030,6 +12454,8 @@ function handleSubmitEmergencyAlert_(payload) {
     gMapsUrl,
     (lat !== '' && lng !== '') ? 'TRUE' : 'FALSE'
   ]);
+  invalidateReqSheetCache_('Emergency_Alerts');
+  bumpSyncVersionSafe_('Emergency_Alerts', 'submitEmergencyAlert');
   return jsonOk_('Emergency alert sent.', { AlertID: alertId });
 }
 
@@ -12042,8 +12468,9 @@ function handleResolveEmergencyAlert_(payload) {
   var data = sheet.getDataRange().getValues();
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]) === alertId) {
-      sheet.getRange(i + 1, 10).setValue('RESOLVED');
-      sheet.getRange(i + 1, 11).setValue(payload.AdminRemarks || 'Resolved by admin');
+      sheet.getRange(i + 1, 10, 1, 2).setValues([['RESOLVED', payload.AdminRemarks || 'Resolved by admin']]);
+      invalidateReqSheetCache_('Emergency_Alerts');
+      bumpSyncVersionSafe_('Emergency_Alerts', 'resolveEmergencyAlert');
       return jsonOk_('Emergency resolved.');
     }
   }
@@ -12089,9 +12516,11 @@ function handleAdminSendAlertNotification_(payload) {
   }
 
   var now = new Date().toISOString();
+  var baseTs = Date.now();
+  var batchRows = [];
   for (var k = 0; k < recipients.length; k++) {
-    notifSheet.appendRow([
-      'NTF-' + Date.now() + '-' + k,
+    batchRows.push([
+      'NTF-' + baseTs + '-' + k,
       recipients[k],
       title,
       message,
@@ -12099,6 +12528,12 @@ function handleAdminSendAlertNotification_(payload) {
       'FALSE',
       now
     ]);
+  }
+  if (batchRows.length > 0) {
+    var startRow = Math.max(2, notifSheet.getLastRow() + 1);
+    notifSheet.getRange(startRow, 1, batchRows.length, 7).setValues(batchRows);
+    invalidateReqSheetCache_('Notifications');
+    bumpSyncVersionSafe_('Notifications', 'adminSendAlertNotification');
   }
   return jsonOk_('Alert sent to ' + recipients.length + ' recipient(s).', { sentCount: recipients.length });
 }
@@ -12873,7 +13308,7 @@ function handleAttachOilChangeFiles_(payload) {
     }
     updateRowObj_(FLEDX_SHEETS.OIL_CHANGE, oilRow._rowIndex, updates);
     logActivity_(sess.type, uploadedBy, 'ATTACH_OIL_FILES', 'Attached ' + uploadedFiles.length + ' file(s) to ' + reqId + '.');
-    bumpSyncVersionSafe_('oil', 'attachOilChangeFiles');
+    bumpSyncVersionSafe_('Oil_Change', 'attachOilChangeFiles');
 
     var fresh = findOilRowById_(reqId);
     var rec = (sess.type === 'MECHANIC' || sess.type === 'OIL_MECHANIC')
@@ -14352,12 +14787,16 @@ function handleSyncFromServer_(payload) {
 
     var tabs = Object.keys(snapshot);
     var syncedTabs = 0;
+    var insertedNewSheet = false;
     for (var i = 0; i < tabs.length; i++) {
       var tab = tabs[i];
       var rows = snapshot[tab];
       if (!Array.isArray(rows) || rows.length === 0) continue;
       var sheet = ss.getSheetByName(tab);
-      if (!sheet) sheet = ss.insertSheet(tab);
+      if (!sheet) {
+        sheet = ss.insertSheet(tab);
+        insertedNewSheet = true;
+      }
       var hdr = rows[0];
       var filteredRows = [hdr];
 
@@ -14421,9 +14860,11 @@ function handleSyncFromServer_(payload) {
       syncedTabs++;
     }
     SpreadsheetApp.flush();
-    try {
-      applyApprovalDropdowns_(ss);
-    } catch (e) {}
+    if (insertedNewSheet || payload.applyDropdowns === true) {
+      try {
+        applyApprovalDropdowns_(ss);
+      } catch (e) {}
+    }
     if (typeof getOrBumpSyncVersion_ === 'function') {
       getOrBumpSyncVersion_('sync', 'FULL_SNAPSHOT_SYNC', String(syncedTabs), admin.AdminEmail);
     }
@@ -15074,7 +15515,7 @@ function onEditTrigger_(e) {
 
     var editedCol = String(headers[e.range.getColumn() - 1] || '');
     if (typeof getOrBumpSyncVersion_ === 'function') {
-      getOrBumpSyncVersion_(sheetName.toLowerCase(), 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
+      getOrBumpSyncVersion_(sheetName, 'SHEET_EDIT', recordId, Session.getActiveUser().getEmail() || 'SHEET_EDITOR');
     }
     var iKey = sheetName + ':' + recordId + ':SHEET_EDIT:' + Date.now();
     enqueueSheetSyncEvent_(sheetName, sheetName, recordId, 'UPDATE', 1, Session.getActiveUser().getEmail() || 'SHEET_EDITOR', iKey, 'PENDING', 'Edited column ' + editedCol);
@@ -16861,10 +17302,20 @@ function getTrackingThresholdsGas_() {
   var delayed = Number(m.TRACKING_DELAYED_GPS_SECONDS);
   var offline = Number(m.TRACKING_OFFLINE_HEARTBEAT_SECONDS);
   var ret = Number(m.TRACKING_RETENTION_DAYS);
+  var moving = Number(m.TRACKING_MOVING_INTERVAL_SECONDS);
+  var stationary = Number(m.TRACKING_STATIONARY_INTERVAL_SECONDS);
+  var stopRad = Number(m.TRACKING_STOP_RADIUS_METERS);
+  var minStop = Number(m.TRACKING_MIN_STOP_MINUTES);
+  var maxAcc = Number(m.TRACKING_MAX_ACCURACY_METERS);
   return {
     delayedGpsSeconds: isFinite(delayed) && delayed >= 30 ? Math.min(3600, Math.round(delayed)) : 120,
     offlineHeartbeatSeconds: isFinite(offline) && offline >= 60 ? Math.min(7200, Math.round(offline)) : 300,
-    retentionDays: isFinite(ret) && ret >= 1 ? Math.min(365, Math.round(ret)) : 30
+    retentionDays: isFinite(ret) && ret >= 1 ? Math.min(365, Math.round(ret)) : 30,
+    movingIntervalSeconds: isFinite(moving) && moving >= 10 ? Math.min(120, Math.round(moving)) : 20,
+    stationaryIntervalSeconds: isFinite(stationary) && stationary >= 30 ? Math.min(600, Math.round(stationary)) : 90,
+    stopRadiusMeters: isFinite(stopRad) && stopRad >= 10 ? Math.min(250, Math.round(stopRad)) : 35,
+    minStopMinutes: isFinite(minStop) && minStop >= 1 ? Math.min(120, Math.round(minStop)) : 3,
+    maxAccuracyMeters: isFinite(maxAcc) && maxAcc >= 10 ? Math.min(500, Math.round(maxAcc)) : 60
   };
 }
 
@@ -16969,11 +17420,12 @@ function sanitizeGpsCoordsGas_(payload) {
 }
 
 function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
-  var dutyStatus = String((liveRow && liveRow.Duty_Status) || (devRow && devRow.Duty_Status) || 'OFF_DUTY').trim().toUpperCase();
   var gpsPerm = String((devRow && devRow.GPS_Permission_Status) || 'UNKNOWN').trim().toUpperCase();
   var onlineRaw = String((devRow && devRow.Online_Status) || '').trim().toUpperCase();
   var explicitStatus = String((devRow && devRow.Device_Status) || (liveRow && liveRow.Device_Status) || '').trim().toUpperCase();
   var pushStatus = String((devRow && devRow.Push_Token_Status) || 'UNKNOWN').trim().toUpperCase();
+  var bgMode = String((devRow && devRow.Background_Mode) || '').trim().toUpperCase();
+  var errMsg = String((devRow && devRow.Last_Error_Message) || '').trim().toUpperCase();
 
   var gpsMs = parseTrackingMsGas_((liveRow && liveRow.Location_Timestamp) || (devRow && devRow.Last_GPS_Update));
   var hbMs = parseTrackingMsGas_((devRow && devRow.Last_Heartbeat) || (liveRow && liveRow.Last_Heartbeat));
@@ -16988,8 +17440,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'RED',
       deviceStatus: 'MAYBE_UNINSTALLED',
-      label: 'Unavailable · Possible Uninstall',
-      statusReason: 'Push token invalidated and heartbeat unavailable.',
+      detailedStatus: 'DEVICE_UNREACHABLE',
+      label: 'Device Unreachable',
+      statusReason: 'Push token invalidated and device heartbeat unavailable.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -17001,13 +17454,26 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
   var hbExpired = hbAge === null || hbAge > thresholds.offlineHeartbeatSeconds;
   var explicitlyOffline = onlineRaw === 'OFFLINE' || (onlineRaw !== 'ONLINE' && (explicitStatus === 'OFFLINE' || explicitStatus === 'UNREACHABLE'));
   if (explicitlyOffline || (hbExpired && (gpsAge === null || gpsAge > thresholds.offlineHeartbeatSeconds))) {
+    if (hasCoord && gpsAge !== null) {
+      return {
+        color: 'RED',
+        deviceStatus: 'OFFLINE',
+        detailedStatus: 'LAST_KNOWN_LOCATION',
+        label: 'Last Known Location',
+        statusReason: 'Device offline or background paused. Showing last recorded GPS position (' + gpsAge + 's ago).',
+        gpsAgeSeconds: gpsAge,
+        heartbeatAgeSeconds: hbAge,
+        isUpdating: false,
+        locationAvailable: true,
+        uninstallSuspected: uninstallSuspected
+      };
+    }
     return {
       color: 'RED',
-      deviceStatus: dutyStatus === 'ON_DUTY' ? 'UNREACHABLE' : 'OFFLINE',
-      label: dutyStatus === 'ON_DUTY' ? 'Unavailable · Offline / Unreachable' : 'Offline · Location Unavailable',
-      statusReason: dutyStatus === 'ON_DUTY'
-        ? 'On duty, but rider phone is offline, force-stopped, or heartbeat timed out.'
-        : 'Rider phone offline, force-stopped, or app closed.',
+      deviceStatus: 'UNREACHABLE',
+      detailedStatus: hbMs === 0 ? 'TRACKING_SETUP_REQUIRED' : 'DEVICE_UNREACHABLE',
+      label: hbMs === 0 ? 'Tracking Setup Required' : 'Device Unreachable',
+      statusReason: hbMs === 0 ? 'Rider has not completed initial location permission setup yet.' : 'Device is offline, force-stopped, or heartbeat timed out.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -17020,10 +17486,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: gpsPerm === 'UNSUPPORTED' ? 'Location Unavailable (Unsupported)' : 'Location Unavailable (Permission Denied)',
-      statusReason: gpsPerm === 'UNSUPPORTED'
-        ? 'Device does not support GPS geolocation.'
-        : 'App online, but location permission was denied or revoked.',
+      detailedStatus: gpsPerm === 'UNSUPPORTED' ? 'GPS_DISABLED' : 'GPS_PERMISSION_REVOKED',
+      label: gpsPerm === 'UNSUPPORTED' ? 'GPS Disabled' : 'GPS Permission Revoked',
+      statusReason: gpsPerm === 'UNSUPPORTED' ? 'Device does not support GPS geolocation.' : 'Location permission was denied or revoked in device/browser settings.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
@@ -17032,29 +17497,32 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     };
   }
 
-  if (dutyStatus === 'ON_DUTY') {
-    if (!hasCoord || gpsAge === null || gpsAge > thresholds.delayedGpsSeconds) {
-      return {
-        color: 'YELLOW',
-        deviceStatus: 'DELAYED',
-        label: 'GPS Update Delayed',
-        statusReason: gpsAge === null ? 'Waiting for first valid GPS fix.' : ('Last fix ' + gpsAge + 's ago.'),
-        gpsAgeSeconds: gpsAge,
-        heartbeatAgeSeconds: hbAge,
-        isUpdating: false,
-        locationAvailable: Boolean(hasCoord),
-        uninstallSuspected: uninstallSuspected
-      };
-    }
+  if (bgMode === 'GPS_OFF' || bgMode === 'GPS_DISABLED' || errMsg.indexOf('GPS_DISABLED') !== -1 || errMsg.indexOf('LOCATION SERVICES OFF') !== -1) {
     return {
-      color: 'GREEN',
-      deviceStatus: 'ONLINE',
-      label: 'Online & Live',
-      statusReason: 'Active duty with fresh live GPS updates.',
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      detailedStatus: 'GPS_DISABLED',
+      label: 'GPS Disabled',
+      statusReason: 'Device GPS / Location Services are switched off.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
-      isUpdating: true,
-      locationAvailable: true,
+      isUpdating: false,
+      locationAvailable: hasCoord,
+      uninstallSuspected: uninstallSuspected
+    };
+  }
+
+  if (bgMode === 'NETWORK_UNAVAILABLE' || errMsg.indexOf('NETWORK_UNAVAILABLE') !== -1 || errMsg.indexOf('OFFLINE') !== -1) {
+    return {
+      color: 'YELLOW',
+      deviceStatus: 'DELAYED',
+      detailedStatus: 'NETWORK_UNAVAILABLE',
+      label: 'Network Unavailable',
+      statusReason: 'Device lost internet connectivity; queuing GPS points locally.',
+      gpsAgeSeconds: gpsAge,
+      heartbeatAgeSeconds: hbAge,
+      isUpdating: false,
+      locationAvailable: hasCoord,
       uninstallSuspected: uninstallSuspected
     };
   }
@@ -17063,8 +17531,9 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'GREEN',
       deviceStatus: 'ONLINE',
-      label: 'Online & Live (Off Duty)',
-      statusReason: 'App online with permission granted; live GPS active while Off Duty.',
+      detailedStatus: 'LOCATION_UPDATING',
+      label: 'Location Updating',
+      statusReason: 'Automatic GPS tracking active with fresh coordinates.',
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: true,
@@ -17077,12 +17546,13 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
     return {
       color: 'YELLOW',
       deviceStatus: 'DELAYED',
-      label: hasCoord ? 'Off Duty · GPS Delayed' : 'Off Duty · Acquiring GPS',
-      statusReason: gpsAge === null ? 'Waiting for GPS fix.' : ('Off Duty GPS update delayed (' + gpsAge + 's ago).'),
+      detailedStatus: 'LOCATION_DELAYED',
+      label: 'Location Delayed',
+      statusReason: gpsAge === null ? 'Permission granted; waiting for first GPS fix.' : ('Last GPS update was ' + gpsAge + 's ago.'),
       gpsAgeSeconds: gpsAge,
       heartbeatAgeSeconds: hbAge,
       isUpdating: false,
-      locationAvailable: Boolean(hasCoord),
+      locationAvailable: hasCoord,
       uninstallSuspected: uninstallSuspected
     };
   }
@@ -17090,12 +17560,13 @@ function classifyTrackingGas_(liveRow, devRow, nowMs, thresholds) {
   return {
     color: 'YELLOW',
     deviceStatus: 'DELAYED',
-    label: 'Location Setup Pending',
-    statusReason: 'App online, awaiting rider location permission setup.',
+    detailedStatus: 'TRACKING_SETUP_REQUIRED',
+    label: 'Tracking Setup Required',
+    statusReason: 'App online, awaiting one-time rider location permission setup.',
     gpsAgeSeconds: gpsAge,
     heartbeatAgeSeconds: hbAge,
     isUpdating: false,
-    locationAvailable: Boolean(hasCoord),
+    locationAvailable: hasCoord,
     uninstallSuspected: uninstallSuspected
   };
 }
@@ -17175,6 +17646,97 @@ function raiseAlertGas_(alertType, severity, riderId, riderName, bikeNumber, msg
     Resolved_At: '',
     Created_At: nowStr,
     Updated_At: nowStr
+  });
+}
+
+function handleRiderCompleteTrackingSetup_(payload) {
+  var sess = requireRiderSession_(payload);
+  var rider = sess.rider;
+  var riderId = String(rider.RiderID || '').trim().toUpperCase();
+  var bike = getActiveBikeForRider_(riderId);
+  var bikeId = bike ? String(bike.BikeID || '') : '';
+  var bikeNo = bike ? String(bike.RegistrationNumber || '') : String(rider.BikeNumber || '');
+  var nowStr = nowDubai_();
+  var todayKey = todayDubai_();
+  var thresholds = getTrackingThresholdsGas_();
+  var gpsPerm = String((payload && (payload.gpsPermission || payload.gpsPermissionStatus)) || 'PROMPT').toUpperCase();
+  var bgMode = String((payload && payload.backgroundMode) || (gpsPerm === 'GRANTED' ? 'AUTO_TRACKING_READY' : 'SETUP_PENDING')).toUpperCase();
+
+  var liveUpdates = {
+    Rider_Name: String(rider.FullName || riderId),
+    Bike_ID: bikeId,
+    Bike_Number: bikeNo,
+    Mobile_Number: String(rider.Mobile || rider.Company_Number || ''),
+    Device_Status: gpsPerm === 'GRANTED' ? 'ONLINE' : 'DELAYED',
+    Last_Heartbeat: nowStr,
+    Tracking_Mode: String((payload && payload.trackingMode) || 'BALANCED').toUpperCase(),
+    Updated_At: nowStr
+  };
+  var devUpdates = {
+    Rider_Name: String(rider.FullName || riderId),
+    Bike_Number: bikeNo,
+    Device_ID: String((payload && payload.deviceId) || ''),
+    Device_Platform: String((payload && payload.platform) || 'WEB'),
+    App_Version: String((payload && payload.appVersion) || 'PWA-1.0'),
+    GPS_Permission_Status: gpsPerm,
+    Push_Token_Status: String((payload && payload.pushTokenStatus) || 'UNKNOWN').toUpperCase(),
+    Wake_Lock_Supported: payload && payload.wakeLockSupported ? 'TRUE' : 'FALSE',
+    Background_Mode: bgMode,
+    Online_Status: 'ONLINE',
+    Device_Status: gpsPerm === 'GRANTED' ? 'ONLINE' : 'DELAYED',
+    Last_Heartbeat: nowStr,
+    Last_Error_Message: gpsPerm === 'DENIED' ? 'Location permission denied during setup' : '',
+    Updated_At: nowStr
+  };
+
+  var coords = sanitizeGpsCoordsGas_(payload);
+  if (coords.ok) {
+    var tsValSetup = validateTimestampGas_(payload && payload.timestamp, Date.now(), 120000, thresholds.retentionDays * 86400000);
+    if (tsValSetup.ok) {
+      var ts = tsValSetup.timestamp;
+      liveUpdates.Latitude = coords.latitude;
+      liveUpdates.Longitude = coords.longitude;
+      liveUpdates.Accuracy_M = coords.accuracyM;
+      liveUpdates.Speed = coords.speedKmh;
+      liveUpdates.Heading = coords.heading;
+      liveUpdates.Location_Timestamp = ts;
+      devUpdates.Last_GPS_Update = ts;
+      var histSetup = getAllRows_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY);
+      if (!isDuplicateHistoryGas_(histSetup, riderId, coords.latitude, coords.longitude, ts, tsValSetup.ms)) {
+        appendRowObj_(FLEDX_SHEETS.RIDER_LOCATION_HISTORY, {
+          History_ID: generateId_('TRKH'),
+          Rider_ID: riderId,
+          Bike_Number: bikeNo,
+          Latitude: coords.latitude,
+          Longitude: coords.longitude,
+          Accuracy_M: coords.accuracyM,
+          Speed: coords.speedKmh,
+          Heading: coords.heading,
+          Duty_Status: 'AUTO',
+          Location_Timestamp: ts,
+          Date_Key: ts.slice(0, 10) || todayKey,
+          Point_Type: 'INITIAL_SETUP',
+          Created_At: nowStr
+        });
+      }
+    }
+  }
+
+  var liveRow = upsertLiveRowGas_(riderId, liveUpdates);
+  var devRow = upsertDeviceRowGas_(riderId, devUpdates);
+  if (gpsPerm === 'GRANTED') {
+    resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
+    raiseAlertGas_('TRACKING_SETUP_COMPLETED', 'LOW', riderId, String(rider.FullName || riderId), bikeNo, String(rider.FullName || riderId) + ' (' + riderId + ') completed automatic location tracking setup.', todayKey, nowStr);
+  } else if (gpsPerm === 'DENIED') {
+    raiseAlertGas_('GPS_PERMISSION_REVOKED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, String(rider.FullName || riderId) + ' (' + riderId + ') denied location permission during setup.', todayKey, nowStr);
+  }
+  logActivity_('RIDER', riderId, 'RIDER_TRACKING_SETUP', 'Tracking setup status: ' + gpsPerm);
+  return jsonOk_(gpsPerm === 'GRANTED' ? 'Automatic location tracking setup completed.' : 'Tracking setup status saved.', {
+    gpsPermission: gpsPerm,
+    liveLocation: liveRow,
+    deviceStatus: devRow,
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds),
+    thresholds: thresholds
   });
 }
 
@@ -17413,12 +17975,13 @@ function handleRiderUpdateLiveLocation_(payload) {
       Created_At: nowStr
     });
   }
-  resolveAlertsGas_(riderId, ['GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
+  resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'GPS_DELAYED', 'OFFLINE_TIMEOUT', 'NETWORK_UNAVAILABLE', 'POSSIBLE_UNINSTALL'], nowStr);
 
   return jsonOk_('Live location updated.', {
     liveLocation: liveRow,
     deviceStatus: devRow,
-    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds)
+    classification: classifyTrackingGas_(liveRow, devRow, Date.now(), thresholds),
+    thresholds: thresholds
   });
 }
 
@@ -17542,11 +18105,18 @@ function handleRiderSendHeartbeat_(payload) {
     Last_Error_Message: String((payload && payload.errorMessage) || ''),
     Updated_At: nowStr
   });
+  var bgModeHb = String((payload && payload.backgroundMode) || '').toUpperCase();
+  var errMsgHb = String((payload && payload.errorMessage) || '');
+  var todayKeyHb = todayDubai_();
   resolveAlertsGas_(riderId, ['OFFLINE_TIMEOUT', 'POSSIBLE_UNINSTALL'], nowStr);
   if (gpsPerm === 'DENIED') {
-    raiseAlertGas_('GPS_DISABLED', dutyStatus === 'ON_DUTY' ? 'HIGH' : 'MEDIUM', riderId, String(rider.FullName || riderId), bikeNo, 'GPS location permission denied (' + dutyStatus + ').', todayDubai_(), nowStr);
+    raiseAlertGas_('GPS_PERMISSION_REVOKED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, 'GPS location permission revoked or denied.', todayKeyHb, nowStr);
+  } else if (bgModeHb === 'GPS_OFF' || bgModeHb === 'GPS_DISABLED' || errMsgHb.toUpperCase().indexOf('GPS_DISABLED') !== -1) {
+    raiseAlertGas_('GPS_DISABLED', 'HIGH', riderId, String(rider.FullName || riderId), bikeNo, 'Device GPS / Location Services appear to be switched off.', todayKeyHb, nowStr);
+  } else if (bgModeHb === 'NETWORK_UNAVAILABLE') {
+    raiseAlertGas_('NETWORK_UNAVAILABLE', 'MEDIUM', riderId, String(rider.FullName || riderId), bikeNo, 'Device reported network unavailable.', todayKeyHb, nowStr);
   } else if (gpsPerm === 'GRANTED') {
-    resolveAlertsGas_(riderId, ['GPS_DISABLED'], nowStr);
+    resolveAlertsGas_(riderId, ['GPS_PERMISSION_REVOKED', 'GPS_DISABLED', 'NETWORK_UNAVAILABLE'], nowStr);
   }
   return jsonOk_('Device heartbeat recorded.', {
     liveLocation: liveRow,
@@ -17719,8 +18289,10 @@ function handleAdminGetRiderTrackerProfile_(payload) {
       String(h.Date_Key || String(h.Location_Timestamp || '').slice(0, 10)).trim() === todayKey;
   });
 
+  var sanitizedRider = sanitizeRider_(rider);
+  sanitizedRider.RegistrationDate = String(rider.RegistrationDate || rider.CreatedAt || rider.Created_At || '');
   return jsonOk_('Rider tracker profile loaded.', {
-    rider: sanitizeRider_(rider),
+    rider: sanitizedRider,
     assignedBike: bike,
     liveLocation: liveRow,
     deviceStatus: devRow,
@@ -17833,6 +18405,21 @@ function handleAdminUpdateTrackingRetentionPolicy_(payload) {
   saveSetting('TRACKING_RETENTION_DAYS', Math.max(1, Math.min(365, Math.round(Number((payload && payload.retentionDays) || 30)))), 'Location history retention days');
   saveSetting('TRACKING_DELAYED_GPS_SECONDS', Math.max(30, Math.min(3600, Math.round(Number((payload && payload.delayedGpsSeconds) || 120)))), 'Delayed GPS threshold seconds');
   saveSetting('TRACKING_OFFLINE_HEARTBEAT_SECONDS', Math.max(60, Math.min(7200, Math.round(Number((payload && payload.offlineHeartbeatSeconds) || 300)))), 'Offline heartbeat threshold seconds');
+  if (payload && payload.movingIntervalSeconds !== undefined) {
+    saveSetting('TRACKING_MOVING_INTERVAL_SECONDS', Math.max(10, Math.min(120, Math.round(Number(payload.movingIntervalSeconds) || 20))), 'Adaptive GPS interval while moving (seconds)');
+  }
+  if (payload && payload.stationaryIntervalSeconds !== undefined) {
+    saveSetting('TRACKING_STATIONARY_INTERVAL_SECONDS', Math.max(30, Math.min(600, Math.round(Number(payload.stationaryIntervalSeconds) || 90))), 'Adaptive GPS interval while stationary (seconds)');
+  }
+  if (payload && payload.stopRadiusMeters !== undefined) {
+    saveSetting('TRACKING_STOP_RADIUS_METERS', Math.max(10, Math.min(250, Math.round(Number(payload.stopRadiusMeters) || 35))), 'Stopped location cluster radius (meters)');
+  }
+  if (payload && payload.minStopMinutes !== undefined) {
+    saveSetting('TRACKING_MIN_STOP_MINUTES', Math.max(1, Math.min(120, Math.round(Number(payload.minStopMinutes) || 3))), 'Minimum stop duration (minutes)');
+  }
+  if (payload && payload.maxAccuracyMeters !== undefined) {
+    saveSetting('TRACKING_MAX_ACCURACY_METERS', Math.max(10, Math.min(500, Math.round(Number(payload.maxAccuracyMeters) || 60))), 'Maximum GPS accuracy for stop detection (meters)');
+  }
   return jsonOk_('Tracking retention & health thresholds saved.', { thresholds: getTrackingThresholdsGas_(), prunedCount: 0 });
 }
 
@@ -17879,6 +18466,7 @@ function handleAdminRunTrackingHealthSweep_(payload) {
   }
   return jsonOk_('Tracking health check completed.', { changed: changed, alertsCreated: alertsCreated, prunedHistoryCount: 0 });
 }
+
 
 // ===== MODULE: Code.gs =====
 /**
@@ -18156,6 +18744,9 @@ function doPost(e) {
       case 'adminLogoutRiderAllDevices': return handleAdminLogoutRiderAllDevices_(payload);
       case 'adminForceRiderPasswordReset': return handleAdminForceRiderPasswordReset_(payload);
       case 'adminApprovePasswordResetRequest': return handleAdminApprovePasswordResetRequest_(payload);
+      case 'riderSelfResetPin': return handleRiderSelfResetPin_(payload);
+      case 'riderRequestPasswordReset': return handleRiderRequestPasswordReset_(payload);
+      case 'riderCompletePasswordReset': return handleRiderCompletePasswordReset_(payload);
       case 'logBulkExport': return handleLogBulkExport_(payload);
       case 'registerDeviceToken': return handleRegisterDeviceToken_(payload);
       case 'updateAppDownload': return handleUpdateAppDownload_(payload);
@@ -18184,6 +18775,7 @@ function doPost(e) {
       case 'mechanicSyncBikeDriveDocuments': return handleMechanicSyncBikeDriveDocuments_(payload);
 
       // Live GPS Rider Tracking System
+      case 'riderCompleteTrackingSetup': return handleRiderCompleteTrackingSetup_(payload);
       case 'riderStartDuty': return handleRiderStartDuty_(payload);
       case 'riderEndDuty': return handleRiderEndDuty_(payload);
       case 'riderUpdateLiveLocation': return handleRiderUpdateLiveLocation_(payload);

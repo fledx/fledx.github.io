@@ -273,6 +273,9 @@ function doPost(e) {
       case 'adminLogoutRiderAllDevices': return handleAdminLogoutRiderAllDevices_(payload);
       case 'adminForceRiderPasswordReset': return handleAdminForceRiderPasswordReset_(payload);
       case 'adminApprovePasswordResetRequest': return handleAdminApprovePasswordResetRequest_(payload);
+      case 'riderSelfResetPin': return handleRiderSelfResetPin_(payload);
+      case 'riderRequestPasswordReset': return handleRiderRequestPasswordReset_(payload);
+      case 'riderCompletePasswordReset': return handleRiderCompletePasswordReset_(payload);
       case 'logBulkExport': return handleLogBulkExport_(payload);
       case 'registerDeviceToken': return handleRegisterDeviceToken_(payload);
       case 'updateAppDownload': return handleUpdateAppDownload_(payload);
@@ -301,6 +304,7 @@ function doPost(e) {
       case 'mechanicSyncBikeDriveDocuments': return handleMechanicSyncBikeDriveDocuments_(payload);
 
       // Live GPS Rider Tracking System
+      case 'riderCompleteTrackingSetup': return handleRiderCompleteTrackingSetup_(payload);
       case 'riderStartDuty': return handleRiderStartDuty_(payload);
       case 'riderEndDuty': return handleRiderEndDuty_(payload);
       case 'riderUpdateLiveLocation': return handleRiderUpdateLiveLocation_(payload);

@@ -19,6 +19,7 @@ import {
   HardHat,
   Home,
   Image as ImageIcon,
+  KeyRound,
   Loader2,
   Lock,
   LogOut,
@@ -46,6 +47,7 @@ import {
 import { getCurrentGpsLocation, type LocationData } from '../utils/location.ts';
 import { doesPartMatchBikeBrand, getPartBikeBrand } from '../utils/bikeBrandParts.ts';
 import { isRiderProfileLocked } from '../utils/profileLock.ts';
+import { validateNewRiderPin } from '../utils/riderPinReset.ts';
 import {
   formatChatDateKey,
   formatChatDateLabel,
@@ -97,7 +99,7 @@ import {
 } from '../utils/notificationSound.ts';
 
 type Lang = 'en' | 'ar';
-type AuthScreen = 'splash' | 'login' | 'register' | 'pending' | 'main';
+type AuthScreen = 'splash' | 'login' | 'register' | 'forgotPin' | 'pending' | 'main';
 type MainTab = 'home' | 'bike' | 'oil' | 'profile';
 type OverlayScreen =
   | null
@@ -140,7 +142,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     pin: 'PIN',
     loginBtn: 'Sign In',
     registerLink: 'New Rider? Register Here',
-    forgotPin: 'Forgot PIN / Contact Admin',
+    forgotPin: 'Forgot PIN? Reset Yourself',
     submitReg: 'Submit Registration',
     backToLogin: 'Already have an account? Login',
     saveChanges: 'Save Changes',
@@ -178,7 +180,7 @@ const TRANSLATIONS: Record<Lang, Record<string, string>> = {
     pin: 'الرمز السري',
     loginBtn: 'دخول',
     registerLink: 'سائق جديد؟ سجل هنا',
-    forgotPin: 'نسيت الرمز؟ تواصل مع الإدارة',
+    forgotPin: 'نسيت الرمز؟ إعادة تعيين ذاتية',
     submitReg: 'إرسال طلب التسجيل',
     backToLogin: 'لديك حساب بالفعل؟ تسجيل الدخول',
     saveChanges: 'حفظ التغييرات',
@@ -231,7 +233,17 @@ export default function RiderMobileApp() {
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [startupFailure, setStartupFailure] = useState<StartupFailureInfo | null>(null);
-  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotMode, setForgotMode] = useState<'instant' | 'code'>('instant');
+  const [forgotRiderId, setForgotRiderId] = useState('');
+  const [forgotMobile, setForgotMobile] = useState('');
+  const [forgotVerifyValue, setForgotVerifyValue] = useState('');
+  const [forgotCode, setForgotCode] = useState('');
+  const [forgotNewPin, setForgotNewPin] = useState('');
+  const [forgotConfirmPin, setForgotConfirmPin] = useState('');
+  const [forgotShowPin, setForgotShowPin] = useState(false);
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotCodeRequested, setForgotCodeRequested] = useState(false);
+  const [forgotMsg, setForgotMsg] = useState<{ ok: boolean; text: string; done?: boolean } | null>(null);
 
   // Registration state
   const [regForm, setRegForm] = useState({
@@ -745,6 +757,7 @@ export default function RiderMobileApp() {
   useRealtimeSync(async (evt) => {
     const evtAction = String(evt?.action || '');
     const evtModule = String(evt?.module || '');
+    const evtModuleLower = evtModule.toLowerCase();
     if (evtAction === 'sendChatMessage' || evtAction === 'sendAdminMessage') {
       if (overlay === 'chat') {
         await loadChat();
@@ -755,47 +768,55 @@ export default function RiderMobileApp() {
     }
     // Ignore admin/mechanic-only sheet mutations so Rider app never wastes GAS calls
     const irrelevantModules = new Set([
-      'Admin_Users',
-      'Admin_Sessions',
-      'Activity_Logs',
-      'Mechanics',
-      'Mechanic_Attendance',
-      'Mechanic_Duty',
-      'Mechanic_Overtime',
-      'Mechanic_Jobs',
-      'Bulk_Import_History',
-      'Bulk_Export_History',
-      'Report_History',
-      'Sync_Queue',
-      'Sync_Audit',
-      'Sync_Conflicts',
-      'Sync_Deletions',
-      'Team_Contacts',
-      'Settings',
+      'admin_users',
+      'admin_sessions',
+      'activity_logs',
+      'mechanics',
+      'mechanic_attendance',
+      'mechanic_duty',
+      'mechanic_overtime',
+      'mechanic_jobs',
+      'bulk_import_history',
+      'bulk_export_history',
+      'report_history',
+      'sync_queue',
+      'sync_audit',
+      'sync_conflicts',
+      'sync_deletions',
+      'team_contacts',
+      'settings',
+      'rider_live_locations',
+      'rider_location_history',
+      'rider_device_status',
+      'rider_tracking_alerts',
+      'tracking',
+      'sync',
+      'admins',
     ]);
-    if (evtModule && irrelevantModules.has(evtModule)) {
+    if (evtModuleLower && irrelevantModules.has(evtModuleLower)) {
       return;
     }
+    const isGlobalEvt = !evtModuleLower || evtModuleLower === 'general' || evtModuleLower === 'system' || evtModuleLower === 'all';
     const tasks: Array<Promise<unknown>> = [refreshDashboard()];
-    if (tab === 'oil' && (!evtModule || evtModule === 'general' || evtModule === 'Oil_Change' || evtModule === 'Oil_Baseline_KM' || evtModule === 'Bikes')) {
+    if (tab === 'oil' && (isGlobalEvt || evtModuleLower === 'oil_change' || evtModuleLower === 'oil_baseline_km' || evtModuleLower === 'oil' || evtModuleLower === 'bikes')) {
       tasks.push(loadOilStatus());
     }
-    if (overlay === 'penalties' && (!evtModule || evtModule === 'general' || evtModule === 'Penalty_Records')) {
+    if (overlay === 'penalties' && (isGlobalEvt || evtModuleLower === 'penalty_records')) {
       tasks.push(loadMyPenalties());
     }
-    if (overlay === 'chat' && (!evtModule || evtModule === 'general' || evtModule === 'Chat_Messages')) {
+    if (overlay === 'chat' && (isGlobalEvt || evtModuleLower === 'chat_messages' || evtModuleLower === 'chat')) {
       tasks.push(loadChat());
     }
-    if (overlay === 'requests' && (!evtModule || evtModule === 'general' || evtModule === 'Requests')) {
+    if (overlay === 'requests' && (isGlobalEvt || evtModuleLower === 'requests')) {
       tasks.push(loadRequests());
     }
-    if (overlay === 'parts' && (!evtModule || evtModule === 'general' || evtModule === 'Rider_Part_Requests' || evtModule === 'Repair_Requests' || evtModule === 'Oil_Change_Parts')) {
+    if (overlay === 'parts' && (isGlobalEvt || evtModuleLower === 'rider_part_requests' || evtModuleLower === 'repair_requests' || evtModuleLower === 'oil_change_parts')) {
       tasks.push(loadPartsAndRepairs());
     }
-    if (!evtModule || evtModule === 'general' || evtModule === 'Documents') {
+    if (evtModuleLower === 'documents' || (overlay === 'documents' && isGlobalEvt)) {
       tasks.push(loadDocuments());
     }
-    if (overlay === 'mulkiya' && (!evtModule || evtModule === 'general' || evtModule === 'Documents' || evtModule === 'Bikes')) {
+    if (overlay === 'mulkiya' && (isGlobalEvt || evtModuleLower === 'documents' || evtModuleLower === 'bikes')) {
       tasks.push(loadMulkiya());
     }
     await Promise.allSettled(tasks);
@@ -977,6 +998,115 @@ export default function RiderMobileApp() {
     }
   };
 
+  const openForgotPinScreen = () => {
+    setForgotRiderId(loginId.trim().toUpperCase());
+    setForgotMsg(null);
+    setForgotNewPin('');
+    setForgotConfirmPin('');
+    setForgotCode('');
+    setForgotCodeRequested(false);
+    setForgotMode('instant');
+    setAuthScreen('forgotPin');
+  };
+
+  const handleSelfResetPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotMsg(null);
+    const pinCheck = validateNewRiderPin(forgotNewPin, forgotConfirmPin);
+    if (!pinCheck.ok) {
+      setForgotMsg({ ok: false, text: pinCheck.error });
+      return;
+    }
+    setForgotLoading(true);
+    try {
+      const res = await callFledxApi<{ RiderID?: string }>('riderSelfResetPin', {
+        RiderID: forgotRiderId.trim().toUpperCase(),
+        Mobile: forgotMobile.trim(),
+        VerificationValue: forgotVerifyValue.trim(),
+        NewPIN: forgotNewPin.trim(),
+        ConfirmPIN: forgotConfirmPin.trim(),
+      });
+      if (res.success) {
+        setLoginId(forgotRiderId.trim().toUpperCase());
+        setLoginPin('');
+        setAuthError('');
+        setForgotMsg({
+          ok: true,
+          done: true,
+          text: res.message || (lang === 'ar' ? 'تم إعادة تعيين الرمز السري بنجاح!' : 'Your PIN has been reset successfully! Please sign in with your new PIN.'),
+        });
+      } else {
+        setForgotMsg({ ok: false, text: res.message });
+      }
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleRequestResetCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotMsg(null);
+    if (!forgotRiderId.trim() || !forgotMobile.trim()) {
+      setForgotMsg({
+        ok: false,
+        text: lang === 'ar' ? 'يرجى إدخال رقم السائق ورقم الهاتف المسجل.' : 'Rider ID and registered Mobile number are required.',
+      });
+      return;
+    }
+    setForgotLoading(true);
+    try {
+      const res = await callFledxApi<{ Status?: string; Delivery_Channel?: string }>('riderRequestPasswordReset', {
+        RiderID: forgotRiderId.trim().toUpperCase(),
+        Mobile: forgotMobile.trim(),
+      });
+      if (res.success) {
+        setForgotCodeRequested(true);
+        setForgotMsg({ ok: true, text: res.message });
+      } else {
+        setForgotMsg({ ok: false, text: res.message });
+      }
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleCompleteResetCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotMsg(null);
+    if (!forgotCode.trim()) {
+      setForgotMsg({ ok: false, text: lang === 'ar' ? 'يرجى إدخال رمز التحقق.' : 'Please enter the 6-digit verification code.' });
+      return;
+    }
+    const pinCheck = validateNewRiderPin(forgotNewPin, forgotConfirmPin);
+    if (!pinCheck.ok) {
+      setForgotMsg({ ok: false, text: pinCheck.error });
+      return;
+    }
+    setForgotLoading(true);
+    try {
+      const res = await callFledxApi<{ Rider_ID?: string; RiderID?: string }>('riderCompletePasswordReset', {
+        RiderID: forgotRiderId.trim().toUpperCase(),
+        Code: forgotCode.trim(),
+        NewPIN: forgotNewPin.trim(),
+        ConfirmPIN: forgotConfirmPin.trim(),
+      });
+      if (res.success) {
+        setLoginId(forgotRiderId.trim().toUpperCase());
+        setLoginPin('');
+        setAuthError('');
+        setForgotMsg({
+          ok: true,
+          done: true,
+          text: res.message || (lang === 'ar' ? 'تم إعادة تعيين الرمز السري بنجاح!' : 'Your PIN has been reset successfully! Please sign in with your new PIN.'),
+        });
+      } else {
+        setForgotMsg({ ok: false, text: res.message });
+      }
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
   const handleSelectRegPhoto = async (file: File | undefined) => {
     if (!file) return;
     try {
@@ -1086,17 +1216,25 @@ export default function RiderMobileApp() {
       (pos) => {
         setRegGpsSetupState('GRANTED');
         setRegGpsSetupMsg(
-          `Location permission enabled (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}). GPS tracking will activate automatically once your account is approved and you sign in.`
+          `Confirmed! Location permission enabled (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}). Automatic tracking will start immediately after approval and sign-in — no daily Duty Start needed.`
         );
         try {
           if (regCompletedRiderId) {
             localStorage.setItem(`fledx_gps_sharing_pref_${regCompletedRiderId}`, 'true');
+            localStorage.setItem(`fledx_gps_setup_done_${regCompletedRiderId}`, 'true');
           }
         } catch {
           // ignore storage error
         }
       },
       (err) => {
+        try {
+          if (regCompletedRiderId) {
+            localStorage.setItem(`fledx_gps_setup_done_${regCompletedRiderId}`, 'true');
+          }
+        } catch {
+          // ignore storage error
+        }
         if (err.code === 1) {
           setRegGpsSetupState('DENIED');
           setRegGpsSetupMsg('Location permission denied. You can allow it later in browser/phone Settings -> Location.');
@@ -1776,16 +1914,12 @@ export default function RiderMobileApp() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setForgotOpen(!forgotOpen)}
-                      className="text-xs text-slate-500 hover:text-slate-700"
+                      onClick={openForgotPinScreen}
+                      data-testid="open-forgot-pin-btn"
+                      className="text-xs font-semibold text-[#102139] hover:text-[#16C5AC] underline underline-offset-2"
                     >
                       {t.forgotPin}
                     </button>
-                    {forgotOpen && (
-                      <div className="mt-1 p-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 text-left">
-                        Contact FLEDX Fleet Admin Operations at <span className="font-mono-num font-semibold">admin@fledx.ae</span> to reset your rider PIN.
-                      </div>
-                    )}
                   </div>
                 </div>
 
@@ -1816,13 +1950,24 @@ export default function RiderMobileApp() {
                     >
                       <div>{regMsg.text}</div>
                       {regMsg.ok && (
-                        <div className="pt-2 border-t border-emerald-200/80 space-y-2" data-testid="post-reg-location-setup">
-                          <div className="font-bold text-[#102139]">
-                            Step 2: Set Up Live GPS Location Permission
+                        <div className="pt-2 border-t border-emerald-200/80 space-y-2.5" data-testid="post-reg-location-setup">
+                          <div className="font-bold text-[#102139] text-xs">
+                            One-Time Automatic Location Setup Wizard
                           </div>
-                          <p className="text-[11px] text-slate-600 leading-relaxed">
-                            Grant browser/OS location access now so fleet dispatch can receive real GPS updates across both Duty ON and Duty OFF after approval. No hidden tracking is ever used.
-                          </p>
+                          <ol className="text-[11px] text-slate-700 space-y-1.5 list-decimal pl-4 leading-relaxed">
+                            <li>
+                              <strong>Why tracking is needed:</strong> Automatic GPS helps dispatch monitor fleet safety, route history, and bike recovery without daily Duty Start buttons.
+                            </li>
+                            <li>
+                              <strong>Grant Location Permission:</strong> Tap <em>Allow Location</em> below once so we can save your permission status securely.
+                            </li>
+                            <li>
+                              <strong>Background Settings:</strong> On <em>Android</em>, choose <strong>Allow all the time</strong> and turn off Battery Optimization for FLEDX. On <em>iPhone</em>, choose <strong>Always</strong> with Precise Location ON.
+                            </li>
+                            <li>
+                              <strong>Confirmation:</strong> Once approved, tracking runs automatically whenever allowed — no hidden tracking and no repeated prompts.
+                            </li>
+                          </ol>
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
@@ -1836,8 +1981,8 @@ export default function RiderMobileApp() {
                                 {regGpsSetupState === 'REQUESTING'
                                   ? 'Requesting Location...'
                                   : regGpsSetupState === 'GRANTED'
-                                  ? 'Location Enabled'
-                                  : 'Allow Location Permission'}
+                                  ? 'Setup Complete ✓'
+                                  : 'Allow Location'}
                               </span>
                             </button>
                             <button
@@ -2121,6 +2266,338 @@ export default function RiderMobileApp() {
                     {t.backToLogin}
                   </button>
                 </form>
+              </div>
+            )}
+
+            {/* FORGOT PIN (SELF-SERVICE) */}
+            {authScreen === 'forgotPin' && (
+              <div className="flex-1 flex flex-col bg-[#F5F7FA] overflow-hidden" data-testid="forgot-pin-screen">
+                <div className="bg-[#102139] text-white px-5 py-4 flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setAuthScreen('login')}
+                    className="p-1.5 rounded-lg hover:bg-white/10"
+                    aria-label="Back to Login"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <h2 className="font-display font-semibold text-base flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-[#16C5AC]" />
+                      {lang === 'ar' ? 'إعادة تعيين الرمز السري' : 'Reset Your Rider PIN'}
+                    </h2>
+                    <p className="text-[11px] text-slate-300">
+                      {lang === 'ar' ? 'تحقق من بياناتك المسجلة لإنشاء رمز جديد' : 'Verify your details to set a new PIN instantly'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                  {/* Mode Switcher */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/80 rounded-xl">
+                    <button
+                      type="button"
+                      data-testid="forgot-tab-instant"
+                      onClick={() => {
+                        setForgotMode('instant');
+                        setForgotMsg(null);
+                      }}
+                      className={`h-9 rounded-lg text-xs font-bold transition-colors ${
+                        forgotMode === 'instant'
+                          ? 'bg-[#102139] text-white shadow-sm'
+                          : 'text-slate-600 hover:text-[#102139]'
+                      }`}
+                    >
+                      {lang === 'ar' ? 'إعادة فورية' : 'Instant Reset'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="forgot-tab-code"
+                      onClick={() => {
+                        setForgotMode('code');
+                        setForgotMsg(null);
+                      }}
+                      className={`h-9 rounded-lg text-xs font-bold transition-colors ${
+                        forgotMode === 'code'
+                          ? 'bg-[#102139] text-white shadow-sm'
+                          : 'text-slate-600 hover:text-[#102139]'
+                      }`}
+                    >
+                      {lang === 'ar' ? 'رمز تحقق' : 'Reset Code'}
+                    </button>
+                  </div>
+
+                  {forgotMsg && (
+                    <div
+                      data-testid="forgot-pin-message"
+                      className={`p-3.5 rounded-xl text-xs font-medium border space-y-2.5 ${
+                        forgotMsg.ok
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        {forgotMsg.ok ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                        )}
+                        <span className="leading-relaxed">{forgotMsg.text}</span>
+                      </div>
+                      {forgotMsg.done && (
+                        <button
+                          type="button"
+                          data-testid="forgot-pin-goto-login-btn"
+                          onClick={() => setAuthScreen('login')}
+                          className="w-full h-10 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors"
+                        >
+                          {lang === 'ar' ? 'تسجيل الدخول بالرمز الجديد' : 'Sign In with New PIN'}
+                        </button>
+                      )}
+                      {!forgotMsg.ok && forgotMode === 'instant' && forgotMsg.text.toLowerCase().includes('reset code tab') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotMode('code');
+                            setForgotMsg(null);
+                          }}
+                          className="w-full h-9 rounded-lg bg-white border border-red-200 text-[#102139] text-xs font-semibold hover:bg-slate-50"
+                        >
+                          {lang === 'ar' ? 'الانتقال إلى رمز التحقق' : 'Switch to Reset Code Tab'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {!forgotMsg?.done && forgotMode === 'instant' && (
+                    <form onSubmit={handleSelfResetPin} className="space-y-3.5" data-testid="forgot-instant-form">
+                      <div className="p-3 rounded-xl bg-white border border-slate-200 text-[11px] text-slate-600 leading-relaxed">
+                        {lang === 'ar'
+                          ? 'أدخل رقم السائق ورقم الهاتف المسجل والبريد الإلكتروني أو رقم لوحة الدراجة للتحقق من هويتك وإنشاء رمز سري جديد فوراً.'
+                          : 'Enter your Rider ID, registered Mobile Number, and your registered Email or Bike Plate Number to reset your PIN immediately. All old sessions will be signed out.'}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#102139] mb-1">
+                          {t.riderId}
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          data-testid="forgot-rider-id"
+                          value={forgotRiderId}
+                          onChange={(e) => setForgotRiderId(e.target.value)}
+                          placeholder="FLD-1001"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#102139] mb-1">
+                          {lang === 'ar' ? 'رقم الهاتف المسجل' : 'Registered Mobile Number'}
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          data-testid="forgot-mobile"
+                          value={forgotMobile}
+                          onChange={(e) => setForgotMobile(e.target.value)}
+                          placeholder="+971 50 123 4567"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#102139] mb-1">
+                          {lang === 'ar' ? 'البريد الإلكتروني أو رقم الدراجة' : 'Registered Email or Bike Plate Number'}
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          data-testid="forgot-verify-value"
+                          value={forgotVerifyValue}
+                          onChange={(e) => setForgotVerifyValue(e.target.value)}
+                          placeholder={lang === 'ar' ? 'name@email.com أو DXB-12345' : 'rider@email.com or DXB-12345'}
+                          className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#102139] mb-1">
+                          {lang === 'ar' ? 'الرمز السري الجديد (4-12 أرقام)' : 'New PIN (4–12 numeric digits)'}
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={forgotShowPin ? 'text' : 'password'}
+                            inputMode="numeric"
+                            pattern="\d{4,12}"
+                            minLength={4}
+                            maxLength={12}
+                            required
+                            data-testid="forgot-new-pin"
+                            value={forgotNewPin}
+                            onChange={(e) => setForgotNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                            placeholder="••••"
+                            className="w-full h-11 px-3.5 pr-11 rounded-xl bg-white border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-[#16C5AC]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setForgotShowPin(!forgotShowPin)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-slate-500"
+                            aria-label="Toggle PIN visibility"
+                          >
+                            {forgotShowPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-[#102139] mb-1">
+                          {lang === 'ar' ? 'تأكيد الرمز السري الجديد' : 'Confirm New PIN'}
+                        </label>
+                        <input
+                          type={forgotShowPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="\d{4,12}"
+                          minLength={4}
+                          maxLength={12}
+                          required
+                          data-testid="forgot-confirm-pin"
+                          value={forgotConfirmPin}
+                          onChange={(e) => setForgotConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                          placeholder="••••"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-[#16C5AC]"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={forgotLoading}
+                        data-testid="forgot-instant-submit"
+                        className="w-full h-12 rounded-xl bg-[#102139] text-white font-semibold text-sm hover:bg-[#193256] transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+                      >
+                        {forgotLoading ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>{lang === 'ar' ? 'جاري التحقق...' : 'Verifying...'}</span>
+                          </>
+                        ) : (
+                          <span>{lang === 'ar' ? 'إعادة تعيين الرمز السري' : 'Reset My PIN'}</span>
+                        )}
+                      </button>
+                    </form>
+                  )}
+
+                  {!forgotMsg?.done && forgotMode === 'code' && (
+                    <div className="space-y-4" data-testid="forgot-code-panel">
+                      <form onSubmit={handleRequestResetCode} className="space-y-3 bg-white border border-slate-200 rounded-2xl p-4">
+                        <div className="text-xs font-bold text-[#102139]">
+                          {lang === 'ar' ? 'الخطوة 1: طلب رمز التحقق (6 أرقام)' : 'Step 1: Request 6-Digit Reset Code'}
+                        </div>
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          {lang === 'ar'
+                            ? 'سيتم إرسال رمز تحقق إلى بريدك الإلكتروني أو رقم هاتفك المسجل إن كان متاحاً، أو إرسال طلب إلى الإدارة لإصدار رمز لك.'
+                            : 'If email/SMS OTP is available for your account, a 6-digit code will be sent directly. Otherwise a request is queued for FLEDX Admin to issue your 1-time code.'}
+                        </p>
+                        <input
+                          type="text"
+                          required
+                          value={forgotRiderId}
+                          onChange={(e) => setForgotRiderId(e.target.value)}
+                          placeholder="Rider ID (e.g. FLD-1001)"
+                          className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                        />
+                        <input
+                          type="tel"
+                          required
+                          value={forgotMobile}
+                          onChange={(e) => setForgotMobile(e.target.value)}
+                          placeholder={lang === 'ar' ? 'رقم الهاتف المسجل' : 'Registered Mobile Number'}
+                          className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-[#16C5AC]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={forgotLoading}
+                          data-testid="forgot-request-code-btn"
+                          className="w-full h-10 rounded-xl bg-[#16C5AC] text-[#102139] font-bold text-xs hover:bg-[#13b099] transition-colors disabled:opacity-50"
+                        >
+                          {forgotLoading
+                            ? (lang === 'ar' ? 'جاري الإرسال...' : 'Sending Request...')
+                            : (forgotCodeRequested
+                              ? (lang === 'ar' ? 'إعادة طلب الرمز' : 'Resend / Request New Code')
+                              : (lang === 'ar' ? 'إرسال / طلب رمز التحقق' : 'Send / Request Reset Code'))}
+                        </button>
+                      </form>
+
+                      <form onSubmit={handleCompleteResetCode} className="space-y-3 bg-white border border-slate-200 rounded-2xl p-4">
+                        <div className="text-xs font-bold text-[#102139]">
+                          {lang === 'ar' ? 'الخطوة 2: أدخل الرمز والرقم السري الجديد' : 'Step 2: Enter Code & Set New PIN'}
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          required
+                          value={forgotCode}
+                          onChange={(e) => setForgotCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder={lang === 'ar' ? 'رمز التحقق (6 أرقام)' : '6-Digit Reset Code'}
+                          className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono-num tracking-widest focus:outline-none focus:border-[#16C5AC]"
+                        />
+                        <div className="relative">
+                          <input
+                            type={forgotShowPin ? 'text' : 'password'}
+                            inputMode="numeric"
+                            pattern="\d{4,12}"
+                            minLength={4}
+                            maxLength={12}
+                            required
+                            value={forgotNewPin}
+                            onChange={(e) => setForgotNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                            placeholder={lang === 'ar' ? 'الرمز السري الجديد (4-12 أرقام)' : 'New PIN (4–12 digits)'}
+                            className="w-full h-10 px-3.5 pr-11 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-[#16C5AC]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setForgotShowPin(!forgotShowPin)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-500"
+                            aria-label="Toggle PIN visibility"
+                          >
+                            {forgotShowPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        <input
+                          type={forgotShowPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="\d{4,12}"
+                          minLength={4}
+                          maxLength={12}
+                          required
+                          value={forgotConfirmPin}
+                          onChange={(e) => setForgotConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                          placeholder={lang === 'ar' ? 'تأكيد الرمز السري الجديد' : 'Confirm New PIN'}
+                          className="w-full h-10 px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono-num focus:outline-none focus:border-[#16C5AC]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={forgotLoading}
+                          data-testid="forgot-complete-code-btn"
+                          className="w-full h-11 rounded-xl bg-[#102139] text-white font-semibold text-xs hover:bg-[#193256] transition-colors disabled:opacity-50"
+                        >
+                          {forgotLoading
+                            ? (lang === 'ar' ? 'جاري التحديث...' : 'Updating PIN...')
+                            : (lang === 'ar' ? 'تأكيد وتحديث الرمز السري' : 'Verify Code & Reset PIN')}
+                        </button>
+                      </form>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setAuthScreen('login')}
+                    className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-[#102139]"
+                  >
+                    {t.backToLogin}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -4103,12 +4580,13 @@ export default function RiderMobileApp() {
                         </div>
                       </div>
 
-                      {/* Live Duty & GPS Tracking Status Bar (Decoupled) */}
+                      {/* Automatic Background GPS Tracking Status Bar (No Duty Start / End Buttons) */}
                       <div
                         className={`rounded-2xl p-4 border transition-colors ${
-                          gpsTracker.gpsPermission === 'DENIED'
+                          gpsTracker.detailedStatus === 'GPS_PERMISSION_REVOKED' ||
+                          gpsTracker.detailedStatus === 'GPS_DISABLED'
                             ? 'bg-red-50 border-red-300'
-                            : gpsTracker.isTrackingActive
+                            : gpsTracker.detailedStatus === 'LOCATION_UPDATING'
                             ? 'bg-emerald-50 border-emerald-300'
                             : 'bg-amber-50/70 border-amber-200'
                         }`}
@@ -4117,9 +4595,10 @@ export default function RiderMobileApp() {
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div
                               className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                                gpsTracker.gpsPermission === 'DENIED'
+                                gpsTracker.detailedStatus === 'GPS_PERMISSION_REVOKED' ||
+                                gpsTracker.detailedStatus === 'GPS_DISABLED'
                                   ? 'bg-red-600 text-white'
-                                  : gpsTracker.isTrackingActive
+                                  : gpsTracker.detailedStatus === 'LOCATION_UPDATING'
                                   ? 'bg-emerald-600 text-white'
                                   : 'bg-amber-500 text-white'
                               }`}
@@ -4130,34 +4609,28 @@ export default function RiderMobileApp() {
                               <div className="text-xs font-extrabold text-[#102139] flex items-center gap-1.5 flex-wrap">
                                 <span
                                   className={`w-2 h-2 rounded-full ${
-                                    gpsTracker.gpsPermission === 'DENIED'
+                                    gpsTracker.detailedStatus === 'GPS_PERMISSION_REVOKED' ||
+                                    gpsTracker.detailedStatus === 'GPS_DISABLED'
                                       ? 'bg-red-600'
-                                      : gpsTracker.isTrackingActive
+                                      : gpsTracker.detailedStatus === 'LOCATION_UPDATING'
                                       ? 'bg-emerald-600 animate-pulse'
                                       : 'bg-amber-500'
                                   }`}
                                 />
-                                <span>
-                                  {gpsTracker.dutyStatus === 'ON_DUTY' ? 'Duty ON' : 'Duty OFF'} ·{' '}
-                                  {gpsTracker.isTrackingActive
-                                    ? 'Live GPS Shared'
-                                    : gpsTracker.gpsPermission === 'DENIED'
-                                    ? 'GPS Unavailable (Denied)'
-                                    : !gpsTracker.locationSharingEnabled
-                                    ? 'GPS Paused'
-                                    : 'Location Permission Needed'}
-                                </span>
+                                <span>{gpsTracker.trackingStatusLabel}</span>
                               </div>
                               <div className="text-[11px] text-slate-600 font-mono-num truncate">
                                 {gpsTracker.lastPoint && gpsTracker.isTrackingActive
-                                  ? `${gpsTracker.lastPoint.latitude.toFixed(4)}, ${gpsTracker.lastPoint.longitude.toFixed(4)} · ${gpsTracker.lastPoint.speedKmh.toFixed(0)} km/h`
+                                  ? `${gpsTracker.lastPoint.latitude.toFixed(4)}, ${gpsTracker.lastPoint.longitude.toFixed(4)} · ${gpsTracker.lastPoint.speedKmh.toFixed(0)} km/h · ~${gpsTracker.activeIntervalSeconds}s`
                                   : gpsTracker.gpsPermission === 'DENIED'
                                   ? 'Enable Location in browser/phone settings'
-                                  : !gpsTracker.locationSharingEnabled
-                                  ? 'Toggle GPS sharing ON inside Details'
-                                  : 'Tap Enable GPS to allow live fleet location'}
+                                  : gpsTracker.gpsDisabled
+                                  ? 'Turn ON device GPS / Location Services'
+                                  : !gpsTracker.isOnline
+                                  ? 'Offline — queuing GPS points locally'
+                                  : 'Tap Enable Location once for automatic tracking'}
                                 {gpsTracker.pendingOfflineCount > 0
-                                  ? ` · ${gpsTracker.pendingOfflineCount} offline queued`
+                                  ? ` · ${gpsTracker.pendingOfflineCount} queued`
                                   : ''}
                               </div>
                             </div>
@@ -4166,32 +4639,14 @@ export default function RiderMobileApp() {
                             {gpsTracker.gpsPermission !== 'GRANTED' && (
                               <button
                                 type="button"
-                                onClick={() => void gpsTracker.requestLocationPermission()}
-                                className="h-8 px-2.5 rounded-lg bg-[#102139] text-white text-[11px] font-bold"
+                                disabled={gpsTracker.actionPending}
+                                onClick={() => void gpsTracker.completeOneTimeSetup()}
+                                data-testid="home-enable-location-btn"
+                                className="h-8 px-2.5 rounded-lg bg-[#102139] text-white text-[11px] font-bold disabled:opacity-50"
                               >
-                                Enable GPS
+                                Enable Location
                               </button>
                             )}
-                            <button
-                              type="button"
-                              disabled={gpsTracker.actionPending}
-                              onClick={() =>
-                                void (gpsTracker.dutyStatus === 'ON_DUTY'
-                                  ? gpsTracker.endDuty()
-                                  : gpsTracker.startDuty())
-                              }
-                              className={`h-8 px-3 rounded-lg text-[11px] font-bold transition-colors disabled:opacity-50 ${
-                                gpsTracker.dutyStatus === 'ON_DUTY'
-                                  ? 'bg-red-600 hover:bg-red-700 text-white'
-                                  : 'bg-[#16C5AC] hover:bg-[#13b099] text-[#102139]'
-                              }`}
-                            >
-                              {gpsTracker.actionPending
-                                ? '...'
-                                : gpsTracker.dutyStatus === 'ON_DUTY'
-                                ? 'End Duty'
-                                : 'Start Duty'}
-                            </button>
                             <button
                               type="button"
                               onClick={() => setOverlay('tracking')}
