@@ -100,7 +100,7 @@ export function RiderTrackingScreen({
 
         {/* Simple Automatic Action Buttons */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {tracker.gpsPermission !== 'GRANTED' ? (
+          {tracker.gpsPermission !== 'GRANTED' || tracker.gpsDisabled ? (
             <button
               type="button"
               disabled={tracker.actionPending}
@@ -109,7 +109,15 @@ export function RiderTrackingScreen({
               className="w-full h-11 rounded-xl bg-[#16C5AC] hover:bg-[#13b099] text-[#102139] font-extrabold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
             >
               <LocateFixed className="w-4 h-4" />
-              <span>{tracker.actionPending ? 'Setting Up...' : 'Allow & Enable Location'}</span>
+              <span>
+                {tracker.actionPending
+                  ? 'Requesting Permission...'
+                  : tracker.gpsPermission === 'DENIED'
+                  ? 'Retry Location Permission'
+                  : tracker.gpsDisabled
+                  ? 'Enable Phone GPS & Retry'
+                  : 'Allow Location Permission'}
+              </span>
             </button>
           ) : (
             <button
@@ -159,10 +167,10 @@ export function RiderTrackingScreen({
                 </div>
                 <p className="text-[11px] opacity-90 mt-0.5">
                   {tracker.gpsPermission === 'DENIED'
-                    ? 'Open browser or phone Settings → Location → Allow for FLEDX, then tap Retry. No repeated prompts are shown once granted.'
+                    ? 'Android Chrome: Address bar lock icon → Permissions → Location → Allow. iPhone Safari: aA → Website Settings → Location → Allow. Phone Settings → Location (Precise) must be ON.'
                     : tracker.gpsDisabled
-                    ? 'Turn ON your phone Location / GPS services to resume automatic updates.'
-                    : 'Grant location access once and FLEDX automatically shares your GPS updates whenever the device allows it — no daily Duty Start needed.'}
+                    ? 'Turn ON your phone Location / GPS services and mobile data/Wi-Fi to resume automatic updates.'
+                    : 'Tap Allow Location Permission above once to open your phone location popup — no daily Duty Start needed.'}
                 </p>
               </div>
             </div>
@@ -199,6 +207,7 @@ export function RiderTrackingScreen({
                 </span>
                 <span className="text-[10px] text-slate-500 font-mono-num block">
                   {tracker.lastPoint.accuracyM !== null ? `±${tracker.lastPoint.accuracyM}m` : 'Accuracy N/A'}
+                  {tracker.lastPoint.source ? ` · ${tracker.lastPoint.source}` : ''}
                 </span>
               </div>
             ) : (

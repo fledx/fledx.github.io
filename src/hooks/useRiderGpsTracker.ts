@@ -13,6 +13,7 @@ import {
   type RouteSummary,
   type TrackingThresholds,
 } from '../utils/riderTracking.ts';
+import { requestResilientPosition, type GpsFixSource } from '../utils/location.ts';
 
 export type TrackingBatteryMode = 'BALANCED' | 'HIGH_ACCURACY';
 
@@ -23,6 +24,7 @@ export interface RiderGpsPointSnapshot {
   speedKmh: number;
   heading: number | null;
   timestamp: string;
+  source?: GpsFixSource;
 }
 
 export interface UseRiderGpsTrackerResult {
@@ -194,6 +196,9 @@ export function useRiderGpsTracker(params: {
   const [todayRouteSummary, setTodayRouteSummary] = useState<RouteSummary | null>(null);
 
   const watchIdRef = useRef<number | null>(null);
+  const watchAccuracyRef = useRef<'HIGH' | 'NETWORK'>('HIGH');
+  const fallbackAttemptInFlightRef = useRef<boolean>(false);
+  const lastTimeoutHeartbeatMsRef = useRef<number>(0);
   const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
   const lastDispatchedRef = useRef<{ latitude: number; longitude: number; timestampMs: number } | null>(null);
   const dutyStatusRef = useRef<'ON_DUTY' | 'OFF_DUTY'>(dutyStatus);
@@ -209,6 +214,7 @@ export function useRiderGpsTracker(params: {
   const riderIdRef = useRef<string>(riderId);
   riderIdRef.current = riderId;
   const setupReportedRef = useRef<boolean>(false);
+  const lastErrorCodeRef = useRef<number | null>(null);
 
   const mergeThresholds = useCallback((incoming?: Partial<TrackingThresholds> | null) => {
     if (!incoming) return;
@@ -372,11 +378,12 @@ export function useRiderGpsTracker(params: {
   );
 
   const handlePositionFix = useCallback(
-    async (pos: GeolocationPosition, forceImmediate = false) => {
+    async (pos: GeolocationPosition, forceImmediate = false, source?: GpsFixSource) => {
       setGpsPermission('GRANTED');
       gpsPermissionRef.current = 'GRANTED';
       setGpsDisabled(false);
       gpsDisabledRef.current = false;
+      lastErrorCodeRef.current = null;
       setErrorMessage('');
 
       const clean = sanitizeCoordinates({
@@ -399,6 +406,7 @@ export function useRiderGpsTracker(params: {
         speedKmh: clean.speedKmh,
         heading: clean.heading,
         timestamp: tsStr,
+        source,
       };
       setLastPoint(snapshot);
 
@@ -413,8 +421,11 @@ export function useRiderGpsTracker(params: {
       const minIntervalMs = effectiveSec * 1000;
       const minDistanceM = isMoving ? (trackingMode === 'HIGH_ACCURACY' ? 12 : 20) : 35;
 
+      // Always send the very first fix immediately so Admin Panel updates without waiting
+      const isFirstFix = !lastDispatchedRef.current;
       if (
         !forceImmediate &&
+        !isFirstFix &&
         !shouldMoveTriggerUpdate(
           lastDispatchedRef.current,
           { latitude: clean.latitude, longitude: clean.longitude, timestampMs: tsMs },
@@ -468,93 +479,152 @@ export function useRiderGpsTracker(params: {
         );
         if (res.success) {
           if (res.data?.thresholds) mergeThresholds(res.data.thresholds);
+          const sourceLabel = source === 'NETWORK' ? 'Network' : source === 'CACHED' ? 'Recent' : 'GPS';
           setLastSyncMessage(
-            `Automatic GPS synced (${isMoving ? 'Moving' : 'Stationary'} · ~${adaptiveIntervalSec}s) at ${tsStr}`
+            `Automatic ${sourceLabel} synced (${isMoving ? 'Moving' : 'Stationary'} · ~${adaptiveIntervalSec}s) at ${tsStr}`
           );
           setLastHeartbeatAt(formatDubaiTimestamp());
           if (readOfflineQueue(riderIdRef.current).length > 0) {
             void flushOfflineQueue();
           }
         } else {
-          enqueueOfflinePoint({ ...pointPayload, pointType: 'OFFLINE_SYNC' });
+          const msg = String(res.message || 'Location sync rejected by server.');
+          const isAuthIssue = /unauthorized|invalid.*session|expired.*session|login/i.test(msg);
+          if (isAuthIssue) {
+            setErrorMessage('Session expired. Please sign in again to resume location sharing.');
+            // Reset dispatched ref so the fix resends cleanly after re-auth
+            lastDispatchedRef.current = null;
+          } else {
+            enqueueOfflinePoint({ ...pointPayload, pointType: 'OFFLINE_SYNC' });
+            setErrorMessage(`Location upload delayed: ${msg}`);
+          }
         }
-      } catch {
+      } catch (err) {
         enqueueOfflinePoint({ ...pointPayload, pointType: 'OFFLINE_SYNC' });
+        const msg = err instanceof Error ? err.message : 'Network error';
+        setLastSyncMessage(`Queued offline (${msg}) — will auto-sync on reconnect.`);
       }
     },
     [enqueueOfflinePoint, flushOfflineQueue, mergeThresholds, resolveBackgroundMode, trackingMode]
   );
 
-  const startWatch = useCallback(() => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGpsPermission('UNSUPPORTED');
-      gpsPermissionRef.current = 'UNSUPPORTED';
-      setErrorMessage('GPS geolocation is not supported on this browser.');
-      return;
-    }
-    stopWatch();
-    const isHighAccuracy = trackingMode === 'HIGH_ACCURACY' || adaptiveState === 'MOVING';
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (pos) => {
-        void handlePositionFix(pos, false);
-      },
-      (err) => {
-        if (err.code === 1) {
-          setGpsPermission('DENIED');
-          gpsPermissionRef.current = 'DENIED';
-          setErrorMessage('GPS permission revoked. Enable Location in browser/phone settings.');
-          void sendHeartbeat('DENIED', 'Geolocation permission denied', 'PERMISSION_REVOKED');
-        } else if (err.code === 2) {
-          setGpsDisabled(true);
-          gpsDisabledRef.current = true;
-          setErrorMessage('Device GPS / Location Services appear turned off or unavailable.');
-          void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
-        } else if (err.code === 3) {
-          setErrorMessage('GPS fix timed out. Waiting for clearer satellite/network signal.');
-        }
-      },
-      {
-        enableHighAccuracy: isHighAccuracy,
-        maximumAge: isHighAccuracy ? 5000 : 25000,
-        timeout: 15000,
-      }
-    );
-  }, [adaptiveState, handlePositionFix, sendHeartbeat, stopWatch, trackingMode]);
-
-  const getQuickPosition = useCallback((): Promise<GeolocationPosition | null> => {
-    return new Promise((resolve) => {
+  const getQuickPosition = useCallback(
+    async (preferHighAccuracy?: boolean): Promise<{ pos: GeolocationPosition | null; source: GpsFixSource | null; errorCode: number | null; errorMessage: string }> => {
       if (typeof navigator === 'undefined' || !navigator.geolocation) {
         setGpsPermission('UNSUPPORTED');
         gpsPermissionRef.current = 'UNSUPPORTED';
-        resolve(null);
+        lastErrorCodeRef.current = 0;
+        return {
+          pos: null,
+          source: null,
+          errorCode: 0,
+          errorMessage: 'GPS geolocation is not supported on this browser.',
+        };
+      }
+      const preferHigh =
+        typeof preferHighAccuracy === 'boolean'
+          ? preferHighAccuracy
+          : trackingMode === 'HIGH_ACCURACY' || adaptiveState === 'MOVING';
+      const result = await requestResilientPosition(navigator.geolocation, {
+        preferHighAccuracy: preferHigh,
+      });
+      if (result.pos) {
+        setGpsPermission('GRANTED');
+        gpsPermissionRef.current = 'GRANTED';
+        setGpsDisabled(false);
+        gpsDisabledRef.current = false;
+        lastErrorCodeRef.current = null;
+      } else {
+        lastErrorCodeRef.current = result.errorCode;
+        if (result.errorCode === 1) {
+          setGpsPermission('DENIED');
+          gpsPermissionRef.current = 'DENIED';
+        } else if (result.errorCode === 2) {
+          setGpsDisabled(true);
+          gpsDisabledRef.current = true;
+        }
+      }
+      return result;
+    },
+    [adaptiveState, trackingMode]
+  );
+
+  const startWatch = useCallback(
+    (forceMode?: 'HIGH' | 'NETWORK') => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        setGpsPermission('UNSUPPORTED');
+        gpsPermissionRef.current = 'UNSUPPORTED';
+        setErrorMessage('GPS geolocation is not supported on this browser.');
         return;
       }
-      navigator.geolocation.getCurrentPosition(
+      stopWatch();
+      const targetMode: 'HIGH' | 'NETWORK' =
+        forceMode ||
+        (trackingMode === 'HIGH_ACCURACY' || adaptiveState === 'MOVING' ? 'HIGH' : 'NETWORK');
+      watchAccuracyRef.current = targetMode;
+      const isHighAccuracy = targetMode === 'HIGH';
+
+      watchIdRef.current = navigator.geolocation.watchPosition(
         (pos) => {
-          setGpsPermission('GRANTED');
-          gpsPermissionRef.current = 'GRANTED';
-          setGpsDisabled(false);
-          gpsDisabledRef.current = false;
-          resolve(pos);
+          void handlePositionFix(pos, false, isHighAccuracy ? 'GPS' : 'NETWORK');
         },
         (err) => {
           if (err.code === 1) {
             setGpsPermission('DENIED');
             gpsPermissionRef.current = 'DENIED';
-          } else if (err.code === 2) {
+            setErrorMessage('GPS permission revoked. Enable Location in browser/phone settings.');
+            void sendHeartbeat('DENIED', 'Geolocation permission denied', 'PERMISSION_REVOKED');
+            return;
+          }
+
+          // On indoor TIMEOUT (3) or satellite UNAVAILABLE (2) in high-accuracy mode,
+          // automatically downgrade to Wi-Fi/cell network watch instead of stalling!
+          if ((err.code === 2 || err.code === 3) && watchAccuracyRef.current === 'HIGH') {
+            watchAccuracyRef.current = 'NETWORK';
+            startWatch('NETWORK');
+            if (!fallbackAttemptInFlightRef.current) {
+              fallbackAttemptInFlightRef.current = true;
+              void getQuickPosition(false)
+                .then((fallback) => {
+                  if (fallback.pos) {
+                    void handlePositionFix(fallback.pos, true, fallback.source || 'NETWORK');
+                  } else if (fallback.errorCode === 2) {
+                    setErrorMessage('Device GPS / Location Services appear turned off or unavailable.');
+                    void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
+                  } else if (fallback.errorCode === 3) {
+                    setErrorMessage('GPS signal weak indoors. Switching to network location — keep Location & data ON.');
+                  }
+                })
+                .finally(() => {
+                  fallbackAttemptInFlightRef.current = false;
+                });
+            }
+            return;
+          }
+
+          if (err.code === 2) {
             setGpsDisabled(true);
             gpsDisabledRef.current = true;
+            setErrorMessage('Device GPS / Location Services appear turned off or unavailable.');
+            void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
+          } else if (err.code === 3) {
+            setErrorMessage('GPS fix timed out (indoor or weak signal). Waiting for network/satellite signal.');
+            const nowMs = Date.now();
+            if (nowMs - lastTimeoutHeartbeatMsRef.current > 60_000) {
+              lastTimeoutHeartbeatMsRef.current = nowMs;
+              void sendHeartbeat(gpsPermissionRef.current, 'GPS fix timed out — retrying');
+            }
           }
-          resolve(null);
         },
         {
-          enableHighAccuracy: true,
-          maximumAge: 10000,
-          timeout: 10000,
+          enableHighAccuracy: isHighAccuracy,
+          maximumAge: isHighAccuracy ? 10000 : 60000,
+          timeout: 25000,
         }
       );
-    });
-  }, []);
+    },
+    [adaptiveState, getQuickPosition, handlePositionFix, sendHeartbeat, stopWatch, trackingMode]
+  );
 
   const reportSetupComplete = useCallback(
     async (perm: GpsPermissionState, pos: GeolocationPosition | null): Promise<{ ok: boolean; message: string }> => {
@@ -623,16 +693,24 @@ export function useRiderGpsTracker(params: {
     locationSharingEnabledRef.current = true;
     writeSharingPref(riderIdRef.current, true);
     try {
-      const pos = await getQuickPosition();
+      const result = await getQuickPosition();
+      const pos = result.pos;
       const perm: GpsPermissionState = pos ? 'GRANTED' : gpsPermissionRef.current;
       writeSetupDone(riderIdRef.current, true);
       setTrackingSetupCompleted(true);
       setupReportedRef.current = true;
 
       if (pos) {
-        await handlePositionFix(pos, true);
-        startWatch();
+        await handlePositionFix(pos, true, result.source || 'GPS');
+        startWatch(result.source === 'NETWORK' || result.source === 'CACHED' ? 'NETWORK' : undefined);
+      } else if (perm !== 'DENIED' && perm !== 'UNSUPPORTED') {
+        if (result.errorMessage) setErrorMessage(result.errorMessage);
+        // Keep watching in network/balanced mode so location shares as soon as a fix arrives
+        startWatch('NETWORK');
+      } else if (result.errorMessage) {
+        setErrorMessage(result.errorMessage);
       }
+
       const res = await reportSetupComplete(perm, pos);
       return {
         ok: perm === 'GRANTED' && res.ok,
@@ -642,7 +720,7 @@ export function useRiderGpsTracker(params: {
             ? 'Automatic location tracking is now active.'
             : perm === 'DENIED'
             ? 'Location permission denied. Enable it in phone/browser settings to activate automatic tracking.'
-            : 'Setup recorded. Ensure GPS is enabled on your device.',
+            : result.errorMessage || 'Setup recorded. Ensure GPS & mobile data/Wi-Fi are enabled on your device.',
       };
     } finally {
       setActionPending(false);
@@ -656,7 +734,7 @@ export function useRiderGpsTracker(params: {
     } else if (out.permission === 'UNSUPPORTED') {
       setErrorMessage('Geolocation is unsupported on this device/browser.');
     } else if (out.permission !== 'GRANTED') {
-      setErrorMessage('Could not obtain a GPS fix yet. Check device GPS & retry.');
+      setErrorMessage(out.message || 'Could not obtain a GPS fix yet. Check device GPS & retry.');
     }
     return out.permission;
   }, [completeOneTimeSetup]);
@@ -723,9 +801,9 @@ export function useRiderGpsTracker(params: {
   }, []);
 
   const captureSingleFix = useCallback(async () => {
-    const pos = await getQuickPosition();
-    if (pos) {
-      await handlePositionFix(pos, true);
+    const result = await getQuickPosition();
+    if (result.pos) {
+      await handlePositionFix(result.pos, true, result.source || 'GPS');
     } else if (gpsPermissionRef.current === 'DENIED') {
       setErrorMessage('GPS permission is blocked. Enable Location in device/browser settings.');
       void sendHeartbeat('DENIED', 'Geolocation permission blocked', 'PERMISSION_REVOKED');
@@ -733,7 +811,9 @@ export function useRiderGpsTracker(params: {
       setErrorMessage('Device GPS / Location Services are turned off.');
       void sendHeartbeat(gpsPermissionRef.current, 'GPS_DISABLED', 'GPS_OFF');
     } else {
-      setErrorMessage('Could not obtain a GPS fix right now.');
+      setErrorMessage(
+        result.errorMessage || 'GPS fix timed out (weak signal). Keep Location & mobile data/Wi-Fi ON and retry.'
+      );
     }
   }, [getQuickPosition, handlePositionFix, sendHeartbeat]);
 
@@ -826,9 +906,30 @@ export function useRiderGpsTracker(params: {
     }
 
     if (gpsPermission === 'GRANTED') {
-      void captureSingleFix();
-      startWatch();
       void acquireWakeLock();
+      // Start resilient single fix first, then attach watch to avoid duplicate GPS hardware contention on cold start
+      let cancelled = false;
+      void captureSingleFix().finally(() => {
+        if (!cancelled && gpsPermissionRef.current === 'GRANTED' && locationSharingEnabledRef.current) {
+          startWatch();
+        }
+      });
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') {
+          if (gpsPermissionRef.current === 'GRANTED' && locationSharingEnabledRef.current) {
+            void acquireWakeLock();
+            void sendHeartbeat();
+            void captureSingleFix();
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      return () => {
+        cancelled = true;
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        stopWatch();
+        void releaseWakeLock();
+      };
     }
 
     const onVisibilityChange = () => {

@@ -82,6 +82,7 @@ import { classifyStartupFailure, type StartupFailureInfo } from '../utils/startu
 import { useActivePolling } from '../hooks/useActivePolling.ts';
 import { useRealtimeSync } from '../hooks/useRealtimeSync.ts';
 import { useRiderGpsTracker } from '../hooks/useRiderGpsTracker.ts';
+import { requestResilientPosition } from '../utils/location.ts';
 import { RiderTrackingScreen } from './RiderTrackingScreen.tsx';
 import { OilInvoiceModal } from './OilInvoiceModal.tsx';
 const MulkiyaDocumentViewer = lazy(() => import('./MulkiyaDocumentViewer.tsx'));
@@ -1212,11 +1213,13 @@ export default function RiderMobileApp() {
     }
     setRegGpsSetupState('REQUESTING');
     setRegGpsSetupMsg('');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
+    void requestResilientPosition(navigator.geolocation, { preferHighAccuracy: true }).then((result) => {
+      if (result.pos) {
+        const pos = result.pos;
+        const sourceTag = result.source === 'NETWORK' ? ' (network location)' : result.source === 'CACHED' ? ' (recent fix)' : '';
         setRegGpsSetupState('GRANTED');
         setRegGpsSetupMsg(
-          `Confirmed! Location permission enabled (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}). Automatic tracking will start immediately after approval and sign-in — no daily Duty Start needed.`
+          `Confirmed! Location permission enabled (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})${sourceTag}. Automatic tracking will start immediately after approval and sign-in — no daily Duty Start needed.`
         );
         try {
           if (regCompletedRiderId) {
@@ -1226,25 +1229,23 @@ export default function RiderMobileApp() {
         } catch {
           // ignore storage error
         }
-      },
-      (err) => {
-        try {
-          if (regCompletedRiderId) {
-            localStorage.setItem(`fledx_gps_setup_done_${regCompletedRiderId}`, 'true');
-          }
-        } catch {
-          // ignore storage error
+        return;
+      }
+      try {
+        if (regCompletedRiderId) {
+          localStorage.setItem(`fledx_gps_setup_done_${regCompletedRiderId}`, 'true');
         }
-        if (err.code === 1) {
-          setRegGpsSetupState('DENIED');
-          setRegGpsSetupMsg('Location permission denied. You can allow it later in browser/phone Settings -> Location.');
-        } else {
-          setRegGpsSetupState('ERROR');
-          setRegGpsSetupMsg('Could not get a GPS fix right now. Ensure device Location/GPS is turned on and retry.');
-        }
-      },
-      { enableHighAccuracy: true, maximumAge: 10000, timeout: 8000 }
-    );
+      } catch {
+        // ignore storage error
+      }
+      if (result.errorCode === 1) {
+        setRegGpsSetupState('DENIED');
+        setRegGpsSetupMsg('Location permission denied. You can allow it later in browser/phone Settings -> Location.');
+      } else {
+        setRegGpsSetupState('ERROR');
+        setRegGpsSetupMsg(result.errorMessage || 'Could not get a GPS fix right now. Ensure device Location/GPS and mobile data/Wi-Fi are turned on and retry.');
+      }
+    });
   };
 
   const handleLogout = async () => {
@@ -4482,6 +4483,115 @@ export default function RiderMobileApp() {
                         </button>
                       </div>
 
+                      {/* Mobile Location Permission & Automatic GPS Settings */}
+                      <div className="pt-3 border-t border-slate-100 space-y-3" data-testid="settings-location-permission-card">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h4 className="text-xs font-bold text-[#102139]">
+                              {lang === 'ar' ? 'إذن الموقع (GPS الهاتف)' : 'Location Permission (Mobile GPS)'}
+                            </h4>
+                            <p className="text-[11px] text-slate-500">
+                              {lang === 'ar'
+                                ? 'اسمح للتطبيق باستخدام موقع هاتفك للتتبع التلقائي'
+                                : 'Allow FLEDX to access your phone GPS for automatic location sharing'}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 border ${
+                              gpsTracker.gpsPermission === 'DENIED' || gpsTracker.gpsDisabled
+                                ? 'bg-red-50 text-red-700 border-red-200'
+                                : gpsTracker.gpsPermission === 'GRANTED'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {gpsTracker.gpsPermission === 'DENIED'
+                              ? 'Blocked'
+                              : gpsTracker.gpsDisabled
+                              ? 'GPS Off'
+                              : gpsTracker.gpsPermission === 'GRANTED'
+                              ? 'Allowed'
+                              : gpsTracker.gpsPermission === 'UNSUPPORTED'
+                              ? 'Unsupported'
+                              : 'Required'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          {gpsTracker.gpsPermission !== 'GRANTED' || gpsTracker.gpsDisabled ? (
+                            <button
+                              type="button"
+                              disabled={gpsTracker.actionPending}
+                              onClick={() => void gpsTracker.completeOneTimeSetup()}
+                              data-testid="settings-allow-location-btn"
+                              className="flex-1 h-11 rounded-xl bg-[#16C5AC] hover:bg-[#13b099] text-[#102139] text-xs font-extrabold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                            >
+                              <Navigation className="w-4 h-4" />
+                              <span>
+                                {gpsTracker.actionPending
+                                  ? 'Requesting Permission...'
+                                  : 'Allow Location Permission'}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void gpsTracker.captureSingleFix()}
+                              data-testid="settings-send-location-btn"
+                              className="flex-1 h-11 rounded-xl bg-[#16C5AC] hover:bg-[#13b099] text-[#102139] text-xs font-extrabold flex items-center justify-center gap-2 transition-colors"
+                            >
+                              <Navigation className="w-4 h-4" />
+                              <span>Test &amp; Send Location Now</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setOverlay('tracking')}
+                            className="h-11 px-3.5 rounded-xl border border-[#102139] text-[#102139] text-xs font-bold hover:bg-slate-50 shrink-0"
+                          >
+                            GPS Details
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 bg-slate-50 rounded-xl px-3 py-2 border border-slate-200/80">
+                          <div>
+                            <div className="text-[11px] font-bold text-[#102139]">Automatic Location Sharing</div>
+                            <div className="text-[10px] text-slate-500">
+                              {gpsTracker.locationSharingEnabled ? 'Active while permission is allowed' : 'Paused by rider'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => gpsTracker.setLocationSharingEnabled(!gpsTracker.locationSharingEnabled)}
+                            className={`px-3 py-1 rounded-lg text-[11px] font-bold ${
+                              gpsTracker.locationSharingEnabled
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {gpsTracker.locationSharingEnabled ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
+
+                        {(gpsTracker.gpsPermission === 'DENIED' || gpsTracker.gpsDisabled) && (
+                          <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 space-y-1">
+                            <p className="font-bold">If the phone popup does not open:</p>
+                            <p>
+                              <strong>Android (Chrome):</strong> Tap the <strong>lock / settings icon</strong> in the address bar → <strong>Permissions → Location → Allow</strong>, and turn ON phone <strong>GPS &amp; Precise Location</strong>.
+                            </p>
+                            <p>
+                              <strong>iPhone (Safari):</strong> Tap <strong>aA</strong> → <strong>Website Settings → Location → Allow</strong>, and enable <strong>Settings → Privacy → Location Services</strong>.
+                            </p>
+                          </div>
+                        )}
+
+                        {gpsTracker.errorMessage && (
+                          <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-800">
+                            {gpsTracker.errorMessage}
+                          </div>
+                        )}
+                      </div>
+
                       {/* Ringtone & Notification Sound Settings */}
                       <div className="pt-3 border-t border-slate-100 space-y-3">
                         <div className="flex items-center justify-between">
@@ -4636,17 +4746,6 @@ export default function RiderMobileApp() {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
-                            {gpsTracker.gpsPermission !== 'GRANTED' && (
-                              <button
-                                type="button"
-                                disabled={gpsTracker.actionPending}
-                                onClick={() => void gpsTracker.completeOneTimeSetup()}
-                                data-testid="home-enable-location-btn"
-                                className="h-8 px-2.5 rounded-lg bg-[#102139] text-white text-[11px] font-bold disabled:opacity-50"
-                              >
-                                Enable Location
-                              </button>
-                            )}
                             <button
                               type="button"
                               onClick={() => setOverlay('tracking')}
@@ -4656,6 +4755,41 @@ export default function RiderMobileApp() {
                             </button>
                           </div>
                         </div>
+
+                        {(gpsTracker.gpsPermission !== 'GRANTED' || gpsTracker.gpsDisabled) && (
+                          <div className="mt-3 space-y-2">
+                            <button
+                              type="button"
+                              disabled={gpsTracker.actionPending}
+                              onClick={() => void gpsTracker.completeOneTimeSetup()}
+                              data-testid="home-enable-location-btn"
+                              className="w-full h-10 rounded-xl bg-[#102139] hover:bg-[#193256] text-white text-xs font-extrabold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                            >
+                              <Navigation className="w-4 h-4 text-[#16C5AC]" />
+                              <span>
+                                {gpsTracker.actionPending
+                                  ? 'Requesting Location...'
+                                  : gpsTracker.gpsPermission === 'DENIED'
+                                  ? 'Retry Location Permission'
+                                  : gpsTracker.gpsDisabled
+                                  ? 'Enable Phone GPS & Retry'
+                                  : 'Allow Location Permission'}
+                              </span>
+                            </button>
+                            {gpsTracker.gpsPermission === 'DENIED' && (
+                              <p className="text-[11px] text-red-800 leading-relaxed">
+                                <strong>Android Chrome:</strong> Address bar lock icon → Permissions → Location → Allow.{' '}
+                                <strong>iPhone Safari:</strong> aA → Website Settings → Location → Allow.
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {gpsTracker.errorMessage && (
+                          <div className="mt-2.5 p-2 rounded-xl bg-red-100/80 border border-red-200 text-[11px] text-red-800">
+                            {gpsTracker.errorMessage}
+                          </div>
+                        )}
                       </div>
 
                       {/* Assigned Bike Card */}
@@ -4968,7 +5102,7 @@ export default function RiderMobileApp() {
                       {/* Quick Action Cards */}
                       <div className="grid grid-cols-2 gap-3">
                         {[
-                          { label: lang === 'ar' ? 'تتبع الموقع والخدمة' : 'Duty & GPS Tracking', icon: Navigation, onClick: () => setOverlay('tracking') },
+                          { label: lang === 'ar' ? 'الموقع وإذن GPS' : 'Location & GPS', icon: Navigation, onClick: () => setOverlay('tracking') },
                           { label: lang === 'ar' ? 'التصريح' : 'Permit', icon: FileCheck2, onClick: () => setOverlay('docsEquipment') },
                           { label: lang === 'ar' ? 'الخوذة والصندوق والشريحة' : 'Helmet, Box & SIM', icon: HardHat, onClick: () => setOverlay('equipment') },
                           { label: t.myDocuments, icon: FileText, onClick: () => setOverlay('documents') },
@@ -5666,7 +5800,7 @@ export default function RiderMobileApp() {
                       <div className="flex-1 overflow-y-auto py-2">
                         {[
                           { label: t.myProfile, icon: User, action: () => { setOverlay(null); setTab('profile'); } },
-                          { label: lang === 'ar' ? 'تتبع الموقع والخدمة' : 'Duty & Live GPS', icon: Navigation, action: () => setOverlay('tracking') },
+                          { label: lang === 'ar' ? 'الموقع وإذن GPS' : 'Location & GPS', icon: Navigation, action: () => setOverlay('tracking') },
                           { label: t.myBike, icon: Bike, action: () => { setOverlay(null); setTab('bike'); } },
                           { label: lang === 'ar' ? 'التصريح' : 'Permit', icon: FileCheck2, action: () => setOverlay('docsEquipment') },
                           { label: lang === 'ar' ? 'الخوذة والصندوق والشريحة' : 'Helmet, Box & SIM', icon: HardHat, action: () => setOverlay('equipment') },
@@ -5680,7 +5814,7 @@ export default function RiderMobileApp() {
                           { label: t.notifications, icon: Bell, action: () => setOverlay('notifications') },
                           { label: t.liveChat, icon: MessageSquare, action: () => setOverlay('chat') },
                           { label: t.teamContacts, icon: MessageSquare, action: () => setOverlay('teamContacts') },
-                          { label: t.language, icon: Globe, action: () => setOverlay('settings') },
+                          { label: lang === 'ar' ? 'الإعدادات والموقع' : 'Settings & Location', icon: Globe, action: () => setOverlay('settings') },
                         ].map((m) => (
                           <button
                             key={m.label}
